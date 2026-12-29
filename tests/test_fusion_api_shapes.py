@@ -70,6 +70,20 @@ def test_sweep_reports_evaluation_errors_instead_of_guessing(srv, captured):
     assert "evaluator unavailable" in out
 
 
+def test_sweep_says_when_only_part_of_the_path_was_checked(srv, captured):
+    """One readable curve used to earn 'comfortable' for the whole path."""
+    class Unreadable(Evaluator):
+        def getParameterExtents(self):
+            raise RuntimeError("no extents")
+    srv.sweep_tube_check(tube_radius_mm=1.0)
+    out = run(captured[0], sweep_ns(Evaluator(1.0), Unreadable(9.0)))
+    assert "only PARTLY checked" in out
+    captured.clear()
+    srv.sweep_tube_check(tube_radius_mm=1.0)
+    out = run(captured[0], sweep_ns(Unreadable(9.0)))
+    assert "NOT checked" in out and "straight lines only" not in out
+
+
 def test_sweep_straight_path_warns_about_corners(srv, captured):
     srv.sweep_tube_check()
     out = run(captured[0], sweep_ns(Evaluator(0.0), Evaluator(0.0)))

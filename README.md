@@ -16,7 +16,7 @@ exotic stuff.
 
 ## What you get
 
-About 60 tools Claude can call, grouped as:
+About 63 tools Claude can call, grouped as:
 
 - **Primitives & features** — boxes, cylinders, holes, fillets, shells, tapped
   holes (with correct tap-drill sizing for hand-tapping). Cutting tools
@@ -25,7 +25,8 @@ About 60 tools Claude can call, grouped as:
 - **Faces** — sketch and drill on a selected face, not just the base plane.
 - **Assemblies** — components, occurrences, linear copies of hardware, grounding,
   and rigid / revolute joints.
-- **Verification & diagnostics** — return a screenshot to Claude, measure real
+- **Verification & diagnostics** — return screenshots to Claude (several views
+  per call, orthographic, chosen bodies shown), measure real
   distances, ASCII cross-sections (solid/void scans), face/edge listings with
   stable IDs, and a rich one-call model-state report.
 - **Async & resilience** — long operations run as pollable jobs with incremental
@@ -34,8 +35,11 @@ About 60 tools Claude can call, grouped as:
 - **Document safety** — every state read shows the active document name +
   lineage; saves report which lineage they wrote; save-as-new and read-only
   version listing guard against overwriting the wrong design.
-- **Export & save** — STEP, STL (3D print), DXF (laser/waterjet), and
-  save / open / list designs across sessions.
+- **Meshes** — import a generated STL/OBJ/3MF as a mesh body, and replace it
+  in place on re-import.
+- **Export & save** — STEP, STL (3D print, solids or meshes), DXF
+  (laser/waterjet), `.f3d` backups, and save / open / list designs across
+  sessions, with every save confirmed against the cloud.
 - **Escape hatch** — `run_fusion_code` / `run_fusion_code_safe` run arbitrary
   Fusion API Python (with injected unit/observability helpers and documented
   sketch-plane mapping), the latter with automatic rollback on error.
@@ -100,7 +104,7 @@ You just keep Fusion open with the add-in running.
 | `fusion_mcp_server.py` | The MCP server **Claude Desktop launches**. |
 | `launch.py` / `launch.sh` / `launch.bat` | Preflight health-checker. |
 | `docs/claude_project_instructions.md` | Paste into a Claude Project to teach it the conventions. |
-| `RELEASE_NOTES.md` | Notes for the current release (v1.9.1). |
+| `RELEASE_NOTES.md` | Notes for the current release (v1.10.1). |
 | `CHANGELOG.md` | Full per-version history. |
 | `requirements.txt` | Python dependencies. |
 | `requirements-dev.txt` | Adds `pytest`, for the test suite. |

@@ -74,6 +74,12 @@ SWEEPS
   produces a short sweep. Sketch entity properties return FRESH wrappers, so
   `is` comparison is ALWAYS False - compare .geometry coordinates.
 
+ANOTHER CLIENT
+- "*** WARNING: another MCP client is driving this Fusion session" means a
+  second chat or script ran jobs since your last call. Two clients editing one
+  document overwrite each other's work. STOP and ask the user which one should
+  continue; do not "fix" what the other client changed.
+
 LONG OPERATIONS & HANGS
 - For anything likely to exceed ~90s use run_async(code) -> job_id, then poll
   job_status(job_id). Emit progress(msg) to mark stages.
@@ -141,8 +147,8 @@ DOCUMENT SAFETY (the highest-risk area - read before any save or clear)
   UNREADABLE. That is NOT the same as "unsaved". Never conclude a document is
   new because the lineage is missing, and never saveAs on that basis - that is
   exactly what creates a duplicate design and buries the user's work.
-- save_document verifies its own result. It prints CONFIRMED only when a version
-  bump, cleared modified flag, or new lineage agrees. If it prints UNCONFIRMED,
+- save_document verifies its own result. It prints CONFIRMED only when the CLOUD
+  shows the new version or the new design. If it prints UNCONFIRMED,
   do NOT tell the user it saved - say it is unconfirmed and ask them to check
   the Fusion title bar.
 - For a genuinely NEW part use create_new=True. Otherwise let save_document
@@ -163,7 +169,15 @@ WORKFLOW PER PART
 SAFETY
 - Prefer run_fusion_code_safe for multi-step or risky operations so a partial
   failure rolls back. Trust ROLLED BACK; on ROLLBACK INCOMPLETE, run
-  get_model_state before doing anything else.
+  get_model_state before doing anything else. Deleted features cannot be
+  restored: build the replacement first, delete the old one last.
+- To TRY something and keep nothing, use run_fusion_code_safe(code, probe=True)
+  - do not raise an error on purpose to force a rollback.
+- Meshes generated outside Fusion: import_mesh(path, name) - re-running it
+  replaces the earlier import and keeps its visibility.
+- Several views at once (side, close-up, underside; ortho; chosen bodies
+  shown): capture_views - one call instead of hand-written camera code.
+- Saves: only CONFIRMED (cloud-checked) means saved. Back up with export_f3d.
 - On error, read the traceback, fix, and retry - but roll back first so retries
   don't stack on half-finished geometry.
 
@@ -176,6 +190,8 @@ FACES & TAPPED HOLES
 CURVED SURFACES & MANY-CUT PATTERNS
 - For a pattern that must CONFORM to a curved face use wrap_cut; don't hand-roll
   it. OMIT face_tempids so it auto-targets the largest curved face.
+- A stale face or edge tempId is an ERROR, never a guess: re-run list_faces /
+  select_edges. An id that exists on several bodies needs body_index.
 - wrap_cut reports ok/no-op/failed per profile. A no-op profile fell outside the
   face's angular sector (~70-100 deg per flat sketch); split into sectors at
   0/90/180/270 using construction_plane_tangent.

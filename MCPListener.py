@@ -33,6 +33,7 @@ import adsk.core
 import adsk.fusion
 import traceback
 import threading
+import contextlib
 import json
 import io
 import time
@@ -45,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PORT = 8765
 # Kept in lockstep with SERVER_VERSION in fusion_mcp_server.py - ping_fusion
 # compares them, and tests/test_versions.py fails the build on any drift.
-LISTENER_VERSION = '1.9.1'
+LISTENER_VERSION = '1.10.1'
 PROTOCOL = 3   # bump when the wire schema changes (3: token auth, budget flag)
 CUSTOM_EVENT_ID = 'MCPListenerExec'
 DEFAULT_BUDGET_S = 600.0   # soft budget; job is FLAGGED budget_exceeded past this
@@ -53,6 +54,14 @@ DEFAULT_BUDGET_S = 600.0   # soft budget; job is FLAGGED budget_exceeded past th
 TOKEN_DIR = os.path.join(os.path.expanduser('~'), '.fusion_mcp')
 TOKEN_PATH = os.path.join(TOKEN_DIR, 'listener_token')
 TOKEN_HEADER = 'X-MCP-Token'
+# Each MCP server process sends a random id (+ a label such as "pid 1234").
+# Two clients driving one Fusion document overwrite each other's work - it
+# happened: one chat deleted features another had just built, and the only
+# clue was a skipped job number. Recording who submitted each job lets every
+# response warn about other clients.
+CLIENT_HEADER = 'X-MCP-Client'
+OTHER_CLIENT_WINDOW_S = 120.0   # with no earlier job of your own, look back this far
+_client_log = []                # [(time, client_id, label, job_id)] for submitted jobs
 _ALLOWED_HOSTS = ('127.0.0.1', 'localhost', '[::1]')
 _token = [None]
 
@@ -70,6 +79,7 @@ _job_lock = threading.Lock()
 _counter = [0]
 _handlers = []
 _httpd = None
+_http_thread = None
 _custom_event = None
 _stop_event = [None]   # set by stop() so this run's watchdog thread exits
 
@@ -77,6 +87,7 @@ _stop_event = [None]   # set by stop() so this run's watchdog thread exits
 _main_thread_alive = [time.time()]
 _busy = [False]
 _current_job = [None]
+_deferred = []   # job ids whose event arrived while another job was running
 _cached_state = ['{}']   # JSON string of last cheap state snapshot
 _refresh_pending = [False]
 _refresh_last = [0.0]
@@ -129,6 +140,8 @@ class _TeeStdout(io.TextIOBase):
 # Helpers injected into every exec namespace
 # ---------------------------------------------------------------------------
 _HELPER_SOURCE = r'''
+import math   # most geometry code needs it; forgetting the import cost a run
+
 def mm(x):
     """millimeters -> Fusion cm. Use for every length you pass to the API."""
     return x / 10.0
@@ -347,18 +360,20 @@ def report_volume_delta(before, label='op', target_body=None):
     return d_total
 
 def fillet_volume_sanity(radius_mm, edge_len_mm, delta_cm3, label='fillet'):
-    """A fillet of radius r along total edge length L changes volume by at most
-    ~0.1*r^2*L. An order-of-magnitude overshoot means the blend propagated past
-    the intended edges - typically tangent-chaining running down a
-    tangent-continuous surface and filling in a relief far away. Fusion reports
-    SUCCESS, the body stays valid, no sliver appears: this is the only cheap
-    detector."""
-    expected_mm3 = 0.1 * (radius_mm ** 2) * max(edge_len_mm, 0.0)
+    """A fillet of radius r along a 90-degree edge of length L changes volume by
+    (1 - pi/4)*r^2*L = 0.215*r^2*L. A 5x overshoot (more than any edge down to
+    ~48 degrees gives; a sharper one trips it legitimately) means the blend
+    propagated past the intended edges - typically
+    tangent-chaining running down a tangent-continuous surface and filling in a
+    relief far away. Fusion reports SUCCESS, the body stays valid, no sliver
+    appears: this is the only cheap detector."""
+    expected_mm3 = 0.215 * (radius_mm ** 2) * max(edge_len_mm, 0.0)
     actual_mm3 = abs(delta_cm3) * 1000.0
-    print('[%s] volume delta %.2f mm^3 (expected <= ~%.2f mm^3 for r=%.2f, L=%.1f)'
+    print('[%s] volume delta %.2f mm^3 (expected ~%.2f mm^3 for r=%.2f, L=%.1f '
+          'at 90 degrees)'
           % (label, actual_mm3, expected_mm3, radius_mm, edge_len_mm))
-    if expected_mm3 > 0 and actual_mm3 > 10.0 * expected_mm3:
-        print('[%s] *** WARNING: volume change is %.1fx the expected maximum. '
+    if expected_mm3 > 0 and actual_mm3 > 5.0 * expected_mm3:
+        print('[%s] *** WARNING: volume change is %.1fx the expected amount. '
               'The fillet almost certainly propagated beyond the intended edges. '
               'VERIFY with cross_section - Fusion will NOT report this.'
               % (label, actual_mm3 / expected_mm3))
@@ -560,28 +575,29 @@ def commit_tool_body(tool_body_temp, target_body, keep_tool=False):
     before = target_body.volume if target_body.isValid else 0.0
     bf = root.features.baseFeatures.add()
     bf.startEdit()
-    tb = root.bRepBodies.add(tool_body_temp, bf)
-    tb_name = tb.name
+    root.bRepBodies.add(tool_body_temp, bf)
     bf.finishEdit()
-    # The handle returned by bRepBodies.add() is STALE after finishEdit():
-    # using it as a Combine tool raises ALL_TOOL_BODY_REFERENCE_LOST, and
-    # renaming through it silently does not stick. Re-fetch by name.
-    tb = None
-    for b in root.bRepBodies:
-        if b.name == tb_name:
-            tb = b
-            break
-    if tb is None:
-        print('[commit_tool_body] ERROR: could not re-fetch tool body %r'
-              % tb_name)
-        return 0.0
+    # bRepBodies.add() returns the SOURCE body, which exists only while the base
+    # feature is being edited: using it as a Combine tool raises
+    # ALL_TOOL_BODY_REFERENCE_LOST. Its name is no help either - the finished
+    # copy gets its own, so the lookup found the target itself or an unrelated
+    # body. bf.bodies holds the finished body.
+    if bf.bodies.count != 1:
+        bf.deleteMe()
+        raise RuntimeError('commit_tool_body: the solid did not become one tool '
+                           'body - nothing was cut')
+    tb = bf.bodies.item(0)
     combines = root.features.combineFeatures
     col = adsk.core.ObjectCollection.create()
     col.add(tb)
     ci = combines.createInput(target_body, col)
     ci.operation = adsk.fusion.FeatureOperations.CutFeatureOperation
     ci.isKeepToolBodies = keep_tool
-    combines.add(ci)
+    try:
+        combines.add(ci)
+    except Exception:
+        bf.deleteMe()     # do not leave the tool behind as a stray solid
+        raise
     after = target_body.volume if target_body.isValid else 0.0
     delta = after - before
     print('[commit_tool_body] volume delta: %+.4f cm^3' % delta)
@@ -711,10 +727,9 @@ def _execute_job(job):
     _current_job[0] = job['id']
     _busy[0] = True
 
-    local_app = adsk.core.Application.get()
-    tee = _TeeStdout(job_lines)
-    import contextlib
     try:
+        local_app = adsk.core.Application.get()
+        tee = _TeeStdout(job_lines)
         ns = {
             'adsk': adsk,
             'app': local_app,
@@ -731,7 +746,10 @@ def _execute_job(job):
         with _job_lock:
             job['status'] = 'ok'
             job['traceback'] = ''
-    except Exception:
+    except BaseException:
+        # BaseException, not Exception: sys.exit() in the submitted code raises
+        # SystemExit, which used to escape into Fusion's event loop and leave
+        # the job 'running' forever.
         with _job_lock:
             job['status'] = 'error'
             job['traceback'] = traceback.format_exc()
@@ -754,15 +772,46 @@ def _execute_job(job):
             pass
 
 
+def _run_queued(jid):
+    with _job_lock:
+        job = _jobs.get(jid)
+    if job is not None and job['status'] == 'queued':
+        _execute_job(job)
+
+
+def _dispatch(jid):
+    """Run one job. ON the main thread, once per fired event.
+
+    A job that calls adsk.doEvents() (screenshots and save polling do) lets
+    Fusion deliver the NEXT job's event in the middle of it. Running that job
+    nested mixed two callers' edits, cleared the outer job's live output and
+    reported busy=False while it was still going - so it waits its turn."""
+    if _busy[0]:
+        _deferred.append(jid)
+        return
+    _run_queued(jid)
+    while _deferred:
+        _run_queued(_deferred.pop(0))
+
+
+def _fire(jid):
+    """Ask Fusion to dispatch a job. False only if the call itself raised.
+
+    Do NOT test what fireCustomEvent returns. It is documented as True once the
+    event is queued, but the live API (2705.1.30) returns False for events it
+    queues and delivers - from any thread, for any event id."""
+    try:
+        adsk.core.Application.get().fireCustomEvent(CUSTOM_EVENT_ID, jid)
+        return True
+    except Exception:
+        return False
+
+
 class ExecHandler(adsk.core.CustomEventHandler):
-    """Fires on the main thread; pulls the next queued job and runs it."""
+    """Fires on the main thread with the id of the job to run."""
     def notify(self, args):
         try:
-            jid = args.additionalInfo
-            with _job_lock:
-                job = _jobs.get(jid)
-            if job is not None and job['status'] == 'queued':
-                _execute_job(job)
+            _dispatch(args.additionalInfo)
         except Exception:
             # last-resort: never let an exception escape the event handler
             try:
@@ -835,9 +884,7 @@ def _request_identity_refresh():
                       'stdout': [], 'traceback': '', 'started': None,
                       'finished': None, 'budget_s': 15.0,
                       'elapsed_ms': None, 'internal': True}
-    try:
-        adsk.core.Application.get().fireCustomEvent(CUSTOM_EVENT_ID, jid)
-    except Exception:
+    if not _fire(jid):
         with _job_lock:
             _refresh_pending[0] = False
             _jobs.pop(jid, None)
@@ -884,12 +931,70 @@ def _write_token():
     return tok
 
 
+def _record_client(client_id, label, jid):
+    with _job_lock:
+        _client_log.append((time.time(), client_id, label, jid))
+        del _client_log[:-500]
+
+
+def _other_clients(client_id, exclude_jid=None, window_s=None):
+    """Jobs submitted by OTHER clients, grouped per client.
+
+    Default: since this client's own previous job (or, if it has none, the
+    last OTHER_CLIENT_WINDOW_S seconds). window_s overrides that with a plain
+    look-back, for ping/state, which submit no job of their own."""
+    now = time.time()
+    with _job_lock:
+        log = list(_client_log)
+    # The log is in submission order, so "since your previous job" is a
+    # position, not a timestamp - two requests can share a clock tick.
+    start, cutoff = 0, None
+    if window_s is not None:
+        cutoff = now - window_s
+    else:
+        mine = [i for i, (_t, c, _l, j) in enumerate(log)
+                if c == client_id and j != exclude_jid]
+        if mine:
+            start = mine[-1] + 1
+        else:
+            cutoff = now - OTHER_CLIENT_WINDOW_S
+    out = {}
+    for t, c, label, j in log[start:]:
+        if (cutoff is not None and t < cutoff) or c == client_id or j == exclude_jid:
+            continue
+        o = out.setdefault(c, {'client': label or c, 'jobs': 0})
+        o['jobs'] += 1
+        o['last_job'] = j
+        o['seconds_ago'] = round(now - t, 1)
+    return sorted(out.values(), key=lambda o: o['seconds_ago'])
+
+
 def _remove_token():
-    _token[0] = None
+    """Delete the token file - unless another listener has replaced it, whose
+    clients would then be locked out."""
+    mine, _token[0] = _token[0], None
     try:
+        with open(TOKEN_PATH, encoding='utf-8') as f:
+            if f.read().strip() != mine:
+                return
         os.remove(TOKEN_PATH)
     except Exception:
         pass
+
+
+def _number(data, key, default):
+    """A numeric request field; missing or null means the default."""
+    v = data.get(key)
+    return default if v is None else float(v)
+
+
+class ListenerServer(ThreadingHTTPServer):
+    daemon_threads = True
+    # HTTPServer turns SO_REUSEADDR on. On Windows that lets a SECOND process
+    # bind the port too (two Fusion windows), and which of them gets each
+    # request is undefined. Elsewhere it only permits a quick restart.
+    allow_reuse_address = os.name != 'nt'
+    allow_reuse_port = False
 
 
 class RequestHandler(BaseHTTPRequestHandler):
@@ -911,25 +1016,47 @@ class RequestHandler(BaseHTTPRequestHandler):
         return bool(want) and hmac.compare_digest(got.encode('utf-8'),
                                                   want.encode('utf-8'))
 
+    def _client(self):
+        """(id, label) from the X-MCP-Client header: '<id> <label...>'."""
+        raw = (self.headers.get(CLIENT_HEADER) or '').strip()
+        if not raw:
+            return 'anonymous', 'a client that sends no id (older server?)'
+        cid, _, label = raw.partition(' ')
+        return cid[:64], (label or cid)[:80]
+
     def _guard(self, need_token=True):
         """True if the request may proceed; otherwise responds and returns
-        False. Refusals carry version + protocol so the server can explain."""
+        False."""
         if not self._host_ok():
+            self._drain()
             self._respond(403, {
                 'ok': False, 'status': 'error', 'error': 'forbidden_host',
-                'listener_version': LISTENER_VERSION, 'protocol': PROTOCOL,
                 'output': 'REFUSED: Host %r is not localhost.'
                           % self.headers.get('Host')})
             return False
         if need_token and not self._token_ok():
+            self._drain()
             self._respond(401, {
                 'ok': False, 'status': 'error', 'error': 'bad_token',
-                'listener_version': LISTENER_VERSION, 'protocol': PROTOCOL,
                 'output': 'REFUSED: missing or wrong %s header. The token is '
                           'in %s and changes each time the add-in starts.'
                           % (TOKEN_HEADER, TOKEN_PATH)})
             return False
         return True
+
+    def _drain(self):
+        """Read and drop a refused request's body. Closing a socket that still
+        holds unread data resets it, so the client saw a dropped connection
+        instead of the 401 that explains what to fix."""
+        try:
+            left = min(int(self.headers.get('Content-Length') or 0), 64 << 20)
+            while left > 0:
+                chunk = self.rfile.read(min(left, 65536))
+                if not chunk:
+                    break
+                left -= len(chunk)
+        except Exception:
+            pass
 
     # ---- GET: ping / state / job status (all served WITHOUT the main thread) ----
     def do_GET(self):
@@ -959,6 +1086,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             'busy': _busy[0],
             'current_job': _current_job[0],
             'idle_seconds': round(age, 2),
+            'other_clients': _other_clients(self._client()[0], window_s=600),
             'output': 'MCPListener alive (busy={}, current_job={}, idle_ms={})'.format(
                 _busy[0], _current_job[0], int(age * 1000)),
         })
@@ -982,6 +1110,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         cached['protocol'] = PROTOCOL
         cached['busy'] = _busy[0]
         cached['current_job'] = _current_job[0]
+        cached['other_clients'] = _other_clients(self._client()[0], window_s=600)
         cached['ok'] = True
         self._respond(200, cached)
 
@@ -992,7 +1121,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._respond(404, {'ok': False, 'status': 'unknown',
                                 'output': 'no such job_id: ' + jid})
             return
-        self._respond(200, _envelope(job))
+        env = _envelope(job)
+        env['other_clients'] = _other_clients(self._client()[0], exclude_jid=jid)
+        self._respond(200, env)
 
     # ---- POST: exec (async) / exec_sync (blocking, back-compat) ----
     def do_POST(self):
@@ -1003,8 +1134,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             body = self.rfile.read(length).decode('utf-8')
             data = json.loads(body)
             code = data.get('code', '')
-        except Exception:
-            self._respond(400, {'ok': False, 'output': 'bad request / json'})
+            if not isinstance(code, str):
+                raise ValueError("'code' must be a string")
+            budget = _number(data, 'budget_s', DEFAULT_BUDGET_S)
+            wait_s = _number(data, 'wait_s', 110.0)
+        except Exception as e:
+            self._respond(400, {'ok': False, 'status': 'error',
+                                'output': 'bad request / json: %s' % e})
             return
 
         danger = _screen_for_danger(code)
@@ -1015,16 +1151,19 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
 
         path = self.path.split('?')[0].rstrip('/')
-        budget = float(data.get('budget_s', DEFAULT_BUDGET_S))
+        cid, label = self._client()
         job = self._enqueue(code, budget)
+        others = _other_clients(cid, exclude_jid=job['id'])
+        _record_client(cid, label, job['id'])
 
         if path == '/exec_sync' or data.get('sync'):
-            wait_s = float(data.get('wait_s', 110.0))
-            self._wait_and_respond(job, wait_s)
+            self._wait_and_respond(job, wait_s, others)
         else:
             # async: return job id immediately
             self._respond(200, {'ok': True, 'status': 'queued',
-                                'job_id': job['id'],
+                                'job_id': job['id'], 'protocol': PROTOCOL,
+                                'listener_version': LISTENER_VERSION,
+                                'other_clients': others,
                                 'output': 'queued job ' + job['id']})
 
     def _enqueue(self, code, budget):
@@ -1041,31 +1180,38 @@ class RequestHandler(BaseHTTPRequestHandler):
                    'stdout': [], 'traceback': '', 'started': None,
                    'finished': None, 'budget_s': budget, 'elapsed_ms': None}
             _jobs[jid] = job
-        try:
-            adsk.core.Application.get().fireCustomEvent(CUSTOM_EVENT_ID, jid)
-        except Exception:
+        if not _fire(jid):
             with _job_lock:
                 job['status'] = 'error'
                 job['traceback'] = 'could not fire custom event'
+                job['finished'] = time.time()
         return job
 
-    def _wait_and_respond(self, job, wait_s):
+    def _wait_and_respond(self, job, wait_s, others=None):
         deadline = time.time() + wait_s
         while time.time() < deadline:
             with _job_lock:
                 st = job['status']
             if st in ('ok', 'error'):
-                self._respond(200, _envelope(job))
+                env = _envelope(job)
+                env['other_clients'] = others or []
+                self._respond(200, env)
                 return
             time.sleep(0.1)
         # still running at wait deadline: return partial envelope, status running
         env = _envelope(job)
+        env['other_clients'] = others or []
         env['output'] = ('STILL RUNNING after %.0fs (job %s). Partial stdout '
                          'above. Poll GET /job/%s for completion.'
                          % (wait_s, job['id'], job['id'])) + '\n' + env['stdout']
         self._respond(200, env)
 
     def _respond(self, status, obj):
+        # On EVERY response: the server reads a missing protocol as "old
+        # listener", which is how a stability-guard refusal came to be reported
+        # as PROTOCOL MISMATCH with its reason lost.
+        obj.setdefault('listener_version', LISTENER_VERSION)
+        obj.setdefault('protocol', PROTOCOL)
         payload = json.dumps(obj).encode('utf-8')
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
@@ -1075,8 +1221,22 @@ class RequestHandler(BaseHTTPRequestHandler):
 
 
 def run(context):
-    global _httpd, _custom_event
+    global _httpd, _http_thread, _custom_event
     try:
+        # Bind before anything else. If another listener owns the port, this
+        # must fail WITHOUT replacing the token file that one's clients use.
+        try:
+            _httpd = ListenerServer(('127.0.0.1', PORT), RequestHandler)
+        except OSError as e:
+            raise RuntimeError(
+                'port %d is in use - most likely another Fusion window is '
+                'already running MCPListener. Only one can.' % PORT) from e
+
+        try:
+            # left registered by a run that died; registering again would fail
+            app.unregisterCustomEvent(CUSTOM_EVENT_ID)
+        except Exception:
+            pass
         _custom_event = app.registerCustomEvent(CUSTOM_EVENT_ID)
         handler = ExecHandler()
         _custom_event.add(handler)
@@ -1095,29 +1255,31 @@ def run(context):
         wd = threading.Thread(target=_watchdog, args=(ev,), daemon=True)
         wd.start()
 
-        _httpd = ThreadingHTTPServer(('127.0.0.1', PORT), RequestHandler)
-        _httpd.daemon_threads = True
-        t = threading.Thread(target=_httpd.serve_forever, daemon=True)
-        t.start()
+        _http_thread = threading.Thread(target=_httpd.serve_forever, daemon=True)
+        _http_thread.start()
 
         ui.messageBox(
             'MCPListener (async) running on http://127.0.0.1:{}\n'
             'Leave Fusion open while using the MCP server.'.format(PORT)
         )
     except Exception:
+        why = traceback.format_exc()
+        _teardown()     # leave nothing half-started behind
         if ui:
-            ui.messageBox('MCPListener failed to start:\n{}'.format(traceback.format_exc()))
+            ui.messageBox('MCPListener failed to start:\n{}'.format(why))
 
 
-def stop(context):
-    global _httpd, _custom_event
+def _teardown():
+    global _httpd, _http_thread, _custom_event
     if _stop_event[0] is not None:
         _stop_event[0].set()
         _stop_event[0] = None
     _remove_token()
     try:
         if _httpd:
-            _httpd.shutdown()
+            if _http_thread:          # shutdown() hangs if it never served
+                _http_thread = None
+                _httpd.shutdown()
             _httpd.server_close()
             _httpd = None
     except Exception:
@@ -1129,10 +1291,14 @@ def stop(context):
                     _custom_event.remove(h)
                 except Exception:
                     pass
-        app.unregisterCustomEvent(CUSTOM_EVENT_ID)
-        _custom_event = None
+            app.unregisterCustomEvent(CUSTOM_EVENT_ID)
+            _custom_event = None
     except Exception:
         pass
     _handlers.clear()
+
+
+def stop(context):
+    _teardown()
     if ui:
         ui.messageBox('MCPListener stopped.')

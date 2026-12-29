@@ -1,5 +1,151 @@
 # Changelog
 
+## 1.10.1
+
+A full review of both files, then a live run in Fusion (build 2705.1.30) that
+found five more bugs. The fixes have regression tests. Protocol unchanged (3).
+
+### Fixed - found by the live run
+- `cut_prisms` and `commit_tool_body` failed on every cut. They looked the tool
+  body up by name, but Fusion renames it when the base feature is finished, so
+  the name could also match an unrelated body. They now take the base feature's
+  own body.
+- `project_to_surface` never projected anything: Fusion refuses to project a
+  sketch into itself, and the error was hidden. The curves now go into a new
+  sketch, `<sketch> projected`.
+- `view_model`, `capture_views` and `set_view` could show the previous view under
+  the new view's name, because Fusion turns the camera a moment later.
+- `fillet_edges_smart` rejected sound fillets on small parts: a face that was only
+  trimmed gets a new id, and was counted as consumed.
+- `extent_mm` and the `view_model` zoom were lost when the projection changed and
+  ignored in perspective, and a zoom cut off the top and bottom of its radius.
+  Restoring the camera after an orthographic shot lost its distance.
+
+### Fixed - listener
+- `sys.exit()` in a job escaped into Fusion and left the job `running` forever.
+- A job that called `adsk.doEvents()` could have the next job run inside it.
+  The second now waits.
+- On Windows a second Fusion window could bind the same port and replace the
+  first one's token. It now refuses to start and says why. A failed start
+  cleans up after itself.
+- Refused requests with a large body, and malformed ones (non-string code, null
+  budget, bad `wait_s`), got a dropped connection instead of their 401/400.
+
+### Fixed - tools that could damage or misplace work
+- `run_fusion_code_safe`: Fusion may return a different token for the same
+  feature later, which made existing features look new and get deleted. Items
+  are now also compared as entities.
+- `wrap_cut` / `project_to_surface`: a stale face id fell back to another face
+  and used that; it is now an error, as is an id found on several bodies (new
+  `body_index`).
+- `fillet_edges_smart`: a floor of 0 never ended, a radius below the floor was
+  never tried, unresolved edge ids were skipped, and a fillet that changed
+  nothing was kept as RESOLVED instead of ALREADY TANGENT.
+- `import_mesh` deleted the old mesh before the new file had loaded, replaced a
+  same-named mesh in another component, and failed in direct-modelling designs.
+- `respline` deleted the old spline before Fusion accepted the new points.
+- `activate_document` took the first partial match, so "Box" could pick
+  "Box lid". Exact name first, and an ambiguous one is refused.
+- `cut_prisms` and `commit_tool_body` left a stray tool body when the cut failed.
+- `move_component`, `copy_component` and `list_components` used
+  `Occurrence.transform`, which Fusion retired for returning wrong results.
+
+### Fixed - results that misled
+- `construction_plane_tangent` went around the body's centre, not the
+  cylinder's axis, and only suited vertical cylinders.
+- `list_edges` / `select_edges` averaged an edge's two ends, so arcs and hole
+  rims got a wrong midpoint and the z filter missed them.
+- `hole_on_face` measured the root component, so every hole in another component
+  warned "NO effect" (and stopped a batch). It could also cut the wrong profile.
+- Fillet volume checks expected `0.1*r^2*L`; a 90-degree edge is `0.215*r^2*L`.
+- `save_document` compared with the version that was opened, so saving an old
+  version was CONFIRMED by versions already there.
+- A refused call was reported as PROTOCOL MISMATCH without its reason.
+- `job_status` could hide output, depending on the previous call.
+- `list_joints` missed joints in sub-components and as-built joints; a rejected
+  joint left its helper sketches behind.
+- Now flagged instead of passing as success: failed `wrap_cut` profiles, skipped
+  `cut_prisms` cutters, a failed `force_delete_feature`, and a path
+  `sweep_tube_check` could only partly check.
+- Now refused instead of ignored or guessed: `at_mm` in `cross_section` when
+  `axis` equals `span_axis`, an incomplete `view_model` zoom, an unknown
+  `respline` plane, and malformed `run_batch` operations.
+
+### Tests
+330 tests (was 253). New: `test_fillet_tools.py`, `test_surface_tools.py`.
+
+
+## 1.10.0
+
+From a review of a long real-world session (an organic French-cleat hook)
+that ran on 1.9.1 and fell back to raw code 76 times. Five bugs, one safety
+gap, and the workarounds it kept repeating, now tools. Protocol unchanged (3).
+
+### Fixed - saving a new design failed when Fusion's active project broke
+`app.data.activeProject` raised InternalValidationError for a whole session
+while `app.data.activeHub.dataProjects` worked. `save_document` and
+`list_recent_designs` now resolve the project by `project_name`, else the
+active project, else the hub project with the most designs - and say which.
+A save-as into a folder that already holds that name is refused.
+
+### Fixed - save_document confirmed from Fusion's flags, not the cloud
+Every version save printed "CONFIRMED: modified flag cleared" with the version
+unchanged; the session polled the cloud itself each time. And one save-as
+returned True and cleared the flags with no cloud file. CONFIRMED now needs the
+cloud: the folder lists a higher version, or the new design (polled ~20 s,
+`SAVE_POLL_S`). Otherwise UNCONFIRMED, with recovery steps for a missing file.
+
+### Fixed - terse mode hid lines of failed jobs
+Compaction ran on any stdout without a trouble marker, including a job whose
+status was ERROR. It now applies to clean successes only.
+
+### Fixed - view presets assumed Z-up
+Fixed eye vectors made "front" look at a Y-up design from underneath (the
+session abandoned view_model after one shot). Named views now set
+`Camera.viewOrientation` (the ViewCube), which follows the design's up axis,
+falling back to the old presets with a note. Every capture prints the
+direction it actually looked.
+
+### Fixed - rollback counted timeline items
+1.9.x compared counts, so "deleted one, created three" read as +2: it removed
+two of the three new features, left one, and printed ROLLED BACK. It now
+snapshots entity tokens, deletes exactly the new items, re-checks, and names
+any pre-existing features the call deleted (which cannot be restored).
+
+### Added - warning when another client drives the same Fusion
+Two chats edited one document at once and deleted each other's work; the only
+clue was a skipped job number. The server sends `X-MCP-Client: <id> pid <n>`;
+the listener logs each job's client and returns `other_clients` (jobs since
+your previous one, by log position) on every response; the server prints a
+`*** WARNING` (which also stops a batch). ping / get_state / heartbeat report
+other clients seen in the last 10 minutes.
+
+### Added - tools for what the session hand-wrote
+- `import_mesh(filepath, name, units, replace, visible, component_name)`:
+  STL/OBJ/3MF as a mesh body in a base feature `<name> (mesh)` (Fusion's mesh
+  item named `<name> mesh`); re-import replaces it and keeps its visibility.
+- `capture_views(views_json, ...)`: several screenshots per call - ViewCube
+  views or explicit eye/target (mm), ortho or perspective, bodies shown/hidden
+  and restored, camera restored, throwaway first capture (the first after a
+  change can be stale). `view_model` gained `projection`, `show`, `hide`.
+- `export_f3d(filepath)`; `export_stl` gained `body_name` (solids or mesh
+  bodies, any component) and `binary`, and never opens the print utility.
+- `run_fusion_code_safe(..., probe=True)`: dry run - roll back everything the
+  code created even on success, instead of raising on purpose.
+- `math` is pre-imported for raw code.
+- `fusion_help('traps')`: setSymmetricExtent takes the TOTAL length;
+  visibility toggles mark the document modified; activeProject vs hub
+  projects; dataFile unreadable right after save-as; the silent second
+  save-as; version numbers lag saves; joint order and ground-to-parent;
+  raw-point construction points; Part vs Assembly; Y-up designs.
+
+### Tests
+253 tests. New: `test_save.py` (fake cloud with lagging versions, a broken
+active project, a save-as that creates nothing), `test_views.py` (a fake
+Y-up viewport), `test_mesh_export.py`, client tracking over real HTTP, and the
+delete-then-create rollback - the bug tests fail against 1.9.1.
+
+
 ## 1.9.1
 
 Six bugs found by running the tools in a live Fusion session - each written

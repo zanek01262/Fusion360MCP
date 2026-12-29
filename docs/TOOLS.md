@@ -93,15 +93,21 @@ report_volume_delta(_b, 'mycut'); assert_scale()
 (hard-crashes the host) and `defineAsOffset` (missing on this build). Use
 parametric edits / `offsetFeatures` / shell instead.
 
-### `run_fusion_code_safe(code)`
-Transactional `run_fusion_code`: records the timeline position and, on error,
-deletes every feature the call created, then **verifies** the timeline is back
-where it started. Prints `ROLLED BACK` only when it is; otherwise
-`ROLLBACK INCOMPLETE` with what's left. Features that were already past a
-rolled-back marker are left alone. A direct-modelling document (no timeline)
-says `NO ROLLBACK`. Your code runs as-is — it isn't re-indented, so multi-line
-strings are untouched and traceback line numbers are yours. Same injected
-helpers.
+### `run_fusion_code_safe(code, probe=False)`
+Transactional `run_fusion_code`. It snapshots the timeline first; on error it
+deletes **exactly the features the call created** — identified as entities, not by count,
+so a call that deletes old features and then builds new ones is undone
+correctly — and re-checks. `ROLLED BACK` only when none of the new features
+remain; otherwise `ROLLBACK INCOMPLETE` with their names. Pre-existing features
+the call **deleted** can't be restored, and are listed by name — so build the
+replacement first and delete the old one last. A direct-modelling document says
+`NO ROLLBACK`. Your code runs as-is (not re-indented), so multi-line strings and
+traceback line numbers are untouched. Same injected helpers.
+
+**`probe=True` is a dry run:** the code runs and its output comes back, then
+everything it created is rolled back even on success. Use it to test an
+operation — does this fillet fit, what would this cut remove — instead of
+raising an error on purpose to force a rollback.
 
 ### `clear_document()`
 Delete all bodies, sketches, and timeline features. Returns design to empty.
@@ -177,7 +183,8 @@ Call `hole_on_face` immediately after (single-slot; don't interleave).
 
 ### `hole_on_face(diameter_mm, u_mm, v_mm, depth_mm, through=False)`
 Drill into the stashed face. `(u, v)` are mm offsets from the face centroid
-along the face's own axes. `through=True` cuts all the way.
+along the face's own axes. `through=True` cuts all the way. If the face no longer
+exists, because an edit replaced it, this is an ERROR: run `sketch_on_face` again.
 
 ---
 
@@ -200,7 +207,8 @@ The best non-visual diagnostic for trapped voids, missed cuts, and wall
 thickness. Holds the two non-span axes at their mid-value (or at `at_mm` along
 `axis`) and sweeps `span_axis` across the bbox. **Pin the held axes explicitly**
 with `at_a_mm` / `at_b_mm` to scan through a specific feature — e.g. a vent tube
-at x=3.8: `cross_section(span_axis='y', at_a_mm=3.8)`.
+at x=3.8: `cross_section(span_axis='y', at_a_mm=3.8)`. `at_mm` needs `axis` and
+`span_axis` to differ; otherwise it would be ignored, so it is refused.
 Example: `cross_section(axis="z", at_mm=10, span_axis="x")` → reads off wall
 positions along X at Z=10 mm.
 
@@ -208,8 +216,8 @@ positions along X at Z=10 mm.
 ### `fillet_edges_smart(radius_mm, body_index=0, which="all", min_radius_mm=0.2, edge_tempids="", component_name="")`
 Fillet that **searches** for a working configuration: for each radius (halving
 down to `min_radius_mm`) it tries tangent-chain on then off, verifies the volume
-delta against `~0.1*r^2*L`, rolls back an overshoot, and reports which
-combination worked. Exists because a blend that fails at every constant radius,
+delta against `0.215*r^2*L` (a 90° edge), rolls back an overshoot, and reports
+which combination worked. Exists because a blend that fails at every constant radius,
 every variable radius, and as a chamfer can succeed on the *first* radius once
 tangent chaining gives it a run-out.
 
@@ -224,21 +232,40 @@ first. The tempId lets you re-select the same face later via
 `body.findByTempId(tempId)` in raw code — essential for multi-step face work.
 
 ### `list_edges(body_index=0, max_edges=40)`
-Edges with a stable **tempId**, length (mm), midpoint (mm), longest first. Use
+Edges with a stable **tempId**, length (mm), midpoint on the curve (mm; the centre
+for a closed edge such as a hole's rim), longest first. Use
 the tempId to target specific edges for fillets/chamfers in raw code.
 
 ---
 
 ## Visual feedback
 
-### `view_model(orientation="iso", zoom_x_mm=None, zoom_y_mm=None, zoom_z_mm=None, zoom_radius_mm=None)`
-Orient (iso/top/**bottom**/front/back/right/left), fit, screenshot, and
-**return the image**. An unrecognised orientation is an **ERROR**, not a silent
-fallback to iso. Pass `zoom_*_mm` + `zoom_radius_mm` to frame a small detail —
-inspecting a 4 mm feature on a 76 mm part is impossible with a whole-model fit.
+Named views (iso/top/bottom/front/back/left/right) are **Fusion's own
+ViewCube views**, so they follow the design's up axis — Y-up or Z-up. Before
+1.10.0 they were fixed Z-up camera vectors, and in a Y-up design "front" looked
+at the part from underneath. Every capture prints the direction the camera
+actually looked.
+
+### `view_model(orientation="iso", zoom_x_mm=None, zoom_y_mm=None, zoom_z_mm=None, zoom_radius_mm=None, width=800, height=600, projection="perspective", show="", hide="")`
+Orient, fit, screenshot, and **return the image**. An unrecognised orientation
+is an **ERROR**. Pass `zoom_*_mm` + `zoom_radius_mm` to frame a small detail.
+- `projection="ortho"` for true side views with no foreshortening.
+- `show` / `hide`: comma-separated body names. `show` isolates those bodies;
+  `hide` hides them. Visibility is restored afterwards — but Fusion still marks
+  the document modified.
+
+### `capture_views(views_json, width=800, height=600, projection="ortho", show="", hide="")`
+**Several screenshots in one call**, each returned as an image; the camera is
+put back as it was. `views_json` is a JSON list; each entry is either
+`{"orientation": "front"}` (fitted) or `{"eye": [x,y,z], "target": [x,y,z]}` in
+mm, with optional `"up"` (defaults to the design's up axis), `"extent_mm"`
+(visible width at the target; in perspective the eye moves along its line of sight
+to give it) and `"label"`. `show` / `hide` work as in `view_model`.
+Example — a side view plus a close-up:
+`'[{"orientation":"front","label":"side"},{"eye":[80,40,200],"target":[80,40,0],"extent_mm":60,"label":"arm"}]'`
 
 ### `set_view(orientation="iso")`
-Reposition the camera without returning an image.
+Reposition the camera (ViewCube view) without returning an image.
 
 ---
 
@@ -319,7 +346,8 @@ used construction points before 1.9.1, which Fusion refuses in parametric
 designs ("Environment is not supported").
 
 ### `list_joints()`
-All joints and their motion type.
+All joints and their motion type, including as-built joints and joints inside
+sub-components.
 
 ---
 
@@ -328,12 +356,36 @@ All joints and their motion type.
 ### `export_step(filepath)`
 STEP of the whole design. Absolute path, `.step`.
 
-### `export_stl(filepath, body_index=0, quality="medium")`
-STL of one body for 3D printing. `quality`: low/medium/high.
+### `export_stl(filepath, body_index=0, quality="medium", body_name="", binary=True)`
+STL of one body for 3D printing. `body_name` picks the body by name in any
+component — a solid **or a mesh body** — and is safer than `body_index`, which
+shifts as bodies come and go. `quality`: low/medium/high (solids only).
+`binary=True` writes binary STL. Never opens the print utility.
+
+### `export_f3d(filepath)`
+The whole design as a Fusion archive (`.f3d`): a complete local backup,
+independent of the cloud — and the recovery route when a save-as leaves a
+design with no cloud file (export, then upload the `.f3d` in the Fusion UI).
 
 ### `export_dxf(filepath, sketch_index=0, component_name="")`
 DXF of a sketch profile for laser/waterjet/flat stock. Selects sketch by index
 in root (or a named component).
+
+---
+
+## Meshes
+
+### `import_mesh(filepath, name, units="mm", replace=True, visible=None, component_name="")`
+Import an STL / OBJ / 3MF as a mesh body named `name` — e.g. a shape generated
+outside Fusion. `units` is the file's: mm / cm / m / in / ft. In a parametric
+design the mesh lands in a base feature named `<name> (mesh)`, and Fusion's
+auto-created mesh feature is named `<name> mesh`. `replace=True` (default)
+removes those two timeline items from an earlier import under the same name in
+the same component, and keeps that mesh's visibility unless `visible` is given.
+The old mesh goes only after the new one has loaded, so an unreadable file
+changes nothing. Direct-modelling designs work too. A same-named
+mesh that wasn't imported this way is left in place and reported. Prints the
+triangle count and bounding box in mm.
 
 ---
 
@@ -359,12 +411,13 @@ unreadable, and treating that as "unsaved" is precisely what causes a duplicate
 document to be created.
 
 ### `activate_document(name_or_index)`
-Make a specific open document active, by name substring or by the index shown in
-`document_report`. Use it to **bind to the user's document** rather than assuming
+Make a specific open document active, by name or by the index shown in
+`document_report`. An exact name wins; otherwise the text must match only **one**
+open document, or it is an ERROR listing the candidates. Use it to **bind to the user's document** rather than assuming
 the active one is right.
 
-### `save_document(name="", create_new=False, force_new_lineage=False)`
-Saves and then **verifies**. Never branches on a single flag:
+### `save_document(name="", create_new=False, force_new_lineage=False, project_name="")`
+Saves and then **verifies against the cloud**. Never branches on a single flag:
 
 | Situation | Action |
 |---|---|
@@ -373,19 +426,28 @@ Saves and then **verifies**. Never branches on a single flag:
 | Lineage **unreadable** | try `doc.save()` **first** (non-destructive; needs no `app.data`). If it fails, **stop** — no silent `saveAs` |
 | `create_new=True` | always `saveAs` — explicit new lineage |
 
-Reports version before/after and prints **CONFIRMED** only when an independent
-signal agrees (version bumped, modified cleared, or a lineage appeared).
-Otherwise it prints **UNCONFIRMED** and says not to report the document as
-saved. `force_new_lineage=True` overrides the guard deliberately.
+**CONFIRMED only when the cloud shows it**: the design's folder lists a higher
+version number, or a design with the new name appears. It waits up to ~20 s,
+because uploads lag the save call. Fusion's own flags are not proof: a save-as
+once returned True and cleared them without creating any cloud file. Otherwise
+it prints **UNCONFIRMED** and says not to report the document as saved — for a
+missing save-as file, with the recovery steps.
+
+New designs go to `project_name`, else the active project, else — when Fusion's
+active-project lookup fails, as it can for a whole session — the hub project
+with the most designs (the output names it and lists the others). A name that
+already exists in that folder is refused. `force_new_lineage=True` overrides the
+duplicate guard deliberately.
 
 ### `get_state()`
 Cheap cached state, now including **every open document** and its own
 **snapshot age**. If `fresh=False`, the user may have switched documents since —
 use `document_report()` before acting.
 
-### `list_recent_designs(limit=15)` / `open_document(design_id)` / `list_versions(design_id="")`
-All require `app.data`. When it is broken these **cannot be worked around** —
-ask the user to open or save the design in the Fusion UI rather than retrying.
+### `list_recent_designs(limit=15, project_name="")` / `open_document(design_id)` / `list_versions(design_id="")`
+`list_recent_designs` uses the same project fallback as `save_document`.
+`open_document` and `list_versions` need `app.data` file lookups; when those
+are broken, ask the user to open the design in the Fusion UI.
 
 
 ---
@@ -413,22 +475,28 @@ geometry) → `ground_component` base → `move_component` others →
 > closed splines on curved faces, `createRuledSurface`, loft between non-planar
 > closed splines, and `BRepBodyDefinition` all fail. Use these tools instead.
 
-### `wrap_cut(sketch_index=-1, depth_mm=1.0, face_tempids="", protrude=False, component_name="")`
+### `wrap_cut(sketch_index=-1, depth_mm=1.0, face_tempids="", protrude=False, component_name="", body_index=-1)`
 Wrap a flat sketch onto a **non-planar** face and cut to depth (`protrude=True`
 embosses outward). The primitive for Voronoi / text / texture on curved and
 revolved bodies.
 - `sketch_index=-1` uses the most recent sketch.
 - **Omit `face_tempids`** to auto-target the largest curved face — recommended,
-  because tempIds die the moment an operation splits faces.
+  because tempIds die the moment an operation splits faces. An id that no longer
+  resolves is an ERROR and nothing is cut. An id found on several bodies (they
+  are unique only within a body) needs `body_index`.
 - Cuts **per-profile with an individual volume check**, reporting
-  `ok / no-op / failed` counts. Read them.
+  `ok / no-op / failed` counts, with a `*** WARNING` if any profile did not cut.
 - A **no-op profile almost always fell outside the face's angular sector**: one
   flat sketch only wraps onto roughly a 70–100° sector. Split large patterns
   into sectors (0/90/180/270°) using `construction_plane_tangent`.
 
-### `project_to_surface(sketch_index=-1, face_tempid=0, component_name="")`
+### `project_to_surface(sketch_index=-1, face_tempid=0, component_name="", body_index=-1)`
 Project sketch curves onto a face without cutting — use it to see where a
-pattern will actually land before committing to `wrap_cut`.
+pattern will actually land before committing to `wrap_cut`. The curves land in a
+**new sketch**, `<sketch> projected` (Fusion refuses to project a sketch into
+itself), so afterwards pass `wrap_cut` the pattern's own `sketch_index`, which the
+output gives, instead of `-1`. Faces are chosen as in `wrap_cut`, and curves that
+could not be projected are reported.
 
 ### `construction_plane_offset(offset_mm, base="xy", component_name="")`
 Offset construction plane from a principal plane. Use this **instead of raw
@@ -440,6 +508,8 @@ the plane 10× too far and makes subsequent embosses silently no-op.
 ### `construction_plane_tangent(angle_deg=0.0, body_index=0, component_name="")`
 Plane tangent to the largest curved face at an angle around its axis. The
 reliable way to place sketches for **multi-sector wraps** on revolved bodies.
+Angle 0 is +X (+Y for a cylinder lying along X), counter-clockwise about the
+cylinder's own axis, wherever that axis is in the body.
 Echoes world position/normal. The plane is built from a sketch point, so each
 call leaves one **hidden reference sketch** named `mcp_tangent_ref_<angle>deg`;
 the plane depends on it, so don't delete it.
@@ -465,8 +535,8 @@ is re-selected, so it survives face-splitting.
 ```json
 [{"x":0,"y":0,"z":5,"w":4,"d":4,"h":20}]
 ```
-Reports volume delta and warns on a no-op. Hundreds of cutters complete as a
-single operation.
+Reports volume delta and warns on a no-op, and on any cutter that could not be
+built. Sizes must be > 0. Hundreds of cutters complete as a single operation.
 
 ### Rolling your own with `tbm()`
 Two helpers are injected into every raw-code namespace:
@@ -504,7 +574,8 @@ Select edges by predicate; returns a comma-separated **tempId list** ready to
 paste into `fillet_edges_smart(edge_tempids=...)`.
 - `face_pair` — substring match on the adjacent surface-type pair, e.g.
   `"Cylinder|Cone"`, or just `"Cone"` for any edge touching a cone.
-- `z_min_mm` / `z_max_mm` — edge **midpoint** z range.
+- `z_min_mm` / `z_max_mm` — edge **midpoint** z range (the centre, for a closed
+  edge such as a hole's rim).
 - `min_len_mm` / `max_len_mm` — length range.
 
 `list_edges` now reports the same **surface-type pair** per edge, so you don't
@@ -519,7 +590,7 @@ feature (a 1.3 mm rim annulus, say) while the volume delta still looks fine.
 ### `fillet_edges_smart(radius_mm, body_index=0, which="all", min_radius_mm=0.2, edge_tempids="", component_name="")`
 Pass the same `component_name` you gave `select_edges`, or its tempIds won't
 resolve. Searches radius × tangent-chain and verifies **two** ways:
-- **Volume** — delta vs `~0.1·r²·L`, catching a blend that propagated and *added*
+- **Volume** — delta vs `0.215·r²·L` (a 90° edge), catching a blend that propagated and *added*
   geometry far away.
 - **Topology** — which faces *disappeared*, warning when a face smaller than
   `4r²` was consumed. This is the opposite failure and volume checks miss it
@@ -527,7 +598,9 @@ resolve. Searches radius × tangent-chain and verifies **two** ways:
 
 Overshoots are rolled back and the search continues. **A zero delta at every
 radius is reported as a RESULT, not a failure** — it means the surfaces already
-meet tangentially and need no fillet, which is real design information.
+meet tangentially and need no fillet, which is real design information. Nothing
+is left in the timeline. An `edge_tempids` entry that no longer resolves is an
+ERROR, and nothing is filleted.
 
 ### `force_delete_feature(feature_name)`
 Escape hatch for a **mutual-reference deadlock** — two features each reporting
@@ -555,7 +628,8 @@ existing fit points but not add one. Points are given in **world mm** and mapped
 onto the chosen plane using the measured mappings.
 **Limitation, stated honestly:** recreating a curve *breaks* downstream
 references; Fusion has no true in-place respline. The tool reports every
-feature that became unhealthy so you can see the repair surface.
+feature that became unhealthy so you can see the repair surface. The old curve is
+deleted only once Fusion has accepted the new points.
 
 ---
 
@@ -569,8 +643,8 @@ called directly so their results and safety checks are not swallowed. An invalid
 batch — including one whose tool rejects its own arguments — is rejected before
 anything executes, with that tool's message.
 
-`stop_on_error=True` stops at the first op that **raises or reports a
-failure** in its output (`ERROR`, `WARNING`, `***`, `FAILED`, `NOT CREATED`,
+`import_mesh` and `export_f3d` are batchable too. `stop_on_error=True` stops at
+the first op that **raises or reports a failure** in its output (`ERROR`, `WARNING`, `***`, `FAILED`, `NOT CREATED`,
 `REFUSED`, `MISMATCH`, `UNCONFIRMED`) — most tools report failure by printing,
 not raising. `False` runs every op and lists the ones that failed or were
 flagged. Each op runs as its own compiled string, so `run_fusion_code` ops are
@@ -585,13 +659,14 @@ These are now checked rather than assumed:
 | Operation | What is verified |
 |---|---|
 | Any geometry tool | The active product **is a Design**. In a Drawing/CAM/Render workspace you get a clear error naming the workspace and document, not an obscure `.rootComponent` failure. |
-| `save_document` | Version bump / modified-flag cleared / lineage appeared → **CONFIRMED**, else **UNCONFIRMED**. |
 | `export_step` / `export_stl` / `export_dxf` | The export call's return value, **and** the file was written by *this* call (its modification time changed) with non-zero size → **CONFIRMED**. A file left at the path by an earlier export no longer passes. |
 | `set_parameter` | The stored expression is **read back** and compared. Fusion silently rejects or clamps expressions it dislikes. |
 | `rigid_joint` / `revolute_joint` / `joint_at_point` | The joint is **healthy** and its two points **coincide** in world space → **CONFIRMED**; otherwise **NOT SOLVED** / **UNCONFIRMED**. |
 | `ground_component` | Both grounding flags read back and match the request → **CONFIRMED**, else **NOT APPLIED**. |
 | `drill_hole` / `hole_on_face` / `tapped_hole` / `shell_body` | Volume delta, with a no-op warning. Holes cut only the target body. `tapped_hole` refuses a size it can't look up rather than guessing a drill. |
-| `run_fusion_code_safe` | After a failure, the timeline count is back where it started → **ROLLED BACK**, else **ROLLBACK INCOMPLETE**. |
+| `run_fusion_code_safe` | After a failure, none of the features the call created remain → **ROLLED BACK**, else **ROLLBACK INCOMPLETE**; deleted pre-existing features are named. |
+| `save_document` | The cloud folder shows the new version or the new design → **CONFIRMED**, else **UNCONFIRMED**. |
+| Every response | Another MCP client ran jobs in this Fusion session since your last call → a `*** WARNING` naming it. |
 | Component / occurrence names | Resolved or refused — never a silent fallback to the root component or to the first of several copies. |
 | `fillet_edges` / `fillet_edges_smart` | Volume delta **and** face topology (consumed faces). |
 | `cut_prisms` | Volume delta. |
@@ -658,14 +733,15 @@ Use `tl.item(i).entity.deleteMe()`. The TimelineObject exposes only
 ```python
 bf = root.features.baseFeatures.add()
 bf.startEdit()
-body = root.bRepBodies.add(tempBody, bf)
-name = body.name
+root.bRepBodies.add(tempBody, bf)      # returns the SOURCE body: edit mode only
 bf.finishEdit()
-# `body` is now unusable -> RuntimeError: ALL_TOOL_BODY_REFERENCE_LOST
-body = next(b for b in root.bRepBodies if b.name == name)   # re-fetch
+body = bf.bodies.item(0)               # the finished body
 ```
-Renaming through the stale handle also silently doesn't stick. `cut_prisms` and
-`commit_tool_body()` handle this internally.
+Using the source body afterwards raises `ALL_TOOL_BODY_REFERENCE_LOST`, and
+renaming through it silently doesn't stick. **Don't look it up by name either**
+(this page said to before 1.10.1): the finished copy gets a different name, so
+`Body1` found the cut's own target, and could have found an unrelated body.
+`cut_prisms` and `commit_tool_body()` handle this internally.
 
 ### Sketch entity properties return fresh wrappers — `is` is a trap
 ```python
@@ -699,7 +775,8 @@ lineage can't be created. Create the new document in the Fusion UI first.
 A tangent-chained fillet can propagate down a tangent-continuous surface and
 fill in a relief tens of mm away, reverting a bore radius, while reporting
 success with a valid body and no slivers. `fillet_edges` now checks the volume
-delta against `~0.1*r^2*L` and warns on an order-of-magnitude overshoot; the
+delta against `0.215*r^2*L` (a 90° edge) and warns on a 5× overshoot. An edge
+sharper than about 48° exceeds that legitimately, so check those by eye. The
 same check is available as `fillet_volume_sanity()` in raw code. `isTangentChain`
 is genuinely double-edged — it also *rescues* blends that have no run-out — so
 **verify, don't just try**: that's what `fillet_edges_smart` does.

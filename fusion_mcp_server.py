@@ -18,9 +18,12 @@ unit (centimeters) by dividing by 10. When writing raw code via
 run_fusion_code / run_fusion_code_safe, remember the API is in CM.
 """
 
+import inspect
 import os
 import re
 import tempfile
+import textwrap
+import uuid
 import requests
 from mcp.server.fastmcp import FastMCP, Image
 
@@ -62,7 +65,7 @@ def _compact(text: str) -> str:
 # The one version number. MCPListener.LISTENER_VERSION must match (the
 # listener lives in a separate folder, so it cannot import this);
 # tests/test_versions.py fails the build if any copy drifts.
-SERVER_VERSION = "1.9.1"
+SERVER_VERSION = "1.10.1"
 EXPECTED_PROTOCOL = 3
 
 # Auth token the listener writes at startup (see MCPListener.py). Read fresh on
@@ -71,13 +74,35 @@ EXPECTED_PROTOCOL = 3
 TOKEN_PATH = os.path.join(os.path.expanduser("~"), ".fusion_mcp", "listener_token")
 TOKEN_HEADER = "X-MCP-Token"
 
+# Identifies this server process to the listener, so it can tell us when ANOTHER
+# client has been running jobs in the same Fusion session. Two chats driving one
+# document once deleted each other's work, noticed only by a skipped job number.
+CLIENT_HEADER = "X-MCP-Client"
+CLIENT_ID = uuid.uuid4().hex[:8]
+CLIENT_LABEL = "pid {}".format(os.getpid())
+
 
 def _headers() -> dict:
+    h = {CLIENT_HEADER: "{} {}".format(CLIENT_ID, CLIENT_LABEL)}
     try:
         with open(TOKEN_PATH, encoding="utf-8") as f:
-            return {TOKEN_HEADER: f.read().strip()}
+            h[TOKEN_HEADER] = f.read().strip()
     except OSError:
-        return {}
+        pass
+    return h
+
+
+def _others_note(data: dict, since: str = "since your last call") -> str:
+    """A loud WARNING when other clients ran jobs in this Fusion session."""
+    others = data.get("other_clients") or []
+    if not others:
+        return ""
+    parts = ["{} ran {} job(s), last one {}s ago".format(
+        o.get("client"), o.get("jobs"), o.get("seconds_ago")) for o in others]
+    return ("*** WARNING: another MCP client is driving this Fusion session ({}) "
+            "- {}. Two clients editing one document overwrite each other's work. "
+            "Stop and check with the user before changing anything. ***"
+            .format(since, "; ".join(parts)))
 
 
 def _refused(r) -> str:
@@ -137,12 +162,22 @@ def _fmt_envelope(data: dict) -> str:
     if status in ("ok", "error") and data.get("stdout_bytes") == 0 and not data.get("traceback"):
         head += "  (no output captured)"
     parts = [head]
+    note = _others_note(data)
+    if note:
+        parts.append(note)
     out = data.get("stdout", "")
-    if out:
-        parts.append(_compact(out).rstrip())
     tb = data.get("traceback", "")
+    if out:
+        # Compaction is for CLEAN successes only: it used to drop lines from a
+        # failed job whose stdout happened to carry no trouble marker.
+        clean = status == "ok" and not tb
+        parts.append((_compact(out) if clean else out).rstrip())
     if tb:
         parts.append("TRACEBACK:\n" + tb.rstrip())
+    if status == "error" and not out and not tb and data.get("output") not in (None, "", "OK"):
+        # refused before it became a job (stability guard, malformed request):
+        # the reason is only in `output`
+        parts.append(data["output"])
     if over and status == "running":
         parts.append("NOTE: this job has run past its {}s budget and is STILL "
                      "RUNNING in Fusion - it has not failed. Poll job_status('{}'):"
@@ -173,7 +208,8 @@ BATCHABLE = {
     "create_component", "box_in_component", "move_component",
     "copy_component", "ground_component", "rigid_joint", "revolute_joint",
     "joint_at_point", "construction_plane_offset", "construction_plane_tangent",
-    "export_step", "export_stl", "export_dxf", "set_view", "run_fusion_code",
+    "export_step", "export_stl", "export_dxf", "export_f3d", "import_mesh",
+    "set_view", "run_fusion_code",
 }
 
 
@@ -231,15 +267,15 @@ def _send(code: str, compact: bool = True) -> str:
         return "CONNECTION ERROR: {}".format(e)
 
 
-# Camera presets shared by view_model / set_view. 'bottom' included; an
-# unrecognised orientation is reported as an ERROR rather than silently
-# falling back to iso.
-# NOTE: braces are doubled because these fragments are concatenated into
-# templates that are then passed through .format().
-VIEWS = ("eyes = {{'iso':(10,-10,10),'top':(0,0,10),'bottom':(0,0,-10),"
-         "'front':(0,-10,0),'back':(0,10,0),'right':(10,0,0),'left':(-10,0,0)}}\n")
-UPS = ("ups = {{'iso':(0,0,1),'top':(0,1,0),'bottom':(0,-1,0),"
-       "'front':(0,0,1),'back':(0,0,1),'right':(0,0,1),'left':(0,0,1)}}\n")
+# Named camera views. They map to Fusion's own ViewCube orientations, which
+# follow each design's up axis: fixed eye vectors assumed Z-up, so in a Y-up
+# design "front" looked at the part from underneath (seen live).
+ORIENTATIONS = ("iso", "top", "bottom", "front", "back", "left", "right")
+# FastMCP: a tool returning [text, Image, ...] must opt out of structured output
+# (older SDKs have no such switch and convert lists the same way by default).
+_LIST_TOOL = ({"structured_output": False}
+              if "structured_output" in inspect.signature(FastMCP.tool).parameters
+              else {})
 
 
 def _send_async(code: str) -> str:
@@ -258,10 +294,12 @@ def _send_async(code: str) -> str:
             return refused
         d = r.json()
         pm = _check_protocol(d)
-        if pm:
-            return pm
+        if pm or d.get("status") != "queued":
+            return pm or _fmt_envelope(d)    # refused before it became a job
         jid = d.get("job_id")
-        return ("STATUS: QUEUED  [job {}]\n"
+        note = _others_note(d)
+        return (("{}\n".format(note) if note else "") +
+                "STATUS: QUEUED  [job {}]\n"
                 "Started as a background job so the channel is not blocked.\n"
                 "Poll job_status('{}') for incremental progress and the final "
                 "result.".format(jid, jid))
@@ -294,11 +332,13 @@ def ping_fusion() -> str:
                     "in separate folders - the listener lives in Fusion's AddIns "
                     "folder. Update whichever is older, then Stop/Run the add-in."
                     .format(SERVER_VERSION, lv))
+        note = _others_note(d, "in the last 10 minutes")
         return ("SUCCESS:\nserver v{} | listener v{} | alive={} busy={} "
-                "current_job={} idle_seconds={}\n{}{}"
+                "current_job={} idle_seconds={}\n{}{}{}"
                 .format(SERVER_VERSION, lv, d.get("alive"), d.get("busy"),
                         d.get("current_job"), d.get("idle_seconds"),
-                        d.get("output", ""), warn))
+                        d.get("output", ""), warn,
+                        "\n" + note if note else ""))
     except Exception as e:
         return ("CONNECTION ERROR: {}\nOpen Fusion 360 and start the MCPListener "
                 "add-in (Utilities > Add-Ins > MCPListener > Run).".format(e))
@@ -355,6 +395,9 @@ def get_state() -> str:
             d.get("timeline_features")))
         lines.append("busy: {}  current_job: {}".format(
             d.get("busy"), d.get("current_job")))
+        note = _others_note(d, "in the last 10 minutes")
+        if note:
+            lines.append(note)
         return "SUCCESS:\n" + "\n".join(lines)
     except Exception as e:
         return "CONNECTION ERROR: {}".format(e)
@@ -468,12 +511,15 @@ def document_report() -> str:
 
 @mcp.tool()
 def activate_document(name_or_index: str) -> str:
-    """Make a specific OPEN document active, by name (substring, case-insensitive)
-    or by the index shown in document_report. Every other tool operates on the
+    """Make a specific OPEN document active, by name (case-insensitive: the exact
+    name, else a substring that only ONE open document matches) or by the index
+    shown in document_report. Every other tool operates on the
     ACTIVE document, so if the user is working in one design and Fusion has
     another active, work silently lands in the wrong file. Use this to bind to
     the user's document instead of assuming. Confirms the switch by reporting the
     active document afterwards."""
+    if not name_or_index.strip():
+        return "ERROR: give a document name or index (see document_report)"
     code = (
         "sel = {sel!r}\n"
         "target = None\n"
@@ -485,15 +531,22 @@ def activate_document(name_or_index: str) -> str:
         "    else:\n"
         "        print('ERROR: index %d out of range (0..%d)' % (i, n-1))\n"
         "else:\n"
+        "    named = []\n"
         "    for i in range(n):\n"
-        "        d = app.documents.item(i)\n"
         "        try:\n"
-        "            if sel.lower() in d.name.lower():\n"
-        "                target = d\n"
-        "                break\n"
+        "            named.append((i, app.documents.item(i).name))\n"
         "        except Exception:\n"
         "            pass\n"
-        "    if target is None:\n"
+        "    # the first substring match used to win: 'Box' could activate 'Box lid'\n"
+        "    hits = ([i for i, nm in named if nm.lower() == sel.lower()]\n"
+        "            or [i for i, nm in named if sel.lower() in nm.lower()])\n"
+        "    if len(hits) == 1:\n"
+        "        target = app.documents.item(hits[0])\n"
+        "    elif hits:\n"
+        "        print('ERROR: %r matches %d open documents (%s) - pass the index'\n"
+        "              % (sel, len(hits), ', '.join('[%d] %s' % (i, nm)\n"
+        "                 for i, nm in named if i in hits)))\n"
+        "    else:\n"
         "        print('ERROR: no open document matching %r' % sel)\n"
         "        print('open: ' + ', '.join(\n"
         "            [app.documents.item(i).name for i in range(n)]))\n"
@@ -501,7 +554,7 @@ def activate_document(name_or_index: str) -> str:
         "    try:\n"
         "        target.activate()\n"
         "    except Exception as _e:\n"
-        "        print('activate() failed: ' + str(_e)[:80])\n"
+        "        print('ERROR: activate() failed: ' + str(_e)[:80])\n"
         "    print('active document is now: ' + app.activeDocument.name)\n"
     ).format(sel=name_or_index)
     return _send(code, compact=False)
@@ -523,10 +576,12 @@ def run_async(code: str) -> str:
             return refused
         d = r.json()
         pm = _check_protocol(d)
-        if pm:
-            return pm
+        if pm or d.get("status") != "queued":
+            return pm or _fmt_envelope(d)    # refused before it became a job
         jid = d.get("job_id")
-        return ("SUCCESS:\nstarted job {} (status: {}). Poll job_status('{}') "
+        note = _others_note(d)
+        return (("{}\n".format(note) if note else "") +
+                "SUCCESS:\nstarted job {} (status: {}). Poll job_status('{}') "
                 "for progress and the final result.".format(jid, d.get("status"), jid))
     except Exception as e:
         return "CONNECTION ERROR: {}".format(e)
@@ -552,6 +607,9 @@ def job_status(job_id: str) -> str:
             return refused
         if r.status_code == 404:
             return "ERROR: no such job_id {}".format(job_id)
+        # Whatever the PREVIOUS tool call asked for decided whether this
+        # output lost its detail lines. A polled job is always shown in full.
+        _compact_next[0] = False
         return _fmt_envelope(r.json())
     except Exception as e:
         return "CONNECTION ERROR: {}".format(e)
@@ -562,7 +620,7 @@ def job_status(job_id: str) -> str:
 @mcp.tool()
 def run_fusion_code(code: str) -> str:
     """Execute arbitrary Python inside the running Fusion 360 session.
-    [server v1.9.1 - if this looks old, Claude Desktop is showing a CACHED tool
+    [server v1.10.1 - if this looks old, Claude Desktop is showing a CACHED tool
      schema; fully restart it.]
 
     `adsk`, `app`, `ui` are in scope, plus ~30 injected helpers. Fusion's API is
@@ -584,77 +642,123 @@ def run_fusion_code(code: str) -> str:
     return _send(code)
 
 
+# Generated-code fragment: which timeline items are new since a snapshot.
+# run_fusion_code_safe DELETES what this reports, so it must never report a
+# pre-existing feature. Equal entity tokens do mean the same feature, but
+# Fusion documents that a token "can be different over time" and must not be
+# compared to tell entities apart - so whatever the tokens leave unmatched is
+# compared entity to entity before it counts as different.
+_TIMELINE_DIFF = (
+    "def _mcp_tl_list(tl):\n"
+    "    out = []       # one entry per item, always, so indices line up\n"
+    "    for i in range(tl.count):\n"
+    "        ent, tok, name = None, None, '?'\n"
+    "        try:\n"
+    "            it = tl.item(i)\n"
+    "            name = it.name\n"
+    "            ent = it.entity\n"
+    "            tok = ent.entityToken\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "        out.append((ent, tok or 'name:' + str(name), name))\n"
+    "    return out\n"
+    "def _mcp_tl_same(a, b):\n"
+    "    try:\n"
+    "        return a is not None and b is not None and bool(a == b)\n"
+    "    except Exception:\n"
+    "        return False\n"
+    "def _mcp_tl_not_in(items, others):\n"
+    "    # indices of `items` that have no counterpart in `others`\n"
+    "    mine = set(t for _e, t, _n in items)\n"
+    "    theirs = set(t for _e, t, _n in others)\n"
+    "    rest = [e for e, t, _n in others if t not in mine]\n"
+    "    return [i for i, (e, t, _n) in enumerate(items) if t not in theirs\n"
+    "            and not any(_mcp_tl_same(e, o) for o in rest)]\n"
+)
+
+
 @mcp.tool()
-def run_fusion_code_safe(code: str) -> str:
+def run_fusion_code_safe(code: str, probe: bool = False) -> str:
     """Transactional version of run_fusion_code.
 
-    Records the timeline position first; if the code raises, deletes every
-    feature the call created and VERIFIES the timeline is back where it
-    started - it prints ROLLED BACK only when it is, and ROLLBACK INCOMPLETE
-    otherwise. Use for multi-step / risky operations so partial failures don't
-    leave orphaned geometry. Parametric documents only (design history on, the
-    default): a direct-modelling document has no timeline, and says so.
+    Snapshots the timeline first. If the code raises, every feature the call
+    CREATED is deleted - identified as entities, not by counting, so a call
+    that deletes old features and then builds new ones is still undone
+    correctly - and the
+    timeline is re-checked: ROLLED BACK only when none of the new features
+    remain, ROLLBACK INCOMPLETE otherwise. Pre-existing features the call
+    DELETED cannot be restored; they are listed by name. So build the
+    replacement first and delete the old one last (or use retire_body).
 
-    Same injected helpers as run_fusion_code (mm(), assert_scale(),
-    total_volume(), report_volume_delta(), sliver_face_count(),
-    log_sketch_areas(), delete_face()). Use mm() for inputs; never hand-divide.
+    probe=True is a dry run: the code runs and its output comes back, then
+    everything it created is rolled back even on success - for testing an
+    operation (does this fillet fit? what would this cut remove?) without
+    keeping it. Instead of raising on purpose to force a rollback.
+
+    Parametric documents only (design history on, the default): a direct-
+    modelling document has no timeline, and says so. Same injected helpers as
+    run_fusion_code. Use mm() for inputs; never hand-divide.
     """
     # The user's code runs as a compiled string, not re-indented into a try:
-    # block - indenting rewrote multi-line string literals and shifted every
-    # traceback line number. Wrapper names are _mcp_-prefixed so the user's
-    # code cannot clobber them.
+    # block (that rewrote multi-line strings and shifted traceback lines).
+    # Wrapper names are _mcp_-prefixed so the user's code cannot clobber them.
     wrapped = (
         "import traceback as _mcp_tb\n"
+        "_MCP_USER_CODE = " + repr(code) + "\n"
+        "_MCP_PROBE = " + repr(bool(probe)) + "\n"
+        + _TIMELINE_DIFF +
         "_mcp_tl = None\n"
         "try:\n"
         "    _mcp_tl = _require_design().timeline\n"
-        "    _mcp_count0 = _mcp_tl.count\n"
-        "    _mcp_marker0 = _mcp_tl.markerPosition\n"
+        "    _mcp_before = _mcp_tl_list(_mcp_tl)\n"
         "except Exception:\n"
         "    _mcp_tl = None\n"
-        "_MCP_USER_CODE = " + repr(code) + "\n"
-        "try:\n"
-        "    exec(compile(_MCP_USER_CODE, '<mcp>', 'exec'), globals())\n"
-        "    print('[safe] committed')\n"
-        "except Exception:\n"
-        "    _mcp_msg = _mcp_tb.format_exc()\n"
+        "def _mcp_undo(reason):\n"
         "    if _mcp_tl is None:\n"
         "        print('[safe] *** NO ROLLBACK: this document has no timeline '\n"
-        "              '(direct modelling) - any partial changes remain. ***')\n"
+        "              '(direct modelling) - any changes remain. ***')\n"
+        "        return\n"
+        "    created = _mcp_tl_not_in(_mcp_tl_list(_mcp_tl), _mcp_before)\n"
+        "    fails = []\n"
+        "    for i in reversed(created):\n"
+        "        try:\n"
+        "            ent = _mcp_tl.item(i).entity   # TimelineObject has no deleteMe\n"
+        "            if ent is None:\n"
+        "                fails.append('index %d: no entity' % i)\n"
+        "            else:\n"
+        "                ent.deleteMe()\n"
+        "        except Exception as _de:\n"
+        "            fails.append('index %d: %s' % (i, str(_de)[:60]))\n"
+        "    now = _mcp_tl_list(_mcp_tl)\n"
+        "    left = [now[i][2] for i in _mcp_tl_not_in(now, _mcp_before)]\n"
+        "    gone = [_mcp_before[i][2] for i in _mcp_tl_not_in(_mcp_before, now)]\n"
+        "    if not created:\n"
+        "        print('[safe] nothing to roll back - the call created no features')\n"
+        "    elif left:\n"
+        "        print('[safe] *** ROLLBACK INCOMPLETE: %d of %d feature(s) created by '\n"
+        "              'this call are still in the timeline (%s). Inspect with '\n"
+        "              'get_model_state before continuing. ***'\n"
+        "              % (len(left), len(created), ', '.join(left[:8])))\n"
+        "        for f in fails[:5]:\n"
+        "            print('       ' + f)\n"
         "    else:\n"
-        "        # New features are inserted AT the marker, so this call's own\n"
-        "        # features occupy [marker0, marker0 + n). Anything that was\n"
-        "        # already past a rolled-back marker is not ours and is kept.\n"
-        "        _mcp_n = _mcp_tl.count - _mcp_count0\n"
-        "        _mcp_fail = []\n"
-        "        for _mcp_i in range(_mcp_marker0 + _mcp_n - 1, _mcp_marker0 - 1, -1):\n"
-        "            try:\n"
-        "                # TimelineObject has no deleteMe - delete its entity\n"
-        "                _mcp_ent = _mcp_tl.item(_mcp_i).entity\n"
-        "                if _mcp_ent is None:\n"
-        "                    _mcp_fail.append('index %d: no entity' % _mcp_i)\n"
-        "                else:\n"
-        "                    _mcp_ent.deleteMe()\n"
-        "            except Exception as _mcp_e:\n"
-        "                _mcp_fail.append('index %d: %s' % (_mcp_i, str(_mcp_e)[:60]))\n"
-        "        _mcp_left = _mcp_tl.count - _mcp_count0\n"
-        "        if _mcp_n < 0:\n"
-        "            print('[safe] *** this call DELETED %d feature(s) before failing;'\n"
-        "                  ' rollback cannot restore deleted features. ***' % -_mcp_n)\n"
-        "        elif _mcp_n == 0:\n"
-        "            print('[safe] nothing to roll back - the error came before any '\n"
-        "                  'feature was created')\n"
-        "        elif _mcp_left <= 0:\n"
-        "            print('[safe] ROLLED BACK after error: removed %d feature(s), '\n"
-        "                  'timeline is back to %d item(s)' % (_mcp_n, _mcp_tl.count))\n"
-        "        else:\n"
-        "            print('[safe] *** ROLLBACK INCOMPLETE: %d of %d feature(s) '\n"
-        "                  'created by this call are still in the timeline. Inspect '\n"
-        "                  'with get_model_state before continuing. ***'\n"
-        "                  % (_mcp_left, _mcp_n))\n"
-        "            for _mcp_f in _mcp_fail[:5]:\n"
-        "                print('       ' + _mcp_f)\n"
+        "        print('[safe] %s: removed the %d feature(s) this call created'\n"
+        "              % (reason, len(created)))\n"
+        "    if gone:\n"
+        "        print('[safe] *** this call DELETED %d pre-existing feature(s) (%s). '\n"
+        "              'Rollback cannot restore deleted features. ***'\n"
+        "              % (len(gone), ', '.join(gone[:8])))\n"
+        "try:\n"
+        "    exec(compile(_MCP_USER_CODE, '<mcp>', 'exec'), globals())\n"
+        "except (Exception, SystemExit):     # sys.exit() is not an Exception\n"
+        "    _mcp_msg = _mcp_tb.format_exc()\n"
+        "    _mcp_undo('ROLLED BACK after error')\n"
         "    raise Exception(_mcp_msg)\n"
+        "if _MCP_PROBE:\n"
+        "    _mcp_undo('probe rolled back')\n"
+        "    print('[safe] probe only - nothing was kept')\n"
+        "else:\n"
+        "    print('[safe] committed')\n"
     )
     return _send(wrapped)
 
@@ -949,17 +1053,18 @@ def fillet_edges(radius_mm: float, body_index: int = 0, which: str = "all") -> s
         "    _after = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
         "    _delta = _after - _before\n"
         "    print('filleted ' + str(edges.count) + ' edges (which={w}, r={rmm}mm)')\n"
-        "    # A fillet of radius r along length L changes volume by at most\n"
-        "    # ~0.1*r^2*L. A big overshoot means the blend propagated past the\n"
-        "    # intended edges (tangent chain running into adjacent geometry).\n"
+        "    # A fillet of radius r along a 90-degree edge of length L changes\n"
+        "    # volume by (1 - pi/4)*r^2*L = 0.215*r^2*L. A 5x overshoot means the\n"
+        "    # blend propagated past the intended edges (tangent chain running\n"
+        "    # into adjacent geometry) - or an edge sharper than ~48 degrees.\n"
         "    # Fusion reports SUCCESS and the body stays valid, so this is the\n"
         "    # only cheap detector.\n"
-        "    _exp = 0.1 * ({rmm} ** 2) * _len_mm\n"
+        "    _exp = 0.215 * ({rmm} ** 2) * _len_mm\n"
         "    _act = abs(_delta) * 1000.0\n"
-        "    print('  volume delta %.2f mm^3 (expected <= ~%.2f for r=%s, L=%.1fmm)'\n"
+        "    print('  volume delta %.2f mm^3 (expected ~%.2f for r=%s, L=%.1fmm at 90 degrees)'\n"
         "          % (_act, _exp, {rmm}, _len_mm))\n"
-        "    if _exp > 0 and _act > 10.0 * _exp:\n"
-        "        print('  *** WARNING: %.1fx the expected maximum - the fillet '\n"
+        "    if _exp > 0 and _act > 5.0 * _exp:\n"
+        "        print('  *** WARNING: %.1fx the expected amount - the fillet '\n"
         "              'likely propagated BEYOND the selected edges and may have '\n"
         "              'filled in geometry elsewhere. Verify with cross_section.'\n"
         "              % (_act / _exp))\n"
@@ -1270,10 +1375,19 @@ def hole_on_face(diameter_mm: float, u_mm: float, v_mm: float,
         "root = design.rootComponent\n"
         "if face is None:\n"
         "    print('ERROR: no face selected - call sketch_on_face first')\n"
+        "elif not face.isValid:\n"
+        "    print('ERROR: the selected face no longer exists (the body changed, or '\n"
+        "          'its document was closed) - call sketch_on_face again')\n"
         "else:\n"
-        "    _before = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
         "    comp = face.body.parentComponent\n"
-        "    sk = comp.sketches.add(face)\n"
+        "    # measured in the face's OWN component: the root's bodies do not\n"
+        "    # change when a component's do, so every such hole read as a no-op\n"
+        "    def _vol():\n"
+        "        return sum((b.volume if b.isValid else 0) for b in comp.bRepBodies)\n"
+        "    _before = _vol()\n"
+        "    # sketches.add(face) also projects the face's edges, making a second\n"
+        "    # profile (the face around the hole) that item(0) could pick instead\n"
+        "    sk = comp.sketches.addWithoutEdges(face)\n"
         "    ctr2d = sk.modelToSketchSpace(face.centroid)\n"
         "    cpt = adsk.core.Point3D.create(ctr2d.x + {u}, ctr2d.y + {v}, 0)\n"
         "    sk.sketchCurves.sketchCircles.addByCenterRadius(cpt, {R})\n"
@@ -1287,8 +1401,7 @@ def hole_on_face(diameter_mm: float, u_mm: float, v_mm: float,
         "    else:\n"
         "        inp.setDistanceExtent(False, adsk.core.ValueInput.createByReal(-{D}))\n"
         "    ext.add(inp)\n"
-        "    _after = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
-        "    _delta = _after - _before\n"
+        "    _delta = _vol() - _before\n"
         "    print('hole on face at u={um} v={vm} mm | volume delta: {{:+.4f}} cm^3'.format(_delta))\n"
         "    if abs(_delta) < 1e-7:\n"
         "        print('WARNING: volume delta ~ZERO - cut had NO effect (missed body / wrong face / depth).')\n"
@@ -1409,6 +1522,13 @@ def cross_section(body_index: int = 0, axis: str = "z", at_mm: float = None,
     Sweeps `span_axis` across the bbox, holding the other two axes at their mid
     value (or at `at_mm` along `axis`). Pin the held axes with at_a_mm/at_b_mm
     to scan through a specific feature, e.g. span_axis='y', at_a_mm=3.8."""
+    if axis not in ("x", "y", "z") or span_axis not in ("x", "y", "z"):
+        return "ERROR: axis and span_axis must be 'x', 'y' or 'z' (got {!r}, {!r})".format(
+            axis, span_axis)
+    if at_mm is not None and axis == span_axis:
+        return ("ERROR: at_mm fixes `axis`, but the scan runs along that same axis "
+                "({0}), so it would be ignored. Pass a different axis or span_axis, "
+                "or pin the held axes with at_a_mm / at_b_mm.".format(axis))
     at_expr = "None" if at_mm is None else str(at_mm / 10.0)
     code = (
         "design = _require_design()\n"
@@ -1526,10 +1646,26 @@ def list_faces(body_index: int = 0, max_faces: int = 40) -> str:
     return _send(code, compact=False)
 
 
+# Generated-code fragment: the point half-way ALONG an edge (cm). Averaging the
+# end points gave the middle of the chord, which is off the curve for an arc -
+# an arch from z=0 up to z=20 and back read as z=0, so select_edges' z filter
+# picked the wrong edges. A closed edge (a hole's rim) gives its centre.
+_EDGE_MID = (
+    "def _mcp_edge_mid(e):\n"
+    "    ev = e.evaluator\n"
+    "    _ok, t0, t1 = ev.getParameterExtents()\n"
+    "    _ok, m = ev.getPointAtParameter((t0 + t1) / 2.0)\n"
+    "    _ok, a, b = ev.getEndPoints()\n"
+    "    if a.distanceTo(b) < 1e-6:\n"
+    "        return ((a.x + m.x) / 2.0, (a.y + m.y) / 2.0, (a.z + m.z) / 2.0)\n"
+    "    return (m.x, m.y, m.z)\n"
+)
+
+
 @mcp.tool()
 def list_edges(body_index: int = 0, max_edges: int = 40) -> str:
-    """List a body's edges with a stable tempId, length (mm), midpoint (mm), and
-    the ADJACENT SURFACE-TYPE PAIR (e.g. Cylinder|Cone) - which is how you
+    """List a body's edges with a stable tempId, length (mm), midpoint (mm; the
+    centre, for a closed edge such as a hole's rim), and the ADJACENT SURFACE-TYPE PAIR (e.g. Cylinder|Cone) - which is how you
     actually target a fillet. Sorted longest first. Degenerate edges (zero
     length or <2 faces) are skipped and counted, so iteration never raises
     'Bad index parameter'. Feed the tempIds to select_edges/fillet_edges_smart."""
@@ -1537,6 +1673,7 @@ def list_edges(body_index: int = 0, max_edges: int = 40) -> str:
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "body = root.bRepBodies.item(%d)\n"
+        + _EDGE_MID +
         "rows = []\n"
         "skipped = 0\n"
         "for e in body.edges:\n"
@@ -1546,9 +1683,7 @@ def list_edges(body_index: int = 0, max_edges: int = 40) -> str:
         "        if e.faces.count < 2 or e.length*10 < 1e-4:\n"
         "            skipped += 1\n"
         "            continue\n"
-        "        ev = e.evaluator\n"
-        "        ok, sp, ep = ev.getEndPoints()\n"
-        "        mid = ((sp.x+ep.x)/2*10, (sp.y+ep.y)/2*10, (sp.z+ep.z)/2*10)\n"
+        "        mid = tuple(v * 10 for v in _mcp_edge_mid(e))\n"
         "        L = e.length*10\n"
         "        fa = type(e.faces.item(0).geometry).__name__\n"
         "        fb = type(e.faces.item(1).geometry).__name__\n"
@@ -1585,11 +1720,13 @@ def heartbeat() -> str:
         pm = _check_protocol(d)
         if pm:
             return pm
+        note = _others_note(d, "in the last 10 minutes")
         return ("SUCCESS (Fusion ALIVE):\nbusy={} current_job={} idle_seconds={}\n"
                 "If busy=True a job is still running - poll job_status. If you "
                 "expected a result and busy=False, the op finished; call "
                 "get_state() or get_model_state().".format(
-                    d.get('busy'), d.get('current_job'), d.get('idle_seconds')))
+                    d.get('busy'), d.get('current_job'), d.get('idle_seconds'))
+                + ("\n" + note if note else ""))
     except Exception as e:
         return ("LISTENER NOT RESPONDING ({}).\nFusion likely crashed or the "
                 "add-in stopped. Restart it: Shift+S > Add-Ins > MCPListener > "
@@ -1599,110 +1736,328 @@ def heartbeat() -> str:
 # ==========================================================================
 # VISUAL FEEDBACK
 # ==========================================================================
+def _capture_program(shots, width, height, projection, show, hide,
+                     restore_camera, warmup_path):
+    """Generated code that takes one screenshot per shot.
+
+    Each shot is a dict (lengths in cm): {'orientation': name} or
+    {'eye': (x,y,z), 'target': (x,y,z), 'up': (x,y,z) or None}, plus optional
+    'zoom': (cx, cy, cz, radius) or 'extent' (visible width), 'path' and
+    'label'. Named orientations go through Fusion's ViewCube, so they follow
+    the design's up axis; an explicit view with no 'up' uses that axis too.
+    Bodies are shown/hidden for the shots and always restored."""
+    head = ("SHOTS = {!r}\nW, H = {!r}, {!r}\nORTHO = {!r}\nSHOW = {!r}\n"
+            "HIDE = {!r}\nRESTORE_CAMERA = {!r}\nWARMUP = {!r}\n").format(
+                shots, int(width), int(height), projection == "ortho",
+                list(show), list(hide), bool(restore_camera), warmup_path)
+    return head + (
+        "import math\n"
+        "vp = app.activeViewport\n"
+        "design = _require_design()\n"
+        "_bodies = []\n"
+        "for _c in design.allComponents:\n"
+        "    _bodies.extend(list(_c.bRepBodies) + list(_c.meshBodies))\n"
+        "_names = sorted(set(b.name for b in _bodies))\n"
+        "_missing = [n for n in SHOW + HIDE if n not in _names]\n"
+        "if _missing:\n"
+        "    raise RuntimeError('no body named %s. Bodies: %s'\n"
+        "                       % (', '.join(repr(n) for n in _missing), ', '.join(_names)))\n"
+        "_vis0 = [(b, b.isLightBulbOn) for b in _bodies]\n"
+        "_cam0 = vp.camera\n"
+        "_cam0.isSmoothTransition = False   # no animation into the next capture\n"
+        "_VC = dict(iso='IsoTopRightViewOrientation', top='TopViewOrientation',\n"
+        "           bottom='BottomViewOrientation', front='FrontViewOrientation',\n"
+        "           back='BackViewOrientation', left='LeftViewOrientation',\n"
+        "           right='RightViewOrientation')\n"
+        "def _set_type(t):\n"
+        "    # always on its own: extents or an eye distance assigned together\n"
+        "    # with a new camera type are lost (measured live)\n"
+        "    cam = vp.camera\n"
+        "    if cam.cameraType != t:\n"
+        "        cam.isSmoothTransition = False\n"
+        "        cam.cameraType = t\n"
+        "        vp.camera = cam\n"
+        "def _orient(name):\n"
+        "    cam = vp.camera\n"
+        "    cam.isSmoothTransition = False\n"
+        "    try:\n"
+        "        cam.viewOrientation = getattr(adsk.core.ViewOrientations, _VC[name])\n"
+        "        # isFitView makes the turn take effect at once. Without it the\n"
+        "        # viewport turns an event cycle or two LATER, so the camera read\n"
+        "        # back below was still the old one - and setting that again undid\n"
+        "        # the turn: 'front' came out as whatever was on screen before.\n"
+        "        cam.isFitView = True\n"
+        "        vp.camera = cam\n"
+        "        adsk.doEvents()\n"
+        "        return vp.camera, 'ViewCube ' + name\n"
+        "    except Exception as _oe:\n"
+        "        # fixed Z-up presets, used only if the ViewCube route fails\n"
+        "        eyes = dict(iso=(1, -1, 1), top=(0, 0, 1), bottom=(0, 0, -1), front=(0, -1, 0),\n"
+        "                    back=(0, 1, 0), right=(1, 0, 0), left=(-1, 0, 0))\n"
+        "        ups = dict(iso=(0, 0, 1), top=(0, 1, 0), bottom=(0, -1, 0), front=(0, 0, 1),\n"
+        "                   back=(0, 0, 1), right=(0, 0, 1), left=(0, 0, 1))\n"
+        "        e, u = eyes[name], ups[name]\n"
+        "        cam.target = adsk.core.Point3D.create(0, 0, 0)\n"
+        "        cam.eye = adsk.core.Point3D.create(e[0] * 10, e[1] * 10, e[2] * 10)\n"
+        "        cam.upVector = adsk.core.Vector3D.create(*u)\n"
+        "        vp.camera = cam\n"
+        "        return vp.camera, ('fixed Z-up preset - the ViewCube orientation '\n"
+        "                           'failed: %s' % str(_oe)[:60])\n"
+        "_design_up = []\n"
+        "def _up():\n"
+        "    # the design's own up axis = the camera's up in Fusion's front view\n"
+        "    if not _design_up:\n"
+        "        cam, _how = _orient('front')\n"
+        "        _design_up.append(cam.upVector)\n"
+        "    return _design_up[0]\n"
+        "_changed = False\n"
+        "try:\n"
+        "    _set_type(adsk.core.CameraTypes.OrthographicCameraType if ORTHO\n"
+        "              else adsk.core.CameraTypes.PerspectiveCameraType)\n"
+        "    for b, v in _vis0:\n"
+        "        want = (b.name in SHOW) if SHOW else v\n"
+        "        if b.name in HIDE:\n"
+        "            want = False\n"
+        "        if b.isLightBulbOn != want:\n"
+        "            b.isLightBulbOn = want\n"
+        "            _changed = True\n"
+        "    # the first capture after a camera or visibility change can come out\n"
+        "    # stale - take a small throwaway one first (seen live)\n"
+        "    vp.saveAsImageFile(WARMUP, 160, 120)\n"
+        "    for s in SHOTS:\n"
+        "        if 'orientation' in s:\n"
+        "            cam, how = _orient(s['orientation'])\n"
+        "        else:\n"
+        "            up = adsk.core.Vector3D.create(*s['up']) if s.get('up') else _up()\n"
+        "            cam = vp.camera\n"
+        "            cam.target = adsk.core.Point3D.create(*s['target'])\n"
+        "            cam.eye = adsk.core.Point3D.create(*s['eye'])\n"
+        "            cam.upVector = up\n"
+        "            how = 'explicit eye/target'\n"
+        "        cam.isSmoothTransition = False\n"
+        "        extent = s.get('extent')\n"
+        "        if s.get('zoom'):\n"
+        "            cx, cy, cz, rad = s['zoom']\n"
+        "            d = cam.target.vectorTo(cam.eye)\n"
+        "            d.normalize()\n"
+        "            dist = max(rad * 4.0, 0.1)\n"
+        "            cam.target = adsk.core.Point3D.create(cx, cy, cz)\n"
+        "            cam.eye = adsk.core.Point3D.create(cx + d.x * dist, cy + d.y * dist, cz + d.z * dist)\n"
+        "            # the whole radius has to fit across the SHORTER side\n"
+        "            extent = rad * 2.2 * max(1.0, W / float(H))\n"
+        "        if extent:\n"
+        "            tall = extent * H / float(W)\n"
+        "            if ORTHO:\n"
+        "                cam.setExtents(extent, tall)\n"
+        "            else:\n"
+        "                # a perspective camera has no extents: what it shows\n"
+        "                # follows from how far away the eye is\n"
+        "                d = cam.target.vectorTo(cam.eye)\n"
+        "                d.normalize()\n"
+        "                dist = tall / 2.0 / math.tan(cam.perspectiveAngle / 2.0)\n"
+        "                t = cam.target\n"
+        "                cam.eye = adsk.core.Point3D.create(t.x + d.x * dist, t.y + d.y * dist, t.z + d.z * dist)\n"
+        "        vp.camera = cam\n"
+        "        if not extent:\n"
+        "            vp.fit()\n"
+        "        adsk.doEvents()\n"
+        "        vp.refresh()\n"
+        "        adsk.doEvents()\n"
+        "        ok = vp.saveAsImageFile(s['path'], W, H)\n"
+        "        c = vp.camera\n"
+        "        d = c.eye.vectorTo(c.target)\n"
+        "        d.normalize()\n"
+        "        print('%s: %s | looking along (%.2f, %.2f, %.2f), up (%.2f, %.2f, %.2f) | %s'\n"
+        "              % (s['label'], 'screenshot ok' if ok else 'screenshot FAILED', d.x, d.y,\n"
+        "                 d.z, c.upVector.x, c.upVector.y, c.upVector.z, how))\n"
+        "finally:\n"
+        "    for b, v in _vis0:\n"
+        "        try:\n"
+        "            if b.isLightBulbOn != v:\n"
+        "                b.isLightBulbOn = v\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    if RESTORE_CAMERA:\n"
+        "        _set_type(_cam0.cameraType)\n"
+        "        vp.camera = _cam0\n"
+        "    if _changed:\n"
+        "        print('note: bodies were shown/hidden for the shots and then restored; '\n"
+        "              'Fusion still marks the document modified')\n"
+    )
+
+
+def _names(csv: str) -> list:
+    return [n.strip() for n in (csv or "").split(",") if n.strip()]
+
+
+def _run_capture(shots, width, height, projection, show, hide, restore_camera):
+    """Run a capture program; return (output text, [(label, png bytes or None)])."""
+    fd, warm = tempfile.mkstemp(prefix="fusion_view_", suffix=".png")
+    os.close(fd)
+    paths = []
+    for s in shots:
+        fd, p = tempfile.mkstemp(prefix="fusion_view_", suffix=".png")
+        os.close(fd)
+        s["path"] = p
+        paths.append(p)
+    try:
+        out = _send(_capture_program(shots, width, height, projection, show, hide,
+                                     restore_camera, warm), compact=False)
+        images = []
+        for s in shots:
+            data = None
+            if os.path.exists(s["path"]) and os.path.getsize(s["path"]) > 0:
+                with open(s["path"], "rb") as f:
+                    data = f.read()
+            images.append((s["label"], data))
+        return out, images
+    finally:
+        for p in paths + [warm]:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def _shot_from_spec(spec: dict, i: int) -> dict:
+    """Validate one capture_views entry (mm) and convert it to cm."""
+    label = str(spec.get("label") or "view %d" % (i + 1))
+    shot = {"label": label}
+    if "orientation" in spec:
+        o = spec["orientation"]
+        if o not in ORIENTATIONS:
+            raise ValueError("{}: unknown orientation {!r} (valid: {})".format(
+                label, o, ", ".join(ORIENTATIONS)))
+        shot["orientation"] = o
+    elif "eye" in spec and "target" in spec:
+        shot["eye"] = tuple(float(v) / 10.0 for v in spec["eye"])
+        shot["target"] = tuple(float(v) / 10.0 for v in spec["target"])
+        if any(len(shot[k]) != 3 for k in ("eye", "target")):
+            raise ValueError("{}: eye and target need 3 numbers each".format(label))
+        if shot["eye"] == shot["target"]:
+            raise ValueError("{}: eye and target are the same point".format(label))
+        if spec.get("up"):
+            shot["up"] = tuple(float(v) for v in spec["up"])
+    else:
+        raise ValueError("{}: give an 'orientation', or 'eye' and 'target'".format(label))
+    if spec.get("extent_mm"):
+        shot["extent"] = float(spec["extent_mm"]) / 10.0
+    return shot
+
+
 @mcp.tool()
 def view_model(orientation: str = "iso",
                zoom_x_mm: float = None, zoom_y_mm: float = None,
                zoom_z_mm: float = None, zoom_radius_mm: float = None,
-               width: int = 800, height: int = 600) -> Image:
+               width: int = 800, height: int = 600, projection: str = "perspective",
+               show: str = "", hide: str = "") -> Image:
     """Orient the camera, fit, screenshot the viewport, and RETURN the image.
 
-    orientation: iso / top / bottom / front / back / left / right. An
-    unrecognised value is an ERROR (it used to silently return the previous
-    view, which reads as "nothing changed" and wastes a round trip).
+    orientation: iso / top / bottom / front / back / left / right - Fusion's
+    own ViewCube views, so they follow the design's up axis (Y-up or Z-up).
+    The output says which direction the camera looked. Unknown -> ERROR.
 
     ZOOM: pass zoom_x_mm/zoom_y_mm/zoom_z_mm plus zoom_radius_mm to frame a
-    small detail instead of fitting the whole model. Inspecting a 4 mm feature
-    on a 76 mm part is impossible with a whole-model fit.
+    small detail instead of fitting the whole model.
 
-    COST: an image costs roughly (width*height)/750 tokens - 800x600 is ~640,
-    1200x900 is ~1440. The 800x600 default is legible for shape and placement.
-    Raise it only when judging a fine detail; drop to 640x480 (~410) for a
-    quick sanity look.
+    projection: 'perspective' (default) or 'ortho' (true side views, no
+    foreshortening). show / hide: comma-separated body names - show isolates
+    those bodies, hide hides them; visibility is restored afterwards (Fusion
+    still marks the document modified). For several views in one call, use
+    capture_views.
+
+    COST: an image costs roughly (width*height)/750 tokens - 800x600 is ~640.
+    Raise it only to judge a fine detail; 640x480 (~410) for a quick look.
     """
-    # A fresh temp file per call. The old fixed ~/fusion_view.png was shared
-    # by concurrent calls and left behind in the home folder.
-    fd, tmp = tempfile.mkstemp(prefix="fusion_view_", suffix=".png")
-    os.close(fd)
-    zoom = None
-    if None not in (zoom_x_mm, zoom_y_mm, zoom_z_mm) and zoom_radius_mm:
-        zoom = (zoom_x_mm / 10.0, zoom_y_mm / 10.0, zoom_z_mm / 10.0,
-                zoom_radius_mm / 10.0)
-    code = (
-        "vp = app.activeViewport\n"
-        "cam = vp.camera\n"
-        "o = {o!r}\n"
-        + VIEWS + UPS +
-        "if o not in eyes:\n"
-        "    print('ERROR: unknown orientation %r. Valid: %s'\n"
-        "          % (o, ', '.join(sorted(eyes))))\n"
-        "else:\n"
-        "    eye = eyes[o]; up = ups[o]\n"
-        "    ZOOM = {z!r}\n"
-        "    if ZOOM:\n"
-        "        cx, cy, cz, rad = ZOOM\n"
-        "        d = max(rad * 4.0, 0.1)\n"
-        "        import math\n"
-        "        L = math.sqrt(eye[0]**2 + eye[1]**2 + eye[2]**2) or 1.0\n"
-        "        ux, uy, uz = eye[0]/L, eye[1]/L, eye[2]/L\n"
-        "        cam.target = adsk.core.Point3D.create(cx, cy, cz)\n"
-        "        cam.eye = adsk.core.Point3D.create(cx+ux*d, cy+uy*d, cz+uz*d)\n"
-        "        cam.upVector = adsk.core.Vector3D.create(up[0],up[1],up[2])\n"
-        "        cam.isSmoothTransition = False\n"
-        "        cam.viewExtents = rad * 2.2\n"
-        "        vp.camera = cam\n"
-        "        print('framed detail at (%.1f, %.1f, %.1f) mm, radius %.1f mm'\n"
-        "              % (cx*10, cy*10, cz*10, rad*10))\n"
-        "    else:\n"
-        "        cam.eye = adsk.core.Point3D.create(eye[0],eye[1],eye[2])\n"
-        "        cam.target = adsk.core.Point3D.create(0,0,0)\n"
-        "        cam.upVector = adsk.core.Vector3D.create(up[0],up[1],up[2])\n"
-        "        cam.isSmoothTransition = False\n"
-        "        vp.camera = cam\n"
-        "        vp.fit()\n"
-        "    adsk.doEvents()\n"
-        "    res = vp.saveAsImageFile({path!r}, {w}, {h})\n"
-        "    print('screenshot ok' if res else 'screenshot FAILED')\n"
-    ).format(o=orientation, z=zoom, path=tmp,
-             w=max(320, int(width)), h=max(240, int(height)))
-    try:
-        result = _send(code)
-        if "unknown orientation" in result:
-            raise RuntimeError(result)
-        if "screenshot ok" not in result or os.path.getsize(tmp) == 0:
-            raise RuntimeError("view_model failed: " + result)
-        with open(tmp, "rb") as f:
-            data = f.read()
-    finally:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+    if orientation not in ORIENTATIONS:
+        raise RuntimeError("unknown orientation {!r}. Valid: {}".format(
+            orientation, ", ".join(ORIENTATIONS)))
+    if projection not in ("perspective", "ortho"):
+        raise RuntimeError("projection must be 'perspective' or 'ortho'")
+    shot = {"orientation": orientation, "label": orientation}
+    zoom = (zoom_x_mm, zoom_y_mm, zoom_z_mm, zoom_radius_mm)
+    if any(v is not None for v in zoom):
+        if None in zoom or zoom_radius_mm <= 0:
+            # used to be dropped silently, returning the fitted view instead
+            raise RuntimeError("zoom needs all of zoom_x_mm, zoom_y_mm, zoom_z_mm "
+                               "and a zoom_radius_mm > 0")
+        shot["zoom"] = (zoom_x_mm / 10.0, zoom_y_mm / 10.0, zoom_z_mm / 10.0,
+                        zoom_radius_mm / 10.0)
+    out, images = _run_capture([shot], max(320, int(width)), max(240, int(height)),
+                               projection, _names(show), _names(hide),
+                               restore_camera=False)
+    data = images[0][1]
+    if "screenshot ok" not in out or not data:
+        raise RuntimeError("view_model failed: " + out)
     return Image(data=data, format="png")
+
+
+@mcp.tool(**_LIST_TOOL)
+def capture_views(views_json: str, width: int = 800, height: int = 600,
+                  projection: str = "ortho", show: str = "", hide: str = "") -> list:
+    """Several screenshots in ONE call - e.g. side, close-up, underside - each
+    returned as an image, then the camera is put back as it was.
+
+    views_json: JSON list; each entry is either
+      {"orientation": "front"}                  (Fusion ViewCube view, fitted)
+      {"eye": [x,y,z], "target": [x,y,z]}       (mm; "up": [x,y,z] optional -
+                                                 defaults to the design's up axis)
+    plus optional "extent_mm" (visible width at the target; omit to fit the
+    model; in perspective the eye moves along its line of sight to give it) and
+    "label". Example: '[{"orientation":"front","label":"side"},
+    {"eye":[80,40,200],"target":[80,40,0],"extent_mm":60,"label":"arm"}]'
+
+    projection: 'ortho' (default - measurable side views) or 'perspective'.
+    show / hide: comma-separated body names, applied to every view and
+    restored afterwards (Fusion still marks the document modified).
+    COST: each image ~ (width*height)/750 tokens."""
+    import json as _json
+    try:
+        specs = _json.loads(views_json)
+        if not isinstance(specs, list) or not specs:
+            return "ERROR: views_json must be a non-empty JSON list"
+        shots = [_shot_from_spec(sp, i) for i, sp in enumerate(specs)]
+    except (ValueError, TypeError, AttributeError) as e:
+        return "ERROR: {}".format(e)
+    if projection not in ("perspective", "ortho"):
+        return "ERROR: projection must be 'perspective' or 'ortho'"
+    out, images = _run_capture(shots, max(320, int(width)), max(240, int(height)),
+                               projection, _names(show), _names(hide),
+                               restore_camera=True)
+    result = [out]
+    for label, data in images:
+        if data:
+            result.append(Image(data=data, format="png"))
+        else:
+            result.append("({}: no image was produced)".format(label))
+    return result
 
 
 @mcp.tool()
 def set_view(orientation: str = "iso") -> str:
     """Orient the camera without returning an image (iso/top/bottom/front/back/
-    right/left), then fit. Unknown orientations are reported as an ERROR rather
-    than silently falling back to iso."""
-    code = (
+    right/left - Fusion ViewCube views, following the design's up axis), then
+    fit. Unknown orientations are reported as an ERROR."""
+    if orientation not in ORIENTATIONS:
+        return "ERROR: unknown orientation {!r}. Valid: {}".format(
+            orientation, ", ".join(ORIENTATIONS))
+    code = ("_o = {!r}\n".format(orientation) +
         "vp = app.activeViewport\n"
         "cam = vp.camera\n"
-        "o = {o!r}\n"
-        + VIEWS + UPS +
-        "if o not in eyes:\n"
-        "    print('ERROR: unknown orientation %r. Valid: %s'\n"
-        "          % (o, ', '.join(sorted(eyes))))\n"
-        "else:\n"
-        "    eye = eyes[o]; up = ups[o]\n"
-        "    cam.eye = adsk.core.Point3D.create(eye[0],eye[1],eye[2])\n"
-        "    cam.target = adsk.core.Point3D.create(0,0,0)\n"
-        "    cam.upVector = adsk.core.Vector3D.create(up[0],up[1],up[2])\n"
-        "    cam.isSmoothTransition = False\n"
-        "    vp.camera = cam\n"
-        "    vp.fit()\n"
-        "    print('view set to ' + str(o))\n"
-    ).format(o=orientation)
+        "cam.isSmoothTransition = False\n"
+        "_VC = dict(iso='IsoTopRightViewOrientation', top='TopViewOrientation',\n"
+        "           bottom='BottomViewOrientation', front='FrontViewOrientation',\n"
+        "           back='BackViewOrientation', left='LeftViewOrientation',\n"
+        "           right='RightViewOrientation')\n"
+        "cam.viewOrientation = getattr(adsk.core.ViewOrientations, _VC[_o])\n"
+        "cam.isFitView = True     # turn now, not an event cycle later\n"
+        "vp.camera = cam\n"
+        "vp.fit()\n"
+        "c = vp.camera\n"
+        "d = c.eye.vectorTo(c.target)\n"
+        "d.normalize()\n"
+        "print('view set to %s | looking along (%.2f, %.2f, %.2f)' % (_o, d.x, d.y, d.z))\n"
+    )
     return _send(code)
 
 
@@ -1733,7 +2088,7 @@ def list_components() -> str:
         "root = design.rootComponent\n"
         "lines = []\n"
         "for occ in root.allOccurrences:\n"
-        "    t = occ.transform.translation\n"
+        "    t = occ.transform2.translation\n"
         "    if occ.isGrounded:\n"
         "        _g = 'grounded'\n"
         "    elif getattr(occ, 'isGroundToParent', False):\n"
@@ -1793,9 +2148,10 @@ def move_component(component_name: str, x_mm: float, y_mm: float, z_mm: float) -
         "if target is not None:\n"
         "    # Change ONLY the translation. Building a fresh identity matrix\n"
         "    # silently dropped any rotation the occurrence had.\n"
-        "    m = target.transform\n"
+        "    # transform2: Fusion retired `transform` for returning wrong results.\n"
+        "    m = target.transform2\n"
         "    m.translation = adsk.core.Vector3D.create({x}, {y}, {z})\n"
-        "    target.transform = m\n"
+        "    target.transform2 = m\n"
         "    try:\n"
         "        if design.snapshots.hasPendingSnapshot:\n"
         "            design.snapshots.add()\n"
@@ -1823,10 +2179,10 @@ def copy_component(component_name: str, count: int, dx_mm: float = 0,
         "root = design.rootComponent\n"
         "src = find_occurrence({cn!r})   # the copy to pattern from\n"
         "if src is not None:\n"
-        "    base = src.transform.translation\n"
+        "    base = src.transform2.translation\n"
         "    made = 0\n"
         "    for i in range(1, {cnt}+1):\n"
-        "        m = src.transform   # copies keep the source's rotation\n"
+        "        m = src.transform2   # copies keep the source's rotation\n"
         "        m.translation = adsk.core.Vector3D.create(base.x+{dx}*i, base.y+{dy}*i, base.z+{dz}*i)\n"
         "        root.occurrences.addExistingComponent(src.component, m)\n"
         "        made += 1\n"
@@ -1931,18 +2287,20 @@ def joint_at_point(component_a: str, ax_mm: float, ay_mm: float, az_mm: float,
 
 @mcp.tool()
 def list_joints() -> str:
-    """List all joints with their motion type."""
+    """List all joints with their motion type - including as-built joints and
+    those inside sub-components."""
     code = (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "types = {0:'rigid',1:'revolute',2:'slider',3:'cylindrical',4:'pin-slot',5:'planar',6:'ball'}\n"
         "lines = []\n"
-        "for j in root.joints:\n"
-        "    try:\n"
-        "        jt = types.get(j.jointMotion.jointType, '?')\n"
-        "    except Exception:\n"
-        "        jt = '?'\n"
-        "    lines.append(j.name + ': ' + jt)\n"
+        "for kind, js in (('', root.allJoints), (' (as-built)', root.allAsBuiltJoints)):\n"
+        "    for j in js:\n"
+        "        try:\n"
+        "            jt = types.get(j.jointMotion.jointType, '?')\n"
+        "        except Exception:\n"
+        "            jt = '?'\n"
+        "        lines.append(j.name + ': ' + jt + kind)\n"
         "print('\\n'.join(lines) if lines else 'no joints')\n"
     )
     return _send(code, compact=False)
@@ -2013,12 +2371,13 @@ def _joint_code(ca, cb, motion, axis, use_origin, ax, ay, az, bx, by, bz):
         "    print('note: %s was grounded to its parent; freed it so the joint can '\n"
         "          'move it' % a.name)\n"
         "_helpers = []\n"
-        + geo_setup +
         "_jbefore = root.joints.count\n"
-        "ji = root.joints.createInput(ga, gb)\n"
-        + motion_setup +
         "try:\n"
-        "    j = root.joints.add(ji)\n"
+        + textwrap.indent(
+            geo_setup
+            + "ji = root.joints.createInput(ga, gb)\n"
+            + motion_setup
+            + "j = root.joints.add(ji)\n", "    ") +
         "except Exception:\n"
         "    for _s in _helpers:        # leave no helper sketches behind\n"
         "        try:\n"
@@ -2098,9 +2457,13 @@ def export_step(filepath: str) -> str:
 
 
 @mcp.tool()
-def export_stl(filepath: str, body_index: int = 0, quality: str = "medium") -> str:
-    """Export a body to STL for 3D printing. quality: low/medium/high.
-    CONFIRMED only if the export succeeded AND wrote the file."""
+def export_stl(filepath: str, body_index: int = 0, quality: str = "medium",
+               body_name: str = "", binary: bool = True) -> str:
+    """Export a body to STL for 3D printing. body_name picks the body by name
+    in any component - a solid or a mesh body - and is safer than body_index,
+    which shifts as bodies come and go. quality: low/medium/high (solids
+    only). binary=True writes binary STL (smaller). CONFIRMED only if the
+    export succeeded AND wrote the file."""
     # Actual members on this build are MeshRefinementLow/Medium/High/Custom.
     # The *QualityTriangleMeshRefinement names do NOT exist and raise
     # AttributeError at every quality setting.
@@ -2109,20 +2472,36 @@ def export_stl(filepath: str, body_index: int = 0, quality: str = "medium") -> s
             "high": "MeshRefinementHigh"}
     if quality not in qmap:
         return "ERROR: quality must be 'low', 'medium' or 'high' (got {!r})".format(quality)
-    ref = qmap[quality]
-    code = (_EXPORT_HEAD + (
+    code = ("import os as _os\n_p = {!r}\n"
+            "_m0 = _os.stat(_p).st_mtime_ns if _os.path.exists(_p) else None\n"
+            "NAME = {!r}\nBI = {!r}\nREF = {!r}\nBINARY = {!r}\n").format(
+                filepath, body_name, body_index, qmap[quality], bool(binary)) + (
         "design = _require_design()\n"
-        "root = design.rootComponent\n"
-        "body = root.bRepBodies.item({bi})\n"
+        "if NAME:\n"
+        "    body, _all = None, []\n"
+        "    for _c in design.allComponents:\n"
+        "        for _b in list(_c.bRepBodies) + list(_c.meshBodies):\n"
+        "            _all.append(_b.name)\n"
+        "            if body is None and _b.name == NAME:\n"
+        "                body = _b\n"
+        "    if body is None:\n"
+        "        raise RuntimeError('no body named %r. Bodies: %s' % (NAME, ', '.join(sorted(set(_all)))))\n"
+        "else:\n"
+        "    body = design.rootComponent.bRepBodies.item(BI)\n"
+        "_is_mesh = adsk.fusion.MeshBody.cast(body) is not None\n"
         "em = design.exportManager\n"
         "opts = em.createSTLExportOptions(body, _p)\n"
-        "try:\n"
-        "    opts.meshRefinement = getattr(adsk.fusion.MeshRefinementSettings, {ref!r})\n"
-        "except AttributeError:\n"
-        "    _avail = [a for a in dir(adsk.fusion.MeshRefinementSettings) if 'Refinement' in a]\n"
-        "    print('WARN: {ref} missing; available: ' + str(_avail))\n"
+        "if not _is_mesh:\n"
+        "    try:\n"
+        "        opts.meshRefinement = getattr(adsk.fusion.MeshRefinementSettings, REF)\n"
+        "    except AttributeError:\n"
+        "        _avail = [a for a in dir(adsk.fusion.MeshRefinementSettings) if 'Refinement' in a]\n"
+        "        print('WARN: %s missing; available: %s' % (REF, _avail))\n"
+        "opts.isBinaryFormat = BINARY\n"
+        "opts.sendToPrintUtility = False   # never pop up the print utility\n"
+        "print('exporting %s body %r' % ('mesh' if _is_mesh else 'solid', body.name))\n"
         "_ok = em.execute(opts)\n"
-    )).format(bi=body_index, fp=filepath, ref=ref) + _export_verify("STL")
+    ) + _export_verify("STL")
     return _send(code)
 
 
@@ -2143,163 +2522,401 @@ def export_dxf(filepath: str, sketch_index: int = 0,
     return _send(code)
 
 
-# ==========================================================================
-# DOCUMENT PERSISTENCE
-# ==========================================================================
 @mcp.tool()
-def save_document(name: str = "", create_new: bool = False,
-                  force_new_lineage: bool = False) -> str:
-    """Save the active document and VERIFY what happened. Never guesses.
-
-    Lineage readable+present -> doc.save() (version the OPEN doc). Readable+
-    absent -> saveAs `name`. UNREADABLE (app.data broken) -> try doc.save()
-    FIRST (non-destructive) and never silently saveAs, which would duplicate an
-    already-saved design; use force_new_lineage=True to override.
-    create_new=True always saveAs. Reports version before/after and prints
-    CONFIRMED only when an independent signal agrees, else UNCONFIRMED - do not
-    report an UNCONFIRMED save as done."""
-    code = (
-        "doc = app.activeDocument\n"
-        "want_name = {n!r}\n"
-        "create_new = {cn}\n"
-        "force_new = {fn}\n"
-        "def ident():\n"
-        "    o = {{}}\n"
-        "    try:\n"
-        "        o['name'] = doc.name\n"
-        "    except Exception:\n"
-        "        o['name'] = '(unreadable)'\n"
-        "    for a, k in (('isSaved','saved_flag'), ('isModified','modified')):\n"
-        "        try:\n"
-        "            o[k] = bool(getattr(doc, a))\n"
-        "        except Exception:\n"
-        "            o[k] = None\n"
-        "    try:\n"
-        "        df = doc.dataFile\n"
-        "        o['data_ok'] = True\n"
-        "        o['lineage'] = df.id if df else None\n"
-        "        try:\n"
-        "            o['version'] = df.versionNumber if df else None\n"
-        "        except Exception:\n"
-        "            o['version'] = None\n"
-        "    except Exception as _e:\n"
-        "        o['data_ok'] = False\n"
-        "        o['lineage'] = 'UNKNOWN'\n"
-        "        o['version'] = None\n"
-        "    return o\n"
-        "before = ident()\n"
-        "print('BEFORE: name=%s saved_flag=%s modified=%s lineage=%s version=%s data_ok=%s'\n"
-        "      % (before['name'], before.get('saved_flag'), before.get('modified'),\n"
-        "         before.get('lineage'), before.get('version'), before.get('data_ok')))\n"
-        "action = None\n"
-        "err = None\n"
-        "if create_new:\n"
-        "    if not want_name:\n"
-        "        print('ERROR: create_new=True requires a name')\n"
-        "    else:\n"
-        "        try:\n"
-        "            proj = app.data.activeProject\n"
-        "            doc.saveAs(want_name, proj.rootFolder, 'created via MCP', '')\n"
-        "            action = 'saveAs (new lineage)'\n"
-        "        except Exception as _e:\n"
-        "            err = str(_e)[:120]\n"
-        "            print('saveAs FAILED: ' + err)\n"
-        "            print('app.data is required for saveAs. Ask the user to')\n"
-        "            print('create/save the document in the Fusion UI instead.')\n"
-        "elif before.get('data_ok') and before.get('lineage'):\n"
-        "    try:\n"
-        "        doc.save('saved via MCP')\n"
-        "        action = 'save (new version of OPEN document)'\n"
-        "    except Exception as _e:\n"
-        "        err = str(_e)[:120]\n"
-        "        print('save FAILED: ' + err)\n"
-        "elif before.get('data_ok') and not before.get('lineage'):\n"
-        "    if not want_name:\n"
-        "        print('ERROR: this document has never been saved - provide a name')\n"
-        "    else:\n"
-        "        try:\n"
-        "            proj = app.data.activeProject\n"
-        "            doc.saveAs(want_name, proj.rootFolder, 'created via MCP', '')\n"
-        "            action = 'saveAs (first save)'\n"
-        "        except Exception as _e:\n"
-        "            err = str(_e)[:120]\n"
-        "            print('saveAs FAILED: ' + err)\n"
-        "else:\n"
-        "    # lineage UNKNOWN: try the non-destructive path first\n"
-        "    print('lineage is UNREADABLE (app.data unavailable).')\n"
-        "    print('Trying doc.save() first - it versions the OPEN document and')\n"
-        "    print('needs no app.data. It cannot create a duplicate.')\n"
-        "    try:\n"
-        "        doc.save('saved via MCP (lineage unreadable)')\n"
-        "        action = 'save (new version of OPEN document)'\n"
-        "    except Exception as _e:\n"
-        "        err = str(_e)[:120]\n"
-        "        print('doc.save() failed: ' + err)\n"
-        "        if force_new and want_name:\n"
-        "            try:\n"
-        "                proj = app.data.activeProject\n"
-        "                doc.saveAs(want_name, proj.rootFolder, 'forced via MCP', '')\n"
-        "                action = 'saveAs (FORCED new lineage)'\n"
-        "            except Exception as _e2:\n"
-        "                print('forced saveAs also failed: ' + str(_e2)[:100])\n"
-        "        else:\n"
-        "            print('NOT falling back to saveAs. If this document already had')\n"
-        "            print('a lineage, saveAs would create a DUPLICATE design - the')\n"
-        "            print('exact failure this guard exists to prevent.')\n"
-        "            print('Ask the user to save in the Fusion UI, or re-call with')\n"
-        "            print('force_new_lineage=True if a new document is truly wanted.')\n"
-        "after = ident()\n"
-        "print('--')\n"
-        "print('AFTER : name=%s saved_flag=%s modified=%s lineage=%s version=%s'\n"
-        "      % (after['name'], after.get('saved_flag'), after.get('modified'),\n"
-        "         after.get('lineage'), after.get('version')))\n"
-        "print('action: %s' % (action or 'NONE'))\n"
-        "confirmed = False\n"
-        "if action:\n"
-        "    bv, av = before.get('version'), after.get('version')\n"
-        "    if bv is not None and av is not None and av > bv:\n"
-        "        confirmed = True\n"
-        "        print('CONFIRMED: version %s -> %s' % (bv, av))\n"
-        "    elif before.get('modified') and after.get('modified') is False:\n"
-        "        confirmed = True\n"
-        "        print('CONFIRMED: modified flag cleared')\n"
-        "    elif after.get('data_ok') and after.get('lineage') and not before.get('lineage'):\n"
-        "        confirmed = True\n"
-        "        print('CONFIRMED: document now has a lineage')\n"
-        "if action and not confirmed:\n"
-        "    print('*** UNCONFIRMED: the save call returned without error, but no')\n"
-        "    print('    independent signal (version bump / modified cleared /')\n"
-        "    print('    lineage appeared) confirms it landed. Do NOT report this')\n"
-        "    print('    as saved. Ask the user to check the Fusion title bar. ***')\n"
-        "if not action:\n"
-        "    print('*** NOTHING WAS SAVED. ***')\n"
-    ).format(n=name, cn=create_new, fn=force_new_lineage)
+def export_f3d(filepath: str) -> str:
+    """Export the active design as a Fusion archive (.f3d) at an absolute path -
+    a complete, re-importable local backup, independent of the cloud. Also the
+    recovery route when a save-as leaves a design with no cloud file: export
+    it, then upload the .f3d in the Fusion UI. CONFIRMED only if the export
+    succeeded AND wrote the file."""
+    code = (_EXPORT_HEAD + (
+        "design = _require_design()\n"
+        "em = design.exportManager\n"
+        "_ok = em.execute(em.createFusionArchiveExportOptions(_p))\n"
+    )).format(fp=filepath) + _export_verify("F3D")
     return _send(code)
 
 
+# ==========================================================================
+# MESH
+# ==========================================================================
+_MESH_UNITS = {"mm": "MillimeterMeshUnit", "cm": "CentimeterMeshUnit",
+               "m": "MeterMeshUnit", "in": "InchMeshUnit", "ft": "FootMeshUnit"}
+
+
 @mcp.tool()
-def list_recent_designs(limit: int = 15) -> str:
-    """List designs in the active project's root folder (name :: id). Use the id
-    with open_document to resume earlier work, or with list_versions to inspect
-    version history."""
-    code = (
+def import_mesh(filepath: str, name: str, units: str = "mm", replace: bool = True,
+                visible: bool = None, component_name: str = "") -> str:
+    """Import an STL / OBJ / 3MF file as a mesh body named `name` - e.g. a shape
+    generated outside Fusion. units: mm / cm / m / in / ft (the file's units).
+
+    replace=True (default) first removes the mesh this tool imported earlier
+    under the same name in that component - its two timeline items, '<name>
+    (mesh)' and '<name> mesh' - and keeps that mesh's visibility unless
+    `visible` is given. The old mesh goes only once the new one has loaded, so
+    an unreadable file changes nothing.
+    In a parametric design the mesh lands in a base feature named
+    '<name> (mesh)'. Reports triangle count and bounding box (mm)."""
+    if units not in _MESH_UNITS:
+        return "ERROR: units must be one of {} (got {!r})".format(
+            ", ".join(_MESH_UNITS), units)
+    if not name:
+        return "ERROR: name is required - it is how replace=True finds the old mesh"
+    code = ("import os\nPATH = {!r}\nNAME = {!r}\nUNITS = {!r}\nREPLACE = {!r}\n"
+            "VISIBLE = {!r}\nCN = {!r}\n").format(
+                filepath, name, _MESH_UNITS[units], bool(replace), visible,
+                component_name) + _TIMELINE_DIFF + (
+        "if not os.path.isfile(PATH):\n"
+        "    raise RuntimeError('mesh file not found: %r' % PATH)\n"
+        "design = _require_design()\n"
+        "host = find_component(CN)\n"
+        "PARAMETRIC = design.designType == adsk.fusion.DesignTypes.ParametricDesignType\n"
+        "# a direct-modelling design has no timeline: reading it raises\n"
+        "tl = design.timeline if PARAMETRIC else None\n"
+        "def _here(ent):\n"
+        "    # timeline names are matched design-wide, so without this check a\n"
+        "    # 'Lid' imported into one component deleted another component's 'Lid'\n"
+        "    try:\n"
+        "        return bool(ent.parentComponent == host)\n"
+        "    except Exception:\n"
+        "        return True      # item type that does not report its component\n"
+        "old_vis, removed, old_items = None, [], []\n"
+        "if REPLACE:\n"
+        "    olds = [m for m in host.meshBodies if m.name == NAME]\n"
+        "    if olds:\n"
+        "        old_vis = olds[0].isLightBulbOn\n"
+        "if REPLACE and tl is not None:\n"
+        "    # mesh feature first, then the base feature that holds it\n"
+        "    before = _mcp_tl_list(tl)\n"
+        "    for nm in (NAME + ' mesh', NAME + ' (mesh)'):\n"
+        "        old_items += [(nm, e) for e, _t, n in before\n"
+        "                      if n == nm and e is not None and _here(e)]\n"
+        "units = getattr(adsk.fusion.MeshUnits, UNITS)\n"
+        "n0 = host.meshBodies.count\n"
+        "bf = None\n"
+        "if tl is not None:\n"
+        "    before = _mcp_tl_list(tl)\n"
+        "    bf = host.features.baseFeatures.add()\n"
+        "    try:\n"
+        "        bf.startEdit()\n"
+        "        try:\n"
+        "            host.meshBodies.add(PATH, units, bf)\n"
+        "        finally:\n"
+        "            bf.finishEdit()\n"
+        "    except Exception:\n"
+        "        bf.deleteMe()     # no empty base feature left behind\n"
+        "        raise\n"
+        "else:\n"
+        "    host.meshBodies.add(PATH, units)\n"
+        "added = host.meshBodies.count - n0\n"
+        "if added < 1:\n"
+        "    if bf is not None:\n"
+        "        bf.deleteMe()\n"
+        "    raise RuntimeError('the import produced no mesh body - is %r a valid mesh '\n"
+        "                       'file? Nothing was replaced.' % PATH)\n"
+        "if tl is not None:\n"
+        "    # the new mesh is in - only now is it safe to drop the old one\n"
+        "    for nm, e in old_items:\n"
+        "        if getattr(e, 'isValid', True):     # may have gone with the first\n"
+        "            e.deleteMe()\n"
+        "        removed.append(nm)\n"
+        "    bf.name = NAME + ' (mesh)'\n"
+        "    # the import also adds a 'Base Mesh Feature' item: name it to match\n"
+        "    for i in _mcp_tl_not_in(_mcp_tl_list(tl), before):\n"
+        "        it = tl.item(i)\n"
+        "        if it.name != bf.name:\n"
+        "            it.name = NAME + ' mesh'\n"
+        "# the new bodies are the last `added`; re-fetched, as deleting shifted them\n"
+        "n1 = host.meshBodies.count\n"
+        "new = [host.meshBodies.item(i) for i in range(n1 - added, n1)]\n"
+        "if REPLACE:\n"
+        "    stale = [host.meshBodies.item(i) for i in range(n1 - added)\n"
+        "             if host.meshBodies.item(i).name == NAME]\n"
+        "    if stale:\n"
+        "        print('note: %d older mesh body/ies named %r were not imported by this '\n"
+        "              'tool (no %r timeline item) and were kept - delete them in the '\n"
+        "              'Fusion UI if they are stale' % (len(stale), NAME, NAME + ' (mesh)'))\n"
+        "for k, mb in enumerate(new):\n"
+        "    mb.name = NAME if k == 0 else '%s %d' % (NAME, k + 1)\n"
+        "    mb.isLightBulbOn = VISIBLE if VISIBLE is not None else (old_vis if old_vis is not None else True)\n"
+        "mb = new[0]\n"
+        "bb = mb.boundingBox\n"
         "try:\n"
-        "    proj = app.data.activeProject\n"
-        "    folder = proj.rootFolder\n"
-        "    items = folder.dataFiles\n"
+        "    tris = mb.displayMesh.triangleCount\n"
+        "except Exception:\n"
+        "    tris = -1\n"
+        "print('imported %r: %d triangle(s) | %.1f x %.1f x %.1f mm (x %.1f..%.1f, y %.1f..%.1f, '\n"
+        "      'z %.1f..%.1f) | visible %s' % (mb.name, tris,\n"
+        "      (bb.maxPoint.x - bb.minPoint.x) * 10, (bb.maxPoint.y - bb.minPoint.y) * 10,\n"
+        "      (bb.maxPoint.z - bb.minPoint.z) * 10, bb.minPoint.x * 10, bb.maxPoint.x * 10,\n"
+        "      bb.minPoint.y * 10, bb.maxPoint.y * 10, bb.minPoint.z * 10, bb.maxPoint.z * 10,\n"
+        "      mb.isLightBulbOn))\n"
+        "if len(new) > 1:\n"
+        "    print('note: the file held %d meshes; the others are named %r, %r...' % (len(new), NAME + ' 2', NAME + ' 3'))\n"
+        "if removed:\n"
+        "    print('replaced the previous import (%s)' % ', '.join(removed))\n"
+    )
+    return _send(code)
+
+
+# ==========================================================================
+# DOCUMENT PERSISTENCE
+# ==========================================================================
+# How long a save waits for the cloud to show it. Fusion uploads
+# asynchronously, so the version number lags the save call by seconds.
+# Module-level so tests can shrink it.
+SAVE_POLL_S = 20.0
+SAVE_POLL_STEP_S = 1.0
+
+# Generated-code fragment: resolve the cloud project for a new design.
+# Expects WANT_PROJECT; defines _mcp_project(want) -> (project, how).
+_PROJECT_RESOLVER = (
+    "def _mcp_project(want):\n"
+    "    # app.data.activeProject can raise InternalValidationError for a whole\n"
+    "    # session (seen after a crash) while the hub's project list still\n"
+    "    # works - so it is the first choice, not the only one.\n"
+    "    data = app.data\n"
+    "    try:\n"
+    "        hub = data.activeHub\n"
+    "        projs = [hub.dataProjects.item(i) for i in range(hub.dataProjects.count)]\n"
+    "    except Exception:\n"
+    "        projs = []\n"
+    "    if want:\n"
+    "        for p in projs:\n"
+    "            if p.name == want:\n"
+    "                return p, 'project %r (by name)' % want\n"
+    "        raise RuntimeError('no project named %r. Projects: %s'\n"
+    "                           % (want, ', '.join(p.name for p in projs) or '(none readable)'))\n"
+    "    try:\n"
+    "        p = data.activeProject\n"
+    "        p.rootFolder\n"
+    "        return p, 'active project %r' % p.name\n"
+    "    except Exception as _pe:\n"
+    "        why = str(_pe)[:80]\n"
+    "    if not projs:\n"
+    "        raise RuntimeError('the active-project lookup failed (%s) and the hub '\n"
+    "                           'project list is unavailable' % why)\n"
+    "    def _ndesigns(p):\n"
+    "        try:\n"
+    "            return p.rootFolder.dataFiles.count\n"
+    "        except Exception:\n"
+    "            return -1\n"
+    "    best = max(projs, key=_ndesigns)\n"
+    "    how = ('the active-project lookup failed (%s); using hub project %r'\n"
+    "           % (why, best.name))\n"
+    "    if len(projs) > 1:\n"
+    "        how += (', the one with the most designs of %d (%s). Pass project_name '\n"
+    "                'to choose another.' % (len(projs), ', '.join(p.name for p in projs)))\n"
+    "    return best, how\n"
+)
+
+# Generated-code fragment: cloud lookups for confirming a save.
+# Expects POLL_S / POLL_STEP.
+_CLOUD_HELPERS = (
+    "import time as _mcp_time\n"
+    "def _mcp_find_in_folder(folder, name, lineage=None):\n"
+    "    # list the folder FRESH each call - a cached listing never sees the save\n"
+    "    try:\n"
+    "        fs = folder.dataFiles\n"
+    "        items = [fs.item(i) for i in range(fs.count)]\n"
+    "        for f in items:\n"
+    "            if lineage and f.id == lineage:\n"
+    "                return f\n"
+    "        for f in items:\n"
+    "            if f.name == name:\n"
+    "                return f\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "    return None\n"
+    "def _mcp_poll(fetch, done):\n"
+    "    deadline = _mcp_time.time() + POLL_S\n"
+    "    v = fetch()\n"
+    "    while not done(v) and _mcp_time.time() < deadline:\n"
+    "        adsk.doEvents()\n"
+    "        _mcp_time.sleep(POLL_STEP)\n"
+    "        v = fetch()\n"
+    "    return v\n"
+)
+
+_SAVE_BODY = (
+    "doc = app.activeDocument\n"
+    "def ident():\n"
+    "    o = dict(folder=None, version=None)\n"
+    "    try:\n"
+    "        o['name'] = doc.name\n"
+    "    except Exception:\n"
+    "        o['name'] = '(unreadable)'\n"
+    "    for a, k in (('isSaved', 'saved_flag'), ('isModified', 'modified')):\n"
+    "        try:\n"
+    "            o[k] = bool(getattr(doc, a))\n"
+    "        except Exception:\n"
+    "            o[k] = None\n"
+    "    try:\n"
+    "        df = doc.dataFile\n"
+    "        o['data_ok'] = True\n"
+    "        o['lineage'] = df.id if df else None\n"
+    "        if df:\n"
+    "            try:\n"
+    "                o['version'] = o['latest'] = df.versionNumber\n"
+    "                o['folder'] = df.parentFolder\n"
+    "                o['file'] = df.name     # doc.name can carry a ' v5' suffix\n"
+    "                o['latest'] = max(df.versionNumber, df.latestVersionNumber)\n"
+    "            except Exception:\n"
+    "                pass\n"
+    "    except Exception:\n"
+    "        o['data_ok'] = False\n"
+    "        o['lineage'] = 'UNKNOWN'\n"
+    "    return o\n"
+    "def _show(label, o):\n"
+    "    print('%s: name=%s saved_flag=%s modified=%s lineage=%s version=%s data_ok=%s'\n"
+    "          % (label, o['name'], o.get('saved_flag'), o.get('modified'),\n"
+    "             o.get('lineage'), o.get('version'), o.get('data_ok')))\n"
+    "def _save_as(label):\n"
+    "    # returns (action, folder) or (None, None); prints what happened\n"
+    "    try:\n"
+    "        proj, how = _mcp_project(WANT_PROJECT)\n"
+    "        folder = proj.rootFolder\n"
+    "        print('target: ' + how)\n"
+    "        if _mcp_find_in_folder(folder, want_name) is not None:\n"
+    "            print('ERROR: a design named %r already exists in project %r - '\n"
+    "                  'choose another name.' % (want_name, proj.name))\n"
+    "            return None, None\n"
+    "        ok = doc.saveAs(want_name, folder, 'saved via MCP', '')\n"
+    "        print('saveAs returned: %s' % ok)\n"
+    "        return label, folder\n"
+    "    except Exception as _e:\n"
+    "        print('saveAs FAILED: ' + str(_e)[:160])\n"
+    "        return None, None\n"
+    "before = ident()\n"
+    "_show('BEFORE', before)\n"
+    "action, target = None, None\n"
+    "if create_new:\n"
+    "    if not want_name:\n"
+    "        print('ERROR: create_new=True requires a name')\n"
+    "    else:\n"
+    "        action, target = _save_as('saveAs (new lineage)')\n"
+    "elif before.get('data_ok') and before.get('lineage'):\n"
+    "    try:\n"
+    "        doc.save('saved via MCP')\n"
+    "        action = 'save (new version of OPEN document)'\n"
+    "    except Exception as _e:\n"
+    "        print('save FAILED: ' + str(_e)[:120])\n"
+    "elif before.get('data_ok') and not before.get('lineage'):\n"
+    "    if not want_name:\n"
+    "        print('ERROR: this document has never been saved - provide a name')\n"
+    "    else:\n"
+    "        action, target = _save_as('saveAs (first save)')\n"
+    "else:\n"
+    "    # lineage UNKNOWN: try the non-destructive path first\n"
+    "    print('lineage is UNREADABLE (app.data unavailable).')\n"
+    "    print('Trying doc.save() first - it versions the OPEN document and')\n"
+    "    print('cannot create a duplicate.')\n"
+    "    try:\n"
+    "        doc.save('saved via MCP (lineage unreadable)')\n"
+    "        action = 'save (new version of OPEN document)'\n"
+    "    except Exception as _e:\n"
+    "        print('doc.save() failed: ' + str(_e)[:120])\n"
+    "        if force_new and want_name:\n"
+    "            action, target = _save_as('saveAs (FORCED new lineage)')\n"
+    "        else:\n"
+    "            print('NOT falling back to saveAs. If this document already had')\n"
+    "            print('a lineage, saveAs would create a DUPLICATE design - the')\n"
+    "            print('exact failure this guard exists to prevent.')\n"
+    "            print('Ask the user to save in the Fusion UI, or re-call with')\n"
+    "            print('force_new_lineage=True if a new document is truly wanted.')\n"
+    "after = ident()\n"
+    "print('--')\n"
+    "_show('AFTER ', after)\n"
+    "print('action: %s' % (action or 'NONE'))\n"
+    "# CONFIRMED only from the CLOUD. Fusion's flags are not proof: a save-as\n"
+    "# once returned True and cleared them without creating any cloud file.\n"
+    "if action and target is None:\n"
+    "    # Compare with the LATEST version, not the open one: with v3 of 7 open,\n"
+    "    # the cloud already 'shows a higher version' before anything is saved.\n"
+    "    bv, folder = before.get('latest'), before.get('folder')\n"
+    "    fname = before.get('file') or before['name']\n"
+    "    if bv is None or folder is None:\n"
+    "        print('*** UNCONFIRMED: the previous version could not be read, so the '\n"
+    "              'cloud cannot confirm this save. Do NOT report it as saved - ask '\n"
+    "              'the user to check the Fusion title bar. ***')\n"
+    "    else:\n"
+    "        f = _mcp_poll(lambda: _mcp_find_in_folder(folder, fname, before.get('lineage')),\n"
+    "                      lambda f: f is not None and f.latestVersionNumber > bv)\n"
+    "        cv = f.latestVersionNumber if f is not None else None\n"
+    "        if cv is not None and cv > bv:\n"
+    "            print('CONFIRMED: the cloud shows version %s -> %s' % (bv, cv))\n"
+    "        else:\n"
+    "            print('*** UNCONFIRMED: the cloud still shows version %s after %ds. '\n"
+    "                  'The upload may still be running - check list_versions() '\n"
+    "                  'shortly; do NOT report this as saved yet. ***' % (cv, POLL_S))\n"
+    "            if before.get('modified') is False:\n"
+    "                print('    Fusion reported NO unsaved changes before this call; it '\n"
+    "                      'makes no new version then, so there may be nothing to save.')\n"
+    "elif action:\n"
+    "    f = _mcp_poll(lambda: _mcp_find_in_folder(target, want_name),\n"
+    "                  lambda f: f is not None)\n"
+    "    if f is not None:\n"
+    "        print('CONFIRMED: %r is in the cloud (version %s)'\n"
+    "              % (want_name, f.latestVersionNumber))\n"
+    "    else:\n"
+    "        print('*** UNCONFIRMED: saveAs returned, but no design named %r appeared '\n"
+    "              'in the target folder within %ds. Do NOT report it as saved. ***'\n"
+    "              % (want_name, POLL_S))\n"
+    "        print('    A save-as on a document that was itself just save-as\\'d has '\n"
+    "              'failed exactly this way. Recover: export_f3d(<file>.f3d), upload '\n"
+    "              'it in the Fusion UI, open it, and close this copy without saving.')\n"
+    "if not action:\n"
+    "    print('*** NOTHING WAS SAVED. ***')\n"
+)
+
+
+@mcp.tool()
+def save_document(name: str = "", create_new: bool = False,
+                  force_new_lineage: bool = False, project_name: str = "") -> str:
+    """Save the active document and VERIFY it against the cloud. Never guesses.
+
+    Lineage readable+present -> doc.save() (a new version of the OPEN doc).
+    Readable+absent -> saveAs `name` (first save). UNREADABLE (app.data
+    broken) -> doc.save() FIRST (non-destructive) and never a silent saveAs,
+    which would duplicate an already-saved design; force_new_lineage=True
+    overrides. create_new=True always saveAs.
+
+    A new design goes to project_name, else the active project, else - when
+    Fusion's active-project lookup fails, as it can for a whole session - the
+    hub project with the most designs (the output names it). A name already
+    used in that folder is refused.
+
+    CONFIRMED only when the CLOUD shows it: the version number goes up, or a
+    design with the new name appears in the folder. It waits up to ~20 s,
+    because uploads lag the call. Otherwise UNCONFIRMED - do not report an
+    UNCONFIRMED save as done."""
+    code = ("want_name = {!r}\ncreate_new = {!r}\nforce_new = {!r}\n"
+            "WANT_PROJECT = {!r}\nPOLL_S = {!r}\nPOLL_STEP = {!r}\n").format(
+                name, create_new, force_new_lineage, project_name,
+                SAVE_POLL_S, SAVE_POLL_STEP_S)
+    return _send(code + _PROJECT_RESOLVER + _CLOUD_HELPERS + _SAVE_BODY)
+
+
+@mcp.tool()
+def list_recent_designs(limit: int = 15, project_name: str = "") -> str:
+    """List designs in a project's root folder (name :: id): project_name, else
+    the active project, else the hub project with the most designs when the
+    active-project lookup fails (the output says which). Use the id with
+    open_document to resume earlier work, or with list_versions."""
+    code = ("WANT_PROJECT = {!r}\nLIMIT = {!r}\n".format(project_name, limit)
+            + _PROJECT_RESOLVER + (
+        "try:\n"
+        "    proj, how = _mcp_project(WANT_PROJECT)\n"
+        "    print('project: ' + how)\n"
+        "    items = proj.rootFolder.dataFiles\n"
         "    lines = []\n"
-        "    n = min({lim}, items.count)\n"
-        "    for i in range(n):\n"
+        "    for i in range(min(LIMIT, items.count)):\n"
         "        f = items.item(i)\n"
         "        lines.append(f.name + '  ::  ' + f.id)\n"
-        "    print('\\n'.join(lines) if lines else 'no designs in active project root')\n"
+        "    print('\\n'.join(lines) if lines else 'no designs in that project root')\n"
         "except Exception as _e:\n"
         "    print('ERROR: ' + str(_e))\n"
-        "    print('NOTE: this build can raise InternalValidationError on ALL '\n"
-        "          'app.data access, which disables list/open/saveAs for the '\n"
-        "          'whole session. Versioning an already-open document still '\n"
-        "          'works via save_document.')\n"
-    ).format(lim=limit)
+    ))
     return _send(code, compact=False)
 
 
@@ -2367,55 +2984,92 @@ def open_document(design_id: str) -> str:
 # ==========================================================================
 # CURVED-SURFACE FEATURES (wrap / emboss / project)
 # ==========================================================================
+# Generated-code fragment: the entities a tempId names in one body, [] if none.
+# Fusion RAISES 'invalid argument tempId' for an id that is gone.
+_BY_TEMP_ID = (
+    "def _mcp_by_id(b, tid):\n"
+    "    try:\n"
+    "        return list(b.findByTempId(tid) or [])\n"
+    "    except RuntimeError:\n"
+    "        return []\n"
+)
+
+# Generated-code fragment shared by wrap_cut and project_to_surface. Expects
+# `host`; BI < 0 means every body of the component.
+_FACE_TARGETS = _BY_TEMP_ID + (
+    "_tbodies = [host.bRepBodies.item(BI)] if BI >= 0 else list(host.bRepBodies)\n"
+    "def _mcp_faces_by_id(tid):\n"
+    "    # tempIds are unique within ONE body only, and findByTempId returns\n"
+    "    # edges and vertices too. A stale id used to be ignored silently, and\n"
+    "    # the largest curved face was cut instead.\n"
+    "    hits = []\n"
+    "    for b in _tbodies:\n"
+    "        for e in _mcp_by_id(b, tid):\n"
+    "            f = adsk.fusion.BRepFace.cast(e)\n"
+    "            if f is not None:\n"
+    "                hits.append((b.name, f))\n"
+    "    if not hits:\n"
+    "        raise RuntimeError('no face has tempId %d - tempIds change whenever the body '\n"
+    "                           'does. Re-run list_faces, or omit the id to target the '\n"
+    "                           'largest curved face.' % tid)\n"
+    "    owners = sorted(set(n for n, _f in hits))\n"
+    "    if len(owners) > 1:\n"
+    "        raise RuntimeError('tempId %d exists on %d bodies (%s) - pass body_index to '\n"
+    "                           'say which' % (tid, len(owners), ', '.join(owners)))\n"
+    "    return [f for _n, f in hits]\n"
+    "def _mcp_largest_curved():\n"
+    "    best = None\n"
+    "    for b in _tbodies:\n"
+    "        for f in b.faces:\n"
+    "            try:\n"
+    "                if 'Plane' in type(f.geometry).__name__:\n"
+    "                    continue\n"
+    "                if best is None or f.area > best.area:\n"
+    "                    best = f\n"
+    "            except Exception:\n"
+    "                pass\n"
+    "    return best\n"
+)
+
+
 @mcp.tool()
 def wrap_cut(sketch_index: int = -1, depth_mm: float = 1.0,
              face_tempids: str = "", protrude: bool = False,
-             component_name: str = "") -> str:
+             component_name: str = "", body_index: int = -1) -> str:
     """Wrap a flat sketch onto a NON-PLANAR face and cut (or emboss) to depth -
     the primitive for patterns/text/texture on curved and revolved bodies. Do
     not hand-roll it; the spline/ruled-surface/loft alternatives are unreliable.
 
     sketch_index -1 = newest sketch. OMIT face_tempids to auto-target the
-    largest curved face (recommended - tempIds die when faces split). Cuts
-    per-profile with individual volume checks and reports ok/no-op/failed. A
+    largest curved face (recommended - tempIds die when faces split); an id
+    that no longer resolves is an ERROR and nothing is cut. body_index limits
+    the search to one body (-1 = all). Cuts per-profile with individual volume
+    checks and reports ok/no-op/failed. A
     no-op profile fell outside the face's angular sector: one flat sketch wraps
     onto only ~70-100 deg, so split large patterns into sectors."""
+    try:
+        ids = [int(t) for t in face_tempids.split(",") if t.strip()]
+    except ValueError:
+        return "ERROR: face_tempids must be comma-separated integers (got {!r})".format(
+            face_tempids)
     code = (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "cn = {cn!r}\n"
+        "BI = {bi}\n"
         "host = find_component(cn)   # raises on a miss; never falls back to root\n"
+        + _FACE_TARGETS +
         "if host.sketches.count == 0:\n"
         "    print('ERROR: no sketches to wrap')\n"
         "else:\n"
         "    si = {si}\n"
         "    sk = host.sketches.item(host.sketches.count - 1 if si < 0 else si)\n"
-        "    ids = {fid!r}\n"
         "    faces = []\n"
-        "    if ids.strip():\n"
-        "        for b in host.bRepBodies:\n"
-        "            for tok in ids.split(','):\n"
-        "                tok = tok.strip()\n"
-        "                if not tok:\n"
-        "                    continue\n"
-        "                try:\n"
-        "                    f = b.findByTempId(int(tok))\n"
-        "                    if f:\n"
-        "                        faces.extend(list(f) if hasattr(f,'__iter__') else [f])\n"
-        "                except Exception:\n"
-        "                    pass\n"
+        "    for tid in {ids!r}:\n"
+        "        faces.extend(_mcp_faces_by_id(tid))\n"
         "    if not faces:\n"
         "        # auto-target: largest NON-planar face (tempIds are unstable)\n"
-        "        best = None\n"
-        "        for b in host.bRepBodies:\n"
-        "            for f in b.faces:\n"
-        "                try:\n"
-        "                    if 'Plane' in type(f.geometry).__name__:\n"
-        "                        continue\n"
-        "                    if best is None or f.area > best.area:\n"
-        "                        best = f\n"
-        "                except Exception:\n"
-        "                    pass\n"
+        "        best = _mcp_largest_curved()\n"
         "        if best is not None:\n"
         "            faces = [best]\n"
         "            print('auto-targeted largest curved face: area=%.2f mm^2' % (best.area*100))\n"
@@ -2453,55 +3107,68 @@ def wrap_cut(sketch_index: int = -1, depth_mm: float = 1.0,
         "            print('NOTE: no-op profiles almost always fall OUTSIDE the '\n"
         "                  'face angular sector (~70-100 deg per flat sketch). '\n"
         "                  'Split the pattern into sectors and wrap each.')\n"
-    ).format(cn=component_name, si=sketch_index, fid=face_tempids,
+        "        if n == 0:\n"
+        "            print('ERROR: sketch %r has no closed profile to wrap' % sk.name)\n"
+        "        elif failed or not ok:\n"
+        "            print('*** WARNING: only %d of %d profile(s) changed the body. ***' % (ok, n))\n"
+    ).format(cn=component_name, si=sketch_index, ids=ids, bi=body_index,
              d=depth_mm / 10.0, pro=protrude)
     return _send(code)
 
 
 @mcp.tool()
 def project_to_surface(sketch_index: int = -1, face_tempid: int = 0,
-                       component_name: str = "") -> str:
+                       component_name: str = "", body_index: int = -1) -> str:
     """Project a sketch's curves onto a face, standalone (no cut). Useful to
     check where a pattern will actually land before committing to wrap_cut.
-    face_tempid 0 = auto-target the largest curved face."""
+    face_tempid 0 = auto-target the largest curved face; an id that no longer
+    resolves is an ERROR. body_index limits the search to one body (-1 = all).
+    The curves land in a NEW sketch, '<sketch> projected' - so afterwards pass
+    wrap_cut the pattern's own sketch_index (the output gives it), not -1."""
     code = (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "cn = {cn!r}\n"
+        "BI = {bi}\n"
         "host = find_component(cn)   # raises on a miss; never falls back to root\n"
-        "sk = host.sketches.item(host.sketches.count - 1 if {si} < 0 else {si})\n"
+        + _FACE_TARGETS +
+        "if host.sketches.count == 0:\n"
+        "    raise RuntimeError('no sketches to project')\n"
+        "si = host.sketches.count - 1 if {si} < 0 else {si}\n"
+        "sk = host.sketches.item(si)\n"
         "tid = {tid}\n"
-        "face = None\n"
-        "if tid:\n"
-        "    for b in host.bRepBodies:\n"
-        "        try:\n"
-        "            f = b.findByTempId(tid)\n"
-        "            if f:\n"
-        "                face = f[0] if hasattr(f,'__iter__') else f\n"
-        "                break\n"
-        "        except Exception:\n"
-        "            pass\n"
-        "if face is None:\n"
-        "    best = None\n"
-        "    for b in host.bRepBodies:\n"
-        "        for f in b.faces:\n"
-        "            if 'Plane' in type(f.geometry).__name__:\n"
-        "                continue\n"
-        "            if best is None or f.area > best.area:\n"
-        "                best = f\n"
-        "    face = best\n"
-        "if face is None:\n"
+        "faces = _mcp_faces_by_id(tid) if tid else [f for f in [_mcp_largest_curved()] if f]\n"
+        "if not faces:\n"
         "    print('ERROR: no target face')\n"
         "else:\n"
-        "    cnt = 0\n"
-        "    for c in sk.sketchCurves:\n"
+        "    cnt, errs = 0, []\n"
+        "    # Fusion refuses to project a sketch's curves into that same sketch.\n"
+        "    out = host.sketches.add(host.xYConstructionPlane)\n"
+        "    # The API takes a LIST of curves; one at a time shows which ones fail.\n"
+        "    # Its return value is empty even when it worked, so count what appeared.\n"
+        "    for c in list(sk.sketchCurves):\n"
+        "        had = out.sketchCurves.count\n"
         "        try:\n"
-        "            sk.projectToSurface([face], c, adsk.fusion.SurfaceProjectTypes.ClosestPointSurfaceProjectType)\n"
-        "            cnt += 1\n"
+        "            out.projectToSurface(faces, [c], adsk.fusion.SurfaceProjectTypes.ClosestPointSurfaceProjectType)\n"
+        "            if out.sketchCurves.count > had:\n"
+        "                cnt += 1\n"
+        "            else:\n"
+        "                errs.append('no curve was created')\n"
         "        except Exception as _e:\n"
-        "            pass\n"
-        "    print('projected %d curve(s) onto face (area=%.2f mm^2)' % (cnt, face.area*100))\n"
-    ).format(cn=component_name, si=sketch_index, tid=face_tempid)
+        "            errs.append(str(_e)[:100])\n"
+        "    if cnt:\n"
+        "        out.name = sk.name + ' projected'\n"
+        "    else:\n"
+        "        out.deleteMe()\n"
+        "    print('projected %d curve(s) onto face (area=%.2f mm^2)'\n"
+        "          % (cnt, sum(f.area for f in faces) * 100))\n"
+        "    if cnt:\n"
+        "        print('they are in the new sketch %r; the pattern %r is still sketch_index=%d'\n"
+        "              % (out.name, sk.name, si))\n"
+        "    if errs or not cnt:\n"
+        "        print('*** WARNING: %d curve(s) were NOT projected%s ***'\n"
+        "              % (len(errs), ': ' + errs[0] if errs else ' - the sketch has none'))\n"
+    ).format(cn=component_name, si=sketch_index, tid=face_tempid, bi=body_index)
     return _send(code)
 
 
@@ -2543,7 +3210,8 @@ def construction_plane_tangent(angle_deg: float = 0.0, body_index: int = 0,
     """Create a construction plane TANGENT to the largest cylindrical/curved
     face at a given angle around its axis. This is the reliable way to place
     sketches for multi-sector wraps (0/90/180/270 deg) on revolved bodies.
-    Echoes world position so unit/orientation slips surface immediately.
+    Angle 0 is +X (+Y for a cylinder lying along X), counter-clockwise about
+    the axis. Echoes world position so unit/orientation slips surface immediately.
     The plane is built from a sketch point, so each call leaves one hidden
     reference sketch named mcp_tangent_ref_<angle>deg - the plane depends on
     it, so do not delete it."""
@@ -2572,11 +3240,35 @@ def construction_plane_tangent(angle_deg: float = 0.0, body_index: int = 0,
         "    cy = (bb.minPoint.y + bb.maxPoint.y) / 2.0\n"
         "    cz = (bb.minPoint.z + bb.maxPoint.z) / 2.0\n"
         "    r = max(bb.maxPoint.x - cx, bb.maxPoint.y - cy)\n"
+        "    u, v = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)   # angle 0 and 90 directions\n"
+        "    if 'Cylinder' in type(best.geometry).__name__:\n"
+        "        # Go around the cylinder's OWN axis. The body's centre and +Z are\n"
+        "        # only the same thing when the cylinder is upright and centred: a\n"
+        "        # boss on a plate, or a lying tube, got a plane somewhere else.\n"
+        "        g0 = best.geometry\n"
+        "        a = (g0.axis.x, g0.axis.y, g0.axis.z)\n"
+        "        _n = math.sqrt(sum(c * c for c in a)) or 1.0\n"
+        "        _s = 1.0 if max(a, key=abs) > 0 else -1.0     # always about the + axis\n"
+        "        a = tuple(c * _s / _n for c in a)\n"
+        "        ref = (0.0, 1.0, 0.0) if abs(a[0]) > 0.9 else (1.0, 0.0, 0.0)\n"
+        "        _d = sum(p * q for p, q in zip(ref, a))\n"
+        "        u = tuple(p - _d * q for p, q in zip(ref, a))\n"
+        "        _n = math.sqrt(sum(c * c for c in u))\n"
+        "        u = tuple(c / _n for c in u)\n"
+        "        v = (a[1]*u[2] - a[2]*u[1], a[2]*u[0] - a[0]*u[2], a[0]*u[1] - a[1]*u[0])\n"
+        "        # the point of the axis level with the middle of the face\n"
+        "        fb, o = best.boundingBox, g0.origin\n"
+        "        o = (o.x, o.y, o.z)\n"
+        "        mid = ((fb.minPoint.x + fb.maxPoint.x) / 2.0, (fb.minPoint.y + fb.maxPoint.y) / 2.0,\n"
+        "               (fb.minPoint.z + fb.maxPoint.z) / 2.0)\n"
+        "        t = sum((m - p) * q for m, p, q in zip(mid, o, a))\n"
+        "        cx, cy, cz = (p + t * q for p, q in zip(o, a))\n"
+        "        r = g0.radius\n"
         "    th = math.radians({ang})\n"
-        "    px = cx + r * math.cos(th)\n"
-        "    py = cy + r * math.sin(th)\n"
+        "    px, py, pz = (c + r * (math.cos(th) * p + math.sin(th) * q)\n"
+        "                  for c, p, q in zip((cx, cy, cz), u, v))\n"
         "    sk3 = host.sketches.add(host.xYConstructionPlane)\n"
-        "    pt = sk3.sketchPoints.add(adsk.core.Point3D.create(px, py, cz))\n"
+        "    pt = sk3.sketchPoints.add(adsk.core.Point3D.create(px, py, pz))\n"
         "    # The plane is defined BY this sketch point, so the sketch must stay\n"
         "    # (deleting it breaks the plane). Name and hide it so it reads as a\n"
         "    # deliberate reference rather than stray geometry.\n"
@@ -2669,6 +3361,8 @@ def cut_prisms(prisms: str, body_index: int = 0, component_name: str = "") -> st
                             float(p["d"]) / 10.0, float(p["h"]) / 10.0))
         except Exception as e:
             return "ERROR: bad prism entry {!r}: {}".format(p, e)
+        if min(cutters[-1][3:]) <= 0:
+            return "ERROR: bad prism entry {!r}: w, d and h must be > 0".format(p)
 
     code = (
         "design = _require_design()\n"
@@ -2676,9 +3370,13 @@ def cut_prisms(prisms: str, body_index: int = 0, component_name: str = "") -> st
         "cn = {cn!r}\n"
         "host = find_component(cn)   # raises on a miss; never falls back to root\n"
         "body = host.bRepBodies.item({bi})\n"
-        "_before = body.volume if body.isValid else 0\n"
+        "def _vol():\n"
+        "    # every body of the component: a cut can split the target in two\n"
+        "    return sum((b.volume if b.isValid else 0) for b in host.bRepBodies)\n"
+        "_before = _vol()\n"
         "CUTTERS = {cut!r}\n"
-        "tbm = adsk.fusion.TemporaryBRepManager.get()\n"
+        "# not named tbm: that is an injected helper, and ops in one batch share names\n"
+        "_tmgr = adsk.fusion.TemporaryBRepManager.get()\n"
         "tool = None\n"
         "made = 0\n"
         "for (x, y, z, w, d, h) in CUTTERS:\n"
@@ -2688,45 +3386,45 @@ def cut_prisms(prisms: str, body_index: int = 0, component_name: str = "") -> st
         "            adsk.core.Vector3D.create(1, 0, 0),\n"
         "            adsk.core.Vector3D.create(0, 1, 0),\n"
         "            w, d, h)\n"
-        "        blk = tbm.createBox(obb)\n"
+        "        blk = _tmgr.createBox(obb)\n"
         "        if tool is None:\n"
         "            tool = blk\n"
         "        else:\n"
-        "            tbm.booleanOperation(tool, blk,\n"
+        "            _tmgr.booleanOperation(tool, blk,\n"
         "                adsk.fusion.BooleanTypes.UnionBooleanType)\n"
         "        made += 1\n"
         "    except Exception as _e:\n"
-        "        print('  cutter failed: ' + str(_e)[:80])\n"
+        "        print('*** WARNING: cutter at (%.2f, %.2f, %.2f) mm was SKIPPED: %s ***'\n"
+        "              % (x*10, y*10, z*10, str(_e)[:80]))\n"
         "if tool is None:\n"
         "    print('ERROR: no cutter bodies built')\n"
         "else:\n"
-        "    print('built %d cutter prism(s) as one temp tool body' % made)\n"
+        "    print('built %d of %d cutter prism(s) as one temp tool body' % (made, len(CUTTERS)))\n"
         "    bf = host.features.baseFeatures.add()\n"
         "    bf.startEdit()\n"
-        "    tool_body = host.bRepBodies.add(tool, bf)\n"
-        "    _tname = tool_body.name\n"
+        "    host.bRepBodies.add(tool, bf)\n"
         "    bf.finishEdit()\n"
-        "    # The handle from bRepBodies.add() is STALE after finishEdit():\n"
-        "    # reusing it raises ALL_TOOL_BODY_REFERENCE_LOST. Re-fetch by name.\n"
-        "    tool_body = None\n"
-        "    for _b in host.bRepBodies:\n"
-        "        if _b.name == _tname:\n"
-        "            tool_body = _b\n"
-        "            break\n"
-        "    if tool_body is None:\n"
-        "        print('ERROR: could not re-fetch tool body %r after finishEdit'\n"
-        "              % _tname)\n"
-        "        raise RuntimeError('tool body reference lost')\n"
+        "    # bRepBodies.add() returns the SOURCE body, which exists only while the\n"
+        "    # base feature is being edited; finishing makes a copy with a name of its\n"
+        "    # own. Looking the source's name up afterwards found the target itself\n"
+        "    # (both 'Body1') or an unrelated body. bf.bodies is the real result.\n"
+        "    if bf.bodies.count != 1:\n"
+        "        bf.deleteMe()\n"
+        "        raise RuntimeError('the cutters did not become one tool body - '\n"
+        "                           'nothing was cut')\n"
+        "    tool_body = bf.bodies.item(0)\n"
         "    combines = host.features.combineFeatures\n"
         "    tools_col = adsk.core.ObjectCollection.create()\n"
         "    tools_col.add(tool_body)\n"
         "    ci = combines.createInput(body, tools_col)\n"
         "    ci.operation = adsk.fusion.FeatureOperations.CutFeatureOperation\n"
         "    ci.isKeepToolBodies = False\n"
-        "    combines.add(ci)\n"
-        "    _b2 = host.bRepBodies.item({bi})\n"
-        "    _after = _b2.volume if _b2.isValid else 0\n"
-        "    _delta = _after - _before\n"
+        "    try:\n"
+        "        combines.add(ci)\n"
+        "    except Exception:\n"
+        "        bf.deleteMe()     # do not leave the tool behind as a stray solid\n"
+        "        raise\n"
+        "    _delta = _vol() - _before\n"
         "    print('cut_prisms done | volume delta: %+.4f cm^3 (%+.1f mm^3)'\n"
         "          % (_delta, _delta * 1000.0))\n"
         "    if abs(_delta) < 1e-9:\n"
@@ -2757,7 +3455,8 @@ _ASM_HINTS = {
         "Try tangent chaining, or fillet a shorter sub-chain.",
     "ALL_TOOL_BODY_REFERENCE_LOST":
         "a body handle went stale (typical after BaseFeature.finishEdit). "
-        "Re-fetch the body from root.bRepBodies by name before reusing it.",
+        "Take the finished body from baseFeature.bodies.item(0) - not by name: the "
+        "body gets a different name when the edit finishes.",
     "ASM_ABL_NO_GEOM_EF":
         "no blend geometry exists for this edge/face combination - the radius "
         "exceeds what the adjacent face can absorb. Step the radius down, or "
@@ -2820,17 +3519,29 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
     Pass `edge_tempids` (from select_edges/list_edges) for real selection;
     `which` (all/vertical/top) is a crude fallback. Tries tangent-chain on/off
     across descending radii, and after each success checks volume (delta vs
-    ~0.1*r^2*L) AND topology (faces consumed smaller than 4r^2 - an over-large
+    0.215*r^2*L, a 90-degree edge) AND topology (faces consumed smaller than 4r^2 - an over-large
     radius eats narrow features while volume still looks fine). Overshoots roll
     back. Zero delta at every radius = the surfaces already meet tangentially
-    and need no fillet, reported as a result not a failure.
+    and need no fillet, reported as a result not a failure, and nothing is
+    left in the timeline. An edge_tempid that no longer resolves is an ERROR
+    and nothing is filleted.
 
     component_name: the component that owns the body (empty = root) - pass
     the same one you gave select_edges, or its tempIds will not resolve."""
     if not edge_tempids and which not in ("all", "vertical", "top"):
         return "ERROR: which must be 'all', 'vertical' or 'top' (got {!r})".format(which)
-    R0 = radius_mm / 10.0
-    RMIN = min_radius_mm / 10.0
+    if not (radius_mm > 0 and min_radius_mm > 0):
+        # halving towards a floor of 0 never ended, hanging Fusion
+        return "ERROR: radius_mm and min_radius_mm must be > 0"
+    # Halve down to the floor and finish ON it. Asking for less than the floor
+    # used to try nothing at all and report NO WORKING CONFIGURATION.
+    floor = min(min_radius_mm, radius_mm)
+    radii = []
+    r = radius_mm
+    while r > floor:
+        radii.append(r / 10.0)
+        r /= 2.0
+    radii.append(floor / 10.0)
     code = (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
@@ -2838,6 +3549,16 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "body = host.bRepBodies.item({bi})\n"
         "maxz = body.boundingBox.maxPoint.z\n"
         "IDS = [int(t) for t in {ids!r}.replace(' ','').split(',') if t]\n"
+        + _BY_TEMP_ID +
+        "unresolved = []\n"
+        "for tid in IDS:\n"
+        "    # only edges count: findByTempId returns faces and vertices too\n"
+        "    if not any(hasattr(x, 'startVertex') for x in _mcp_by_id(body, tid)):\n"
+        "        unresolved.append(tid)\n"
+        "if unresolved:\n"
+        "    raise RuntimeError('edge_tempids %s are not edges of %s - nothing was filleted. '\n"
+        "                       'tempIds change whenever the body does: re-run select_edges.'\n"
+        "                       % (unresolved, body.name))\n"
         "def pick_edges():\n"
         "    col = adsk.core.ObjectCollection.create()\n"
         "    L = 0.0\n"
@@ -2870,30 +3591,35 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "        except Exception:\n"
         "            pass\n"
         "    return col, L\n"
+        "# A face the fillet merely TRIMS gets a new tempId, so ids cannot tell\n"
+        "# whether it was consumed: sound fillets on small parts were rejected\n"
+        "# (seen live). Its entity token still resolves, unless it is gone.\n"
+        "def still_there(token):\n"
+        "    try:\n"
+        "        return any(x.isValid for x in design.findEntityByToken(token))\n"
+        "    except Exception:\n"
+        "        return False\n"
         "def face_map():\n"
         "    m = {{}}\n"
         "    try:\n"
         "        b = host.bRepBodies.item({bi})\n"
         "        for f in b.faces:\n"
         "            try:\n"
-        "                m[f.tempId] = f.area * 100.0\n"
+        "                m[f.entityToken] = f.area * 100.0\n"
         "            except Exception:\n"
         "                pass\n"
         "    except Exception:\n"
         "        pass\n"
         "    return m\n"
-        "r = {R0}\n"
-        "rmin = {RMIN}\n"
+        "RADII = {radii!r}     # cm, largest first\n"
         "attempt = 0\n"
         "solved = None\n"
         "zero_delta_seen = 0\n"
-        "while r >= rmin and solved is None:\n"
+        "no_edges = pick_edges()[0].count == 0\n"
+        "for r in ([] if no_edges else RADII):\n"
         "    for chain in (True, False):\n"
         "        attempt += 1\n"
         "        edges, Lmm = pick_edges()\n"
-        "        if edges.count == 0:\n"
-        "            print('no edges selected (tempids=%s which=%s)' % (IDS, {w!r}))\n"
-        "            break\n"
         "        vol_before = sum((b.volume if b.isValid else 0)\n"
         "                         for b in host.bRepBodies)\n"
         "        faces_before = face_map()\n"
@@ -2908,16 +3634,16 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "            vol_after = sum((b.volume if b.isValid else 0)\n"
         "                            for b in host.bRepBodies)\n"
         "            delta_mm3 = abs(vol_after - vol_before) * 1000.0\n"
-        "            exp_mm3 = 0.1 * ((r*10.0) ** 2) * Lmm\n"
-        "            faces_after = face_map()\n"
-        "            gone = [(tid, a) for tid, a in faces_before.items()\n"
-        "                    if tid not in faces_after]\n"
+        "            exp_mm3 = 0.215 * ((r*10.0) ** 2) * Lmm\n"
+        "            gone = [(tok, a) for tok, a in faces_before.items()\n"
+        "                    if not still_there(tok)]\n"
         "            thresh = 4.0 * (r*10.0) ** 2\n"
-        "            eaten = [(tid, a) for tid, a in gone if a < thresh]\n"
-        "            vol_sane = not (exp_mm3 > 0 and delta_mm3 > 10.0 * exp_mm3)\n"
+        "            eaten = [(tok, a) for tok, a in gone if a < thresh]\n"
+        "            vol_sane = not (exp_mm3 > 0 and delta_mm3 > 5.0 * exp_mm3)\n"
+        "            zero = delta_mm3 < 1e-6\n"
         "            topo_sane = (len(eaten) == 0)\n"
         "            print('attempt %d: r=%.2fmm chain=%s -> SUCCESS, delta %.2f mm^3 '\n"
-        "                  '(expect <= ~%.2f), %d face(s) removed'\n"
+        "                  '(expect ~%.2f), %d face(s) removed'\n"
         "                  % (attempt, r*10, chain, delta_mm3, exp_mm3, len(gone)))\n"
         "            if not vol_sane:\n"
         "                print('  *** VOLUME OVERSHOOT %.1fx - blend propagated '\n"
@@ -2929,12 +3655,14 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "                      'the volume delta looked fine ***'\n"
         "                      % (len(eaten),\n"
         "                         ', '.join('%.3f' % a for _t, a in eaten[:6]), thresh))\n"
-        "            if delta_mm3 < 1e-6:\n"
+        "            if zero:\n"
         "                zero_delta_seen += 1\n"
         "                print('  NOTE: ZERO volume change is a RESULT, not a '\n"
         "                      'failure - these surfaces already meet tangentially '\n"
         "                      'and need no fillet.')\n"
-        "            if vol_sane and topo_sane:\n"
+        "            # a zero-delta fillet used to count as solved: RESOLVED was\n"
+        "            # printed and a feature that does nothing stayed behind\n"
+        "            if vol_sane and topo_sane and not zero:\n"
         "                solved = (r*10, chain, delta_mm3)\n"
         "                break\n"
         "            print('  rolling back')\n"
@@ -2947,20 +3675,23 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "        except Exception as _e:\n"
         "            print('attempt %d: r=%.2fmm chain=%s -> FAILED: %s'\n"
         "                  % (attempt, r*10, chain, str(_e)[:100]))\n"
-        "    if solved is None:\n"
-        "        r = r / 2.0\n"
-        "if solved:\n"
+        "    if solved:\n"
+        "        break\n"
+        "if no_edges:\n"
+        "    print('ERROR: no edges selected (tempids=%s which=%s) - nothing was filleted'\n"
+        "          % (IDS, {w!r}))\n"
+        "elif solved:\n"
         "    print('RESOLVED: radius=%.2fmm tangent_chain=%s (volume delta %.2f mm^3)'\n"
         "          % solved)\n"
         "elif zero_delta_seen:\n"
-        "    print('ALREADY TANGENT: every attempt produced zero volume change. '\n"
+        "    print('ALREADY TANGENT: every fillet that built changed no volume. '\n"
         "          'These surfaces already meet smoothly - no fillet is needed.')\n"
         "else:\n"
-        "    print('NO WORKING CONFIGURATION down to %.2fmm.' % ({RMIN}*10))\n"
+        "    print('NO WORKING CONFIGURATION down to %.2fmm.' % (RADII[-1]*10))\n"
         "    print('Next: narrow the selection with select_edges (face_pair / z '\n"
         "          'range / min_len), run fillet_preview to spot faces smaller than '\n"
         "          '4r^2, or pass the raw error to explain_fillet_error.')\n"
-    ).format(bi=body_index, w=which, R0=R0, RMIN=RMIN, ids=edge_tempids,
+    ).format(bi=body_index, w=which, radii=radii, ids=edge_tempids,
              cn=component_name)
     return _send(code)
 
@@ -2976,7 +3707,7 @@ def select_edges(body_index: int = 0, face_pair: str = "", z_min_mm: float = Non
 
     face_pair: substring match against the adjacent surface-type pair, e.g.
       "Cylinder|Cone", or just "Cone" to match any edge touching a cone.
-    z_min_mm / z_max_mm: edge MIDPOINT z range.
+    z_min_mm / z_max_mm: edge MIDPOINT z range (a closed edge's centre).
     min_len_mm / max_len_mm: edge length range.
 
     Returns a comma-separated tempId list you can paste straight into
@@ -2993,6 +3724,7 @@ def select_edges(body_index: int = 0, face_pair: str = "", z_min_mm: float = Non
         "zmax = {zmax!r}\n"
         "lmin = {lmin!r}\n"
         "lmax = {lmax!r}\n"
+        + _EDGE_MID +
         "hits = []\n"
         "skipped = 0\n"
         "for e in body.edges:\n"
@@ -3001,8 +3733,7 @@ def select_edges(body_index: int = 0, face_pair: str = "", z_min_mm: float = Non
         "            skipped += 1\n"
         "            continue\n"
         "        L = e.length * 10.0\n"
-        "        ok, sp, ep = e.evaluator.getEndPoints()\n"
-        "        mz = (sp.z + ep.z) / 2.0 * 10.0\n"
+        "        mz = _mcp_edge_mid(e)[2] * 10.0\n"
         "        fa = type(e.faces.item(0).geometry).__name__\n"
         "        fb = type(e.faces.item(1).geometry).__name__\n"
         "        pair = '|'.join(sorted((fa, fb)))\n"
@@ -3074,8 +3805,8 @@ def fillet_preview(radius_mm: float, edge_tempids: str, body_index: int = 0,
         "    except Exception as _e:\n"
         "        print('  tempId=%d: error %s' % (tid, str(_e)[:60]))\n"
         "print('--')\n"
-        "print('total edge length %.2f mm; expected volume change <= ~%.2f mm^3'\n"
-        "      % (total_len, 0.1 * r * r * total_len))\n"
+        "print('total edge length %.2f mm; expected volume change ~%.2f mm^3 (at 90 degrees)'\n"
+        "      % (total_len, 0.215 * r * r * total_len))\n"
         "if risky:\n"
         "    print('WARNING: %d adjacent face(s) smaller than 4r^2. Reduce the '\n"
         "          'radius or narrow the edge selection before committing.' % risky)\n"
@@ -3121,11 +3852,11 @@ def force_delete_feature(feature_name: str) -> str:
         "    try:\n"
         "        ent = tl.item(idx).entity\n"
         "        if ent is not None:\n"
-        "            ent.deleteMe()\n"
-        "            deleted = True\n"
-        "            print('deleted %r' % name)\n"
+        "            deleted = ent.deleteMe() is not False   # False = refused\n"
+        "            print(('deleted %r' if deleted else\n"
+        "                   'deleteMe refused to delete %r') % name)\n"
         "    except Exception as _e:\n"
-        "        print('delete failed even rolled back: %s' % str(_e)[:120])\n"
+        "        print('delete raised even rolled back: %s' % str(_e)[:120])\n"
         "    try:\n"
         "        tl.moveToEnd()\n"
         "        progress('rolled marker forward')\n"
@@ -3141,6 +3872,8 @@ def force_delete_feature(feature_name: str) -> str:
         "        except Exception:\n"
         "            pass\n"
         "    print('--')\n"
+        "    if not deleted:\n"
+        "        print('*** FAILED: %r is still in the timeline. ***' % name)\n"
         "    print('deleted=%s; %d feature(s) now unhealthy%s'\n"
         "          % (deleted, len(broken),\n"
         "             (': ' + ', '.join(broken[:12])) if broken else ''))\n"
@@ -3199,10 +3932,16 @@ def sweep_tube_check(path_sketch_index: int = -1, tube_radius_mm: float = 1.0,
         "                    worst = (rad_mm, ci, t)\n"
         "    except Exception as _e:\n"
         "        print('  curve %d: could not evaluate (%s)' % (ci, str(_e)[:50]))\n"
+        "        _cerr.append('curve %d: %s' % (ci, str(_e)[:80]))\n"
         "print('total path length ~%.2f mm' % total)\n"
+        "if _cerr:\n"
+        "    # said even when other curves were measured: 'comfortable' below then\n"
+        "    # covers only part of the path\n"
+        "    print('*** WARNING: curvature could not be evaluated (%d error(s), first: '\n"
+        "          '%s). The path was %s. ***' % (len(_cerr), _cerr[0],\n"
+        "          'NOT checked' if worst is None else 'only PARTLY checked'))\n"
         "if worst is None and _cerr:\n"
-        "    print('*** WARNING: curvature could not be evaluated (%d sample error(s), '\n"
-        "          'first: %s). The path was NOT checked. ***' % (len(_cerr), _cerr[0]))\n"
+        "    pass\n"
         "elif worst is None:\n"
         "    print('no curved segments - straight lines only. A sharp corner between '\n"
         "          'segments acts as zero radius and WILL self-intersect a tube: '\n"
@@ -3241,6 +3980,11 @@ def respline(points_json: str, sketch_index: int = -1, curve_index: int = 0,
         pts = [(float(a), float(b)) for a, b in pts]
     except Exception as e:
         return "ERROR: points_json must be a JSON list of >=2 [a,b] pairs: {}".format(e)
+    if plane.lower() not in ("xy", "xz", "yz"):
+        # anything else was mapped as XY without a word
+        return "ERROR: plane must be 'xy', 'xz' or 'yz' (got {!r})".format(plane)
+    if curve_index < 0:
+        return "ERROR: curve_index must be 0 or more (got {})".format(curve_index)
     code = (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
@@ -3260,19 +4004,25 @@ def respline(points_json: str, sketch_index: int = -1, curve_index: int = 0,
         "ci = {ci}\n"
         "old_n = sk.sketchCurves.sketchFittedSplines.count\n"
         "print('sketch %r has %d fitted spline(s)' % (sk.name, old_n))\n"
-        "if ci < old_n:\n"
-        "    try:\n"
-        "        sk.sketchCurves.sketchFittedSplines.item(ci).deleteMe()\n"
-        "        print('deleted old spline index %d' % ci)\n"
-        "    except Exception as _e:\n"
-        "        print('WARN: could not delete old spline: %s' % str(_e)[:80])\n"
-        "else:\n"
+        "old = sk.sketchCurves.sketchFittedSplines.item(ci) if ci < old_n else None\n"
+        "if old is None:\n"
         "    print('NOTE: curve_index %d out of range - adding a new spline' % ci)\n"
         "col = adsk.core.ObjectCollection.create()\n"
         "for (a, b) in PTS:\n"
         "    col.add(to_sketch(a, b))\n"
+        "# New spline first: if Fusion rejects the points, the old one survives.\n"
         "spl = sk.sketchCurves.sketchFittedSplines.add(col)\n"
+        "if spl is None:\n"
+        "    raise RuntimeError('Fusion could not fit a spline through those points - '\n"
+        "                       'nothing was changed')\n"
         "print('created spline with %d fit points' % len(PTS))\n"
+        "if old is not None:\n"
+        "    try:\n"
+        "        old.deleteMe()\n"
+        "        print('deleted old spline index %d' % ci)\n"
+        "    except Exception as _e:\n"
+        "        print('*** WARNING: the old spline could not be deleted (%s) - the sketch '\n"
+        "              'now holds both. ***' % str(_e)[:80])\n"
         "try:\n"
         "    print('  length %.3f mm' % (spl.length * 10.0))\n"
         "except Exception:\n"
@@ -3341,6 +4091,9 @@ def run_batch(operations_json: str, stop_on_error: bool = True) -> str:
     # Validate EVERYTHING before entering collection mode, so an invalid batch
     # cannot cause any side effect at all.
     for i, op in enumerate(ops):
+        if not isinstance(op, dict) or not isinstance(op.get("args") or {}, dict):
+            return ('ERROR: op {}: each operation must be {{"tool": name, "args": '
+                    '{{...}}}} (got {!r})'.format(i, op))
         nm = op.get("tool")
         if nm not in registry:
             return "ERROR: op {}: unknown tool {!r}".format(i, nm)
@@ -3404,7 +4157,7 @@ def run_batch(operations_json: str, stop_on_error: bool = True) -> str:
         "        with _mcp_cl.redirect_stdout(_mcp_t):\n"
         "            exec(compile(_mcp_src, '<batch op %d: %s>' % (_mcp_i, _mcp_name),\n"
         "                         'exec'), globals())\n"
-        "    except Exception as _mcp_be:\n"
+        "    except (Exception, SystemExit) as _mcp_be:\n"
         "        print('*** op %d (%s) FAILED: %s' % (_mcp_i, _mcp_name, str(_mcp_be)[:150]))\n"
         "        print(_mcp_tb.format_exc()[-400:])\n"
         "        if _MCP_STOP:\n"
@@ -3446,7 +4199,8 @@ EDGES      edge_ok(e)  safe_edges(body)  edge_face_pair(e)
 SKETCH     log_sketch_areas(sketch)  path_report(path)
 EDIT       delete_face(face)  retire_body(body)  refresh_geometry()
 TEMP BREP  tbm()  commit_tool_body(tool_temp, target_body)
-MISC       progress(msg)   _require_design()""",
+LOOKUP     find_component(name)  find_occurrence(name)   (raise on a miss)
+MISC       progress(msg)   _require_design()   math (already imported)""",
 "planes": """Measured sketch-plane mappings on this build:
   XY   sketch(u,v) -> world(u,  v,  0)      helper P_xy(x,y)
   XZ   sketch(u,v) -> world(u,  0, -v)      helper P_xz(x,z)
@@ -3457,8 +4211,16 @@ several operations. On an offset/tangent plane call verify_plane_mapping(sketch)
 or sketch_axis_map() - local axes rarely match world.""",
 "traps": """API traps on this build:
 - TimelineObject has no deleteMe; use tl.item(i).entity.deleteMe().
-- Bodies from BaseFeature go STALE after finishEdit -> re-fetch by name, or you
-  get ALL_TOOL_BODY_REFERENCE_LOST.
+- bRepBodies.add(temp, baseFeature) returns a body that is only good until
+  finishEdit; after it, take baseFeature.bodies.item(0). Not by name: the
+  finished body is named differently, so the old name can match ANOTHER body.
+- findByTempId RAISES ('invalid argument tempId') for an id that is gone.
+- fireCustomEvent returns False even when the event is queued and delivered.
+- Sketch.projectToSurface refuses curves of the SAME sketch: project into a new
+  one. It returns an empty list even when it worked - count sketchCurves.
+- camera.viewOrientation turns the view an event cycle LATER; set isFitView =
+  True on the same camera to turn at once. Change cameraType in an assignment of
+  its own, or the extents / eye distance set with it are lost.
 - Sketch entity properties return FRESH wrappers: `is` comparison is ALWAYS
   False. Compare .geometry coords. Print path.count after Path.create.
 - addByCenterStartSweep normalizes start/end with a negative sweep angle.
@@ -3467,7 +4229,31 @@ or sketch_axis_map() - local axes rarely match world.""",
   edge_ok(e).
 - app.data can be dead all session: open_document/list_recent_designs cannot be
   worked around; save_document falls back to doc.save().
-- computeAll() does not guarantee fresh body.volume - use refresh_geometry().""",
+- computeAll() does not guarantee fresh body.volume - use refresh_geometry().
+- ExtrudeFeatureInput.setSymmetricExtent(dist, True): dist is the TOTAL
+  length, split half each side - not the distance per side.
+- Toggling body visibility (isLightBulbOn) marks the document modified, and
+  restoring it does not clear the flag.
+- app.data.activeProject can raise InternalValidationError for a whole session
+  while app.data.activeHub.dataProjects still works - save_document and
+  list_recent_designs fall back to the hub's projects.
+- Right after a save-as, doc.dataFile raises InternalValidationError for a few
+  seconds. Poll; do not conclude the document is unsaved.
+- A save-as on a document that was itself just save-as'd can return True and
+  create NO cloud file ("Failed to get temporary file"; a following STL export
+  raises InternalValidationError). Recover: export_f3d, upload the .f3d in the
+  UI (or folder.uploadFile), open it, close the stuck copy with close(False).
+- Version numbers lag a save by seconds: confirm against the cloud folder
+  (dataFiles[...].latestVersionNumber, polled), not doc.isModified.
+- Fusion moves joint geometry ONE onto geometry TWO: the grounded base must be
+  the second. A part can be 'grounded to parent' (isGroundToParent) with
+  isGrounded False and still be fixed.
+- ConstructionPoints from a raw Point3D raise 'Environment is not supported' in
+  parametric designs - use a sketch point (or a vertex).
+- A Part design holds ONE component; components and joints need an Assembly.
+- Y-up designs: ViewCube views follow the design's up axis, but model-space
+  tools (create_box extrudes +Z, drill_hole cuts from max Z, 'top' faces)
+  use the model's Z regardless.""",
 "workflow": """Efficient session shape:
 1. document_report() once - confirm which document you are in.
 2. Batch known sequences with run_batch (N round trips -> 1).

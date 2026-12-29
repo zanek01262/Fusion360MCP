@@ -1,6 +1,7 @@
 """Every tool builds a Python program that runs inside Fusion. None of that
 code is seen by a linter, so compile every one of them here - with plausible
 arguments - and check for patterns known to be wrong on Fusion's API."""
+import ast
 import inspect
 
 import pytest
@@ -31,9 +32,7 @@ ARGS = {
     "joint_at_point": {"component_a": "A", "ax_mm": 0, "ay_mm": 0, "az_mm": 0,
                        "component_b": "B", "bx_mm": 1, "by_mm": 1, "bz_mm": 1},
     "export_step": {"filepath": r"C:\tmp\a.step"},
-    "export_stl": {"filepath": r"C:\tmp\a.stl"},
     "export_dxf": {"filepath": r"C:\tmp\a.dxf", "component_name": "Plate"},
-    "save_document": {"name": "x"},
     "open_document": {"design_id": "abc"},
     "wrap_cut": {"face_tempids": "1,2"},
     "construction_plane_offset": {"offset_mm": 5, "base": "xz"},
@@ -47,6 +46,15 @@ ARGS = {
     "respline": {"points_json": "[[0,0],[5,5],[10,0]]", "plane": "yz"},
     "fillet_edges": {"radius_mm": 1},
     "shell_body": {"thickness_mm": 2},
+    "capture_views": {"views_json": '[{"orientation": "front"}, '
+                      '{"eye": [80, 40, 200], "target": [80, 40, 0], "extent_mm": 60}]',
+                      "show": "Cleat hook", "hide": "Board"},
+    "export_f3d": {"filepath": r"C:\tmp\a.f3d"},
+    "export_stl": {"filepath": r"C:\tmp\a.stl", "body_name": "Organic hook"},
+    "import_mesh": {"filepath": r"C:\tmp\hook.stl", "name": "Organic hook"},
+    "save_document": {"name": "x", "project_name": "_Project"},
+    "list_recent_designs": {"project_name": "_Project"},
+    "view_model": {"projection": "ortho", "show": "Cleat hook"},
 }
 # talk to the listener directly or generate no Fusion code
 NOT_CODEGEN = {"ping_fusion", "get_state", "run_async", "job_status", "heartbeat",
@@ -70,6 +78,19 @@ def _generate(srv, captured, name):
             raise
     assert captured, "%s generated no code" % name
     return list(captured)
+
+
+def test_no_tool_overwrites_an_injected_helper(srv, lst, captured):
+    """Ops in one run_batch share a namespace: cut_prisms assigned `tbm`, so a
+    later op calling the tbm() helper failed."""
+    helpers = {n.name for n in ast.parse(lst._HELPER_SOURCE).body
+               if isinstance(n, ast.FunctionDef)} | {"math", "adsk", "app", "ui"}
+    for name in _tools(srv):
+        for code in _generate(srv, captured, name):
+            for n in ast.walk(ast.parse(code)):
+                stored = (n.id if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+                          else n.name if isinstance(n, ast.FunctionDef) else None)
+                assert stored not in helpers, "%s overwrites %s" % (name, stored)
 
 
 def test_every_tool_is_covered(srv):

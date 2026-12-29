@@ -51,6 +51,8 @@ event is dispatched on the main thread, where a handler runs the code and writes
 status + stdout into a shared job store. `GET /job/<id>` returns a structured
 envelope (`status`, `stdout`, `traceback`, `elapsed_ms`) — and reads partial
 stdout while the job is still running (incremental progress via a live buffer).
+Jobs never nest: if one calls `adsk.doEvents()` and another job's event arrives
+meanwhile, the second waits for the first to finish.
 
 **Ping and state never touch the main thread.** `GET /ping` and `GET /state` are
 answered entirely from cached data on the HTTP thread. So even while a geometry
@@ -80,12 +82,16 @@ to Claude and divides by 10 before talking to the API. When writing raw code via
 
 ## The safety wrapper
 
-`run_fusion_code_safe` records the timeline count and marker position, runs your
+`run_fusion_code_safe` snapshots every timeline item, runs your
 code as a compiled string (never re-indented, so strings and traceback line
-numbers are untouched), and on exception deletes the features the call created —
+numbers are untouched), and on exception deletes the items that are new —
 via `timeline.item(i).entity.deleteMe()`, since a timeline item itself has no
-`deleteMe`. It then checks the timeline count is back where it started and says
-`ROLLED BACK` only if it is (`ROLLBACK INCOMPLETE` otherwise). It's effective on
+`deleteMe`. It then re-snapshots and says `ROLLED BACK` only if no new item
+remains (`ROLLBACK INCOMPLETE` otherwise), naming any pre-existing features the
+call deleted. Items are matched by entity token, then by entity `==`, because
+Fusion may return a different token string for the same feature later, and a
+mismatch must never delete existing work. Counting items instead (1.9.x) mistook "deleted one, created
+three" for "+2". `probe=True` runs the same undo after a success. It's effective on
 parametric documents (design history on, the default). Direct-modeling docs have
 no timeline; the wrapper says `NO ROLLBACK` rather than implying one happened.
 
@@ -94,8 +100,21 @@ no timeline; the wrapper says `NO ROLLBACK` rather than implying one happened.
 `view_model` orients the camera, fits, saves a PNG via
 `Viewport.saveAsImageFile`, reads the bytes back, and returns them as an MCP
 `Image`. Because the MCP server and Fusion are on the same machine, the file
-round-trips through a per-call temp file that is deleted afterwards. (This is
-the one tool that assumes shared local disk.)
+round-trips through a per-call temp file that is deleted afterwards (the
+capture tools are the ones that assume shared local disk). Named views use
+`Camera.viewOrientation` — the ViewCube — so they follow each design's up
+axis. `capture_views` takes several shots in one job, shows/hides bodies for
+them, restores visibility and camera, and takes a throwaway first capture
+because the first one after a change can come out stale.
+
+## Several clients, one Fusion
+
+Each server process sends `X-MCP-Client: <random id> pid <n>`. The listener
+logs which client submitted each job, and every response carries
+`other_clients`: jobs from *other* clients since this client's previous job
+(by position in the log, not timestamp). The server turns that into a
+`*** WARNING`. Two chats once drove one document at the same time and deleted
+each other's work; the only clue had been a skipped job number.
 
 ## Security model
 
@@ -121,6 +140,9 @@ mechanism — so who can reach it is the entire security question.
 - **Other local users** can't read your token file, so they can't drive your
   Fusion session either. A process running as *you* can, but it could already
   do anything you can.
+- **One listener per port.** A second Fusion window's add-in refuses to start
+  (before 1.10.1, Windows let both bind port 8765) and leaves the first one's
+  token alone.
 - **Do not** change the bind address to `0.0.0.0` or forward the port.
 - The dangerous-call refusals in `_DANGEROUS_PATTERNS` are a **stability**
   guard against host crashes, not a security boundary.

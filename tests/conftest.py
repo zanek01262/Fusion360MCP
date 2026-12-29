@@ -19,6 +19,9 @@ if "adsk" not in sys.modules:
     _adsk = types.ModuleType("adsk")
     _adsk.core = mock.MagicMock(name="adsk.core")
     _adsk.fusion = mock.MagicMock(name="adsk.fusion")
+    # a real class: ExecHandler subclasses it, and subclassing a mock gives a
+    # mock that can only be instantiated once
+    _adsk.core.CustomEventHandler = type("CustomEventHandler", (), {})
     sys.modules["adsk"] = _adsk
     sys.modules["adsk.core"] = _adsk.core
     sys.modules["adsk.fusion"] = _adsk.fusion
