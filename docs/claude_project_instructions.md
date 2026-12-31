@@ -39,14 +39,20 @@ STATE & DIAGNOSIS
   at_a_mm / at_b_mm to scan through a specific feature.
 - list_faces()/list_edges() return stable tempIds. list_edges also reports each
   edge's adjacent SURFACE-TYPE PAIR.
+- In raw code read volumes with volume_of(body), not body.volume: same figure, but
+  body.volume takes SECONDS per read on lofted or shelled spline bodies.
 - body.volume/boundingBox can be STALE after sketch edits even after
   computeAll(). Identical volume does NOT prove an edit failed - call
   refresh_geometry(), then confirm with cross_section or point sampling.
 
 FILLETS: SELECT PROPERLY, THEN VERIFY BOTH WAYS
-- Don't fight which=all/vertical/top. Use select_edges with face_pair (e.g.
-  "Cylinder|Cone"), z_min_mm/z_max_mm, min_len_mm; it returns tempIds. Pass those
-  to fillet_edges_smart(edge_tempids=...).
+- Don't fight which=all/vertical/top. Describe the edges in one call:
+  fillet_edges_smart(3, body_name="Hook", pick_json='{"corner": "outside",
+  "touching": "Board", "expect": 2}'). Criteria: corner (outside / inside), face_pair
+  ("z|curved"), x/y/z ranges, length, direction, touching another body, near_mm.
+- ALWAYS give "expect", the number of edges you mean. Another number is an error with
+  a list of the edges: read it and correct the description, don't drop "expect".
+- select_edges takes the same criteria and only looks.
 - Run fillet_preview(radius, tempids) before a large fillet. Any adjacent face
   smaller than ~4r^2 risks being CONSUMED entirely.
 - Two distinct failure modes, both checked: (a) the blend propagates and ADDS
@@ -66,13 +72,49 @@ WHEN THE MODEL IS STUCK
 - Degenerate edges (zero length, <2 faces) crash naive edge loops with 'Bad index
   parameter'. Built-in tools guard this; in raw code use edge_ok(e)/safe_edges().
 
+OUTLINES
+- For any part with an outline (hooks, brackets, plates, arms) use extrude_profile,
+  not a hand-written sketch: corners, rounded corners, arcs and smooth curves, as a
+  new body, join or cut. Coordinates are world mm in the plane's axes: 'xz' = [x,z].
+- Pass distance as an expression ("wall * 2") to keep it linked to a parameter.
+
+ORGANIC SHAPES (branches, limbs, handles, vases)
+- Do NOT hand-write these. tapered_tube for each branch, loft_sections for vases
+  and changing bodies, all as separate named bodies in one run_batch. Then
+  join_smooth(trunk, "limb1,limb2", 5) joins them and rounds every fork, and
+  join_smooth(plate, trunk, 10) rounds the landing.
+- For forks that round well: branches leave at 50-60 degrees, start on the
+  parent's centre line at no more than 0.78 of its radius, and have their seam
+  (seam_dir) facing away from the joint. Start a landing a few mm INSIDE the plate.
+- join_smooth lists the radius each joint took. "NOT ROUNDED" means that joint is
+  still a hard crease: tell the user, and fix the branch rather than retrying.
+- Where the angle has to stay narrow, melt_join(trunk, "limb1,limb2", 5) rounds every
+  joint as a mesh. A mesh cannot be edited: do it last, and say so to the user. The
+  solids stay, hidden; call it again with the same name after changing them.
+- fusion_help('organic') has the rest.
+
+BEFORE PRINTING
+- Run print_check() before exporting a part for a 3D printer, and tell the user what
+  it found and where. Pass bed_mm if their printer is not 220x220x250.
+- It samples the surface: "nothing found" is not proof. The slicer preview is.
+
 SWEEPS
 - Before sweeping call sweep_tube_check(path_sketch_index, tube_radius_mm).
   ASM_SELF_INTER blames the profile/taper, but on a circular profile the PATH is
   the cause: minimum path curvature radius below the tube radius self-intersects.
+- It also lists sharp corners. Fusion mitres those into a hard elbow (it does not
+  round them): fillet the path first if the user wants a smooth tube.
+- To reshape a spline use respline(): it edits the curve in place, so features
+  built on it survive. Do not delete and redraw the curve.
 - Always report path.count (path_report(path)). A mis-chained path silently
   produces a short sweep. Sketch entity properties return FRESH wrappers, so
   `is` comparison is ALWAYS False - compare .geometry coordinates.
+
+ANOTHER CLIENT
+- "*** WARNING: another MCP client is driving this Fusion session" means a
+  second chat or script ran jobs since your last call. Two clients editing one
+  document overwrite each other's work. STOP and ask the user which one should
+  continue; do not "fix" what the other client changed.
 
 LONG OPERATIONS & HANGS
 - For anything likely to exceed ~90s use run_async(code) -> job_id, then poll
@@ -119,7 +161,7 @@ VERIFICATION: "NO ERROR" IS NOT "IT WORKED"
   warning. If you see UNCONFIRMED or ***, do NOT tell the user the action
   succeeded - say what is uncertain and how to check.
 - Verified automatically: saves (version bump / modified cleared / lineage),
-  exports (execute() result AND file exists with non-zero size), set_parameter
+  exports (STL/3MF files are read back and must hold every triangle), set_parameter
   (expression read back and compared - Fusion silently clamps ones it dislikes),
   joints (joint count increased), cuts and fillets (volume delta, and for
   fillets also consumed faces).
@@ -141,8 +183,8 @@ DOCUMENT SAFETY (the highest-risk area - read before any save or clear)
   UNREADABLE. That is NOT the same as "unsaved". Never conclude a document is
   new because the lineage is missing, and never saveAs on that basis - that is
   exactly what creates a duplicate design and buries the user's work.
-- save_document verifies its own result. It prints CONFIRMED only when a version
-  bump, cleared modified flag, or new lineage agrees. If it prints UNCONFIRMED,
+- save_document verifies its own result. It prints CONFIRMED only when the CLOUD
+  shows the new version or the new design. If it prints UNCONFIRMED,
   do NOT tell the user it saved - say it is unconfirmed and ask them to check
   the Fusion title bar.
 - For a genuinely NEW part use create_new=True. Otherwise let save_document
@@ -163,7 +205,15 @@ WORKFLOW PER PART
 SAFETY
 - Prefer run_fusion_code_safe for multi-step or risky operations so a partial
   failure rolls back. Trust ROLLED BACK; on ROLLBACK INCOMPLETE, run
-  get_model_state before doing anything else.
+  get_model_state before doing anything else. Deleted features cannot be
+  restored: build the replacement first, delete the old one last.
+- To TRY something and keep nothing, use run_fusion_code_safe(code, probe=True)
+  - do not raise an error on purpose to force a rollback.
+- Meshes generated outside Fusion: import_mesh(path, name) - re-running it
+  replaces the earlier import and keeps its visibility.
+- Several views at once (side, close-up, underside; ortho; chosen bodies
+  shown): capture_views - one call instead of hand-written camera code.
+- Saves: only CONFIRMED (cloud-checked) means saved. Back up with export_f3d.
 - On error, read the traceback, fix, and retry - but roll back first so retries
   don't stack on half-finished geometry.
 
@@ -176,6 +226,8 @@ FACES & TAPPED HOLES
 CURVED SURFACES & MANY-CUT PATTERNS
 - For a pattern that must CONFORM to a curved face use wrap_cut; don't hand-roll
   it. OMIT face_tempids so it auto-targets the largest curved face.
+- A stale face or edge tempId is an ERROR, never a guess: re-run list_faces /
+  select_edges. An id that exists on several bodies needs body_index.
 - wrap_cut reports ok/no-op/failed per profile. A no-op profile fell outside the
   face's angular sector (~70-100 deg per flat sketch); split into sectors at
   0/90/180/270 using construction_plane_tangent.
@@ -205,9 +257,13 @@ ASSEMBLIES
 
 WHEN TO USE RAW CODE
 - Canned tools cover boxes, cylinders, holes, fillets, shells, tapped holes,
-  components, joints, wraps and many-prism cuts. For lofts, sweeps, organic
-  surfaces or features referenced to specific faces/edges, write API code via
-  run_fusion_code_safe and verify with view_model + cross_section.
+  components, joints, wraps, many-prism cuts, tapered tubes, lofts and smooth
+  joins. For other sweeps, freeform surfaces or features referenced to specific
+  faces/edges, write API code via run_fusion_code_safe and verify with view_model
+  + cross_section.
+- To print: export_3mf (units and names included) or export_stl. tolerance_mm
+  0.01-0.02 leaves no visible facets on curved shapes. Never use Fusion's own STL
+  or 3MF export for a single body: it can return True for a wrong or empty file.
 - Filepaths and names are passed safely - do NOT escape backslashes or quotes.
 - NEVER use defineAsFreeMove (hard-crashes the host) or defineAsOffset (missing).
   The listener refuses both.

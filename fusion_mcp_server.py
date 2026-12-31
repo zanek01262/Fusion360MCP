@@ -9,7 +9,8 @@ It forwards tool calls to the MCPListener add-in running inside Fusion
 and returns stdout / tracebacks.
 
 Run by Claude Desktop via claude_desktop_config.json (see README.md).
-Requires: pip install "mcp[cli]" requests
+Requires: pip install "mcp[cli]" requests numpy
+(numpy and fusion_mesh.py, the file next to this one: print_check and melt_join only)
 
 UNIT CONVENTION
 ---------------
@@ -18,11 +19,29 @@ unit (centimeters) by dividing by 10. When writing raw code via
 run_fusion_code / run_fusion_code_safe, remember the API is in CM.
 """
 
+import functools
+import inspect
+import json as _json
 import os
 import re
+import sys
 import tempfile
+import textwrap
+import threading
+import uuid
+import anyio                      # comes with mcp, which is built on it
+import anyio.to_thread
 import requests
 from mcp.server.fastmcp import FastMCP, Image
+
+# print_check and melt_join only; everything else works without it. Loaded here, not on
+# first use: on Windows a library such as numpy never finishes loading in a tool call,
+# as another thread is waiting on stdin by then (seen live: no answer, ever).
+try:
+    import fusion_mesh
+    _MESH_ERROR = None
+except ImportError as _e:
+    fusion_mesh, _MESH_ERROR = None, _e
 
 LISTENER_URL = "http://127.0.0.1:8765"
 # Bounded wait for the sync path. The listener keeps RUNNING the job even if we
@@ -31,9 +50,7 @@ LISTENER_URL = "http://127.0.0.1:8765"
 # socket timeout.
 SYNC_WAIT_S = 100.0
 HTTP_TIMEOUT_S = 115.0
-_last_job_id = [None]   # most recent job, so a timeout can name it
 _terse = [True]         # compact output on clean success; full detail on trouble
-_compact_next = [True]  # per-call: report tools opt OUT (their body IS the detail)
 
 _TROUBLE = ("***", "WARNING", "ERROR", "FAILED", "UNCONFIRMED", "MISMATCH",
             "REFUSED", "Traceback", "NOT CREATED", "no-op", "STALE")
@@ -45,7 +62,7 @@ def _compact(text: str) -> str:
     Every marker in _TROUBLE disables compaction for the whole payload, so any
     failure is reported in full. On a clean run this removes the explanatory
     second/third lines that a correct result does not need."""
-    if not _terse[0] or not text or not _compact_next[0]:
+    if not _terse[0] or not text:
         return text
     if any(m in text for m in _TROUBLE):
         return text
@@ -62,7 +79,7 @@ def _compact(text: str) -> str:
 # The one version number. MCPListener.LISTENER_VERSION must match (the
 # listener lives in a separate folder, so it cannot import this);
 # tests/test_versions.py fails the build if any copy drifts.
-SERVER_VERSION = "1.9.1"
+SERVER_VERSION = "1.12.0"
 EXPECTED_PROTOCOL = 3
 
 # Auth token the listener writes at startup (see MCPListener.py). Read fresh on
@@ -71,13 +88,35 @@ EXPECTED_PROTOCOL = 3
 TOKEN_PATH = os.path.join(os.path.expanduser("~"), ".fusion_mcp", "listener_token")
 TOKEN_HEADER = "X-MCP-Token"
 
+# Identifies this server process to the listener, so it can tell us when ANOTHER
+# client has been running jobs in the same Fusion session. Two chats driving one
+# document once deleted each other's work, noticed only by a skipped job number.
+CLIENT_HEADER = "X-MCP-Client"
+CLIENT_ID = uuid.uuid4().hex[:8]
+CLIENT_LABEL = "pid {}".format(os.getpid())
+
 
 def _headers() -> dict:
+    h = {CLIENT_HEADER: "{} {}".format(CLIENT_ID, CLIENT_LABEL)}
     try:
         with open(TOKEN_PATH, encoding="utf-8") as f:
-            return {TOKEN_HEADER: f.read().strip()}
+            h[TOKEN_HEADER] = f.read().strip()
     except OSError:
-        return {}
+        pass
+    return h
+
+
+def _others_note(data: dict, since: str = "since your last call") -> str:
+    """A loud WARNING when other clients ran jobs in this Fusion session."""
+    others = data.get("other_clients") or []
+    if not others:
+        return ""
+    parts = ["{} ran {} job(s), last one {}s ago".format(
+        o.get("client"), o.get("jobs"), o.get("seconds_ago")) for o in others]
+    return ("*** WARNING: another MCP client is driving this Fusion session ({}) "
+            "- {}. Two clients editing one document overwrite each other's work. "
+            "Stop and check with the user before changing anything. ***"
+            .format(since, "; ".join(parts)))
 
 
 def _refused(r) -> str:
@@ -113,15 +152,53 @@ def _check_protocol(data: dict) -> str:
         return MISMATCH_MSG
     return ""
 
-mcp = FastMCP("fusion360")
+# Tools that run nothing in Fusion. They answer at once, even while another
+# call is waiting for a long job - which is when they are needed most.
+STATUS_TOOLS = {"ping_fusion", "heartbeat", "get_state", "job_status",
+                "fusion_help", "explain_fillet_error"}
+
+
+class _FusionMCP(FastMCP):
+    """FastMCP that runs each tool in a worker thread.
+
+    FastMCP itself calls a plain `def` tool straight on its event loop, so one
+    long Fusion job held up every other call: a ping sent during a 4 s job was
+    answered after it (measured), although the add-in replies in 10 ms.
+
+    Everything outside STATUS_TOOLS still runs strictly one at a time, in the
+    order it arrived (anyio.Lock is first come, first served): two calls sent
+    together, such as create_box and drill_hole, must not reach Fusion swapped."""
+
+    def __init__(self, *args, **kwargs):
+        self._in_order = anyio.Lock()
+        super().__init__(*args, **kwargs)
+
+    def tool(self, *args, **kwargs):
+        register = super().tool(*args, **kwargs)
+
+        def decorate(fn):
+            @functools.wraps(fn)          # keeps the signature the schema is made from
+            async def in_thread(*a, **kw):
+                call = functools.partial(fn, *a, **kw)
+                if fn.__name__ in STATUS_TOOLS:
+                    return await anyio.to_thread.run_sync(call)
+                async with self._in_order:
+                    return await anyio.to_thread.run_sync(call)
+            register(in_thread)
+            return fn                     # run_batch and the tests call the plain function
+        return decorate
+
+
+mcp = _FusionMCP("fusion360")
 
 
 # --------------------------------------------------------------------------
 # transport
 # --------------------------------------------------------------------------
-def _fmt_envelope(data: dict) -> str:
+def _fmt_envelope(data: dict, compact: bool = True) -> str:
     """Format the listener's structured envelope into a readable string that
-    always tells the agent status, elapsed time, stdout, and any traceback."""
+    always tells the agent status, elapsed time, stdout, and any traceback.
+    compact=False keeps every line: for report tools, whose body IS the detail."""
     pm = _check_protocol(data)
     if pm:
         return pm
@@ -137,12 +214,22 @@ def _fmt_envelope(data: dict) -> str:
     if status in ("ok", "error") and data.get("stdout_bytes") == 0 and not data.get("traceback"):
         head += "  (no output captured)"
     parts = [head]
+    note = _others_note(data)
+    if note:
+        parts.append(note)
     out = data.get("stdout", "")
-    if out:
-        parts.append(_compact(out).rstrip())
     tb = data.get("traceback", "")
+    if out:
+        # Compaction is for CLEAN successes only: it used to drop lines from a
+        # failed job whose stdout happened to carry no trouble marker.
+        clean = compact and status == "ok" and not tb
+        parts.append((_compact(out) if clean else out).rstrip())
     if tb:
         parts.append("TRACEBACK:\n" + tb.rstrip())
+    if status == "error" and not out and not tb and data.get("output") not in (None, "", "OK"):
+        # refused before it became a job (stability guard, malformed request):
+        # the reason is only in `output`
+        parts.append(data["output"])
     if over and status == "running":
         parts.append("NOTE: this job has run past its {}s budget and is STILL "
                      "RUNNING in Fusion - it has not failed. Poll job_status('{}'):"
@@ -157,11 +244,10 @@ def _fmt_envelope(data: dict) -> str:
     return "\n".join(parts)
 
 
-import threading as _threading
-
-_batch_mode = [False]
-_batch_buf = []
-_batch_lock = _threading.RLock()   # a concurrent call must not be swallowed
+# While run_batch collects, _batch.buf is the list that receives the generated
+# code. Per THREAD: tools run in worker threads, and a call made meanwhile on
+# another one must still reach Fusion, not be swallowed into the batch.
+_batch = threading.local()
 
 # ONLY these may be batched. Allowlist, not denylist: a tool omitted here simply
 # cannot be batched, whereas a tool missing from a denylist would EXECUTE FOR
@@ -173,7 +259,10 @@ BATCHABLE = {
     "create_component", "box_in_component", "move_component",
     "copy_component", "ground_component", "rigid_joint", "revolute_joint",
     "joint_at_point", "construction_plane_offset", "construction_plane_tangent",
-    "export_step", "export_stl", "export_dxf", "set_view", "run_fusion_code",
+    "export_step", "export_stl", "export_dxf", "export_f3d", "import_mesh",
+    "tapered_tube", "loft_sections", "join_smooth", "export_3mf",
+    "extrude_profile", "fillet_edges_smart",
+    "set_view", "run_fusion_code",
 }
 
 
@@ -188,15 +277,12 @@ def _send(code: str, compact: bool = True) -> str:
     """Run code via the listener's sync path (bounded wait). Returns a structured
     envelope string. If the job outlives SYNC_WAIT_S it stays pollable via
     job_status(); we still return immediately with partial output + a job id."""
-    _compact_next[0] = compact
-    if _batch_mode[0]:
+    buf = getattr(_batch, "buf", None)
+    if buf is not None:
         # Batch capture: collect this tool's generated code instead of sending
         # it, so N operations become ONE main-thread job / ONE round trip.
-        _batch_buf.append(code)
+        buf.append(code)
         return "BATCHED"
-    # If this request times out, the NEW job's id never arrives. Clear the old
-    # one so the timeout message cannot point job_status at the previous job.
-    _last_job_id[0] = None
     try:
         r = requests.post(LISTENER_URL + "/exec_sync",
                           json={"code": code, "wait_s": SYNC_WAIT_S},
@@ -204,10 +290,7 @@ def _send(code: str, compact: bool = True) -> str:
         refused = _refused(r)
         if refused:
             return refused
-        data = r.json()
-        if data.get("job_id"):
-            _last_job_id[0] = data["job_id"]
-        return _fmt_envelope(data)
+        return _fmt_envelope(r.json(), compact)
     except requests.exceptions.ConnectionError:
         return ("CONNECTION ERROR: could not reach Fusion listener at "
                 + LISTENER_URL
@@ -215,37 +298,34 @@ def _send(code: str, compact: bool = True) -> str:
     except requests.exceptions.ReadTimeout:
         # The job is STILL RUNNING - it may even have completed (including a
         # save). Never present this as a failure, and never re-run the call.
-        jid = _last_job_id[0]
+        # Its id was in the response that did not arrive, so it cannot be named.
         return ("STATUS: RUNNING  (transport wait exceeded {}s)\n"
                 "The operation is STILL EXECUTING in Fusion and may already have "
                 "completed - do NOT re-issue this call (that stacks a second "
                 "job).\n"
-                "{}"
+                "Call heartbeat() for the current job id, then "
+                "job_status(<id>).\n"
                 "get_state() and heartbeat() stay responsive during a long op."
-                .format(HTTP_TIMEOUT_S,
-                        "Poll job_status('%s') for the result.\n" % jid
-                        if jid else
-                        "Call heartbeat() for the current job id, then "
-                        "job_status(<id>).\n"))
+                .format(HTTP_TIMEOUT_S))
     except Exception as e:
         return "CONNECTION ERROR: {}".format(e)
 
 
-# Camera presets shared by view_model / set_view. 'bottom' included; an
-# unrecognised orientation is reported as an ERROR rather than silently
-# falling back to iso.
-# NOTE: braces are doubled because these fragments are concatenated into
-# templates that are then passed through .format().
-VIEWS = ("eyes = {{'iso':(10,-10,10),'top':(0,0,10),'bottom':(0,0,-10),"
-         "'front':(0,-10,0),'back':(0,10,0),'right':(10,0,0),'left':(-10,0,0)}}\n")
-UPS = ("ups = {{'iso':(0,0,1),'top':(0,1,0),'bottom':(0,-1,0),"
-       "'front':(0,0,1),'back':(0,0,1),'right':(0,0,1),'left':(0,0,1)}}\n")
+# Named camera views. They map to Fusion's own ViewCube orientations, which
+# follow each design's up axis: fixed eye vectors assumed Z-up, so in a Y-up
+# design "front" looked at the part from underneath (seen live).
+ORIENTATIONS = ("iso", "top", "bottom", "front", "back", "left", "right")
+# FastMCP: a tool returning [text, Image, ...] must opt out of structured output
+# (older SDKs have no such switch and convert lists the same way by default).
+_LIST_TOOL = ({"structured_output": False}
+              if "structured_output" in inspect.signature(FastMCP.tool).parameters
+              else {})
 
 
 def _send_async(code: str) -> str:
     """Start code as an async job and return the job_id immediately. Used by
     tools that can outlive the wire (clear_document, big patterns)."""
-    if _batch_mode[0]:
+    if getattr(_batch, "buf", None) is not None:
         # Never execute during batch collection - that would fire a real (often
         # destructive) operation while the caller believes it is only being
         # queued for later.
@@ -258,10 +338,12 @@ def _send_async(code: str) -> str:
             return refused
         d = r.json()
         pm = _check_protocol(d)
-        if pm:
-            return pm
+        if pm or d.get("status") != "queued":
+            return pm or _fmt_envelope(d)    # refused before it became a job
         jid = d.get("job_id")
-        return ("STATUS: QUEUED  [job {}]\n"
+        note = _others_note(d)
+        return (("{}\n".format(note) if note else "") +
+                "STATUS: QUEUED  [job {}]\n"
                 "Started as a background job so the channel is not blocked.\n"
                 "Poll job_status('{}') for incremental progress and the final "
                 "result.".format(jid, jid))
@@ -294,11 +376,13 @@ def ping_fusion() -> str:
                     "in separate folders - the listener lives in Fusion's AddIns "
                     "folder. Update whichever is older, then Stop/Run the add-in."
                     .format(SERVER_VERSION, lv))
+        note = _others_note(d, "in the last 10 minutes")
         return ("SUCCESS:\nserver v{} | listener v{} | alive={} busy={} "
-                "current_job={} idle_seconds={}\n{}{}"
+                "current_job={} idle_seconds={}\n{}{}{}"
                 .format(SERVER_VERSION, lv, d.get("alive"), d.get("busy"),
                         d.get("current_job"), d.get("idle_seconds"),
-                        d.get("output", ""), warn))
+                        d.get("output", ""), warn,
+                        "\n" + note if note else ""))
     except Exception as e:
         return ("CONNECTION ERROR: {}\nOpen Fusion 360 and start the MCPListener "
                 "add-in (Utilities > Add-Ins > MCPListener > Run).".format(e))
@@ -355,6 +439,9 @@ def get_state() -> str:
             d.get("timeline_features")))
         lines.append("busy: {}  current_job: {}".format(
             d.get("busy"), d.get("current_job")))
+        note = _others_note(d, "in the last 10 minutes")
+        if note:
+            lines.append(note)
         return "SUCCESS:\n" + "\n".join(lines)
     except Exception as e:
         return "CONNECTION ERROR: {}".format(e)
@@ -468,12 +555,15 @@ def document_report() -> str:
 
 @mcp.tool()
 def activate_document(name_or_index: str) -> str:
-    """Make a specific OPEN document active, by name (substring, case-insensitive)
-    or by the index shown in document_report. Every other tool operates on the
+    """Make a specific OPEN document active, by name (case-insensitive: the exact
+    name, else a substring that only ONE open document matches) or by the index
+    shown in document_report. Every other tool operates on the
     ACTIVE document, so if the user is working in one design and Fusion has
     another active, work silently lands in the wrong file. Use this to bind to
     the user's document instead of assuming. Confirms the switch by reporting the
     active document afterwards."""
+    if not name_or_index.strip():
+        return "ERROR: give a document name or index (see document_report)"
     code = (
         "sel = {sel!r}\n"
         "target = None\n"
@@ -485,15 +575,22 @@ def activate_document(name_or_index: str) -> str:
         "    else:\n"
         "        print('ERROR: index %d out of range (0..%d)' % (i, n-1))\n"
         "else:\n"
+        "    named = []\n"
         "    for i in range(n):\n"
-        "        d = app.documents.item(i)\n"
         "        try:\n"
-        "            if sel.lower() in d.name.lower():\n"
-        "                target = d\n"
-        "                break\n"
+        "            named.append((i, app.documents.item(i).name))\n"
         "        except Exception:\n"
         "            pass\n"
-        "    if target is None:\n"
+        "    # the first substring match used to win: 'Box' could activate 'Box lid'\n"
+        "    hits = ([i for i, nm in named if nm.lower() == sel.lower()]\n"
+        "            or [i for i, nm in named if sel.lower() in nm.lower()])\n"
+        "    if len(hits) == 1:\n"
+        "        target = app.documents.item(hits[0])\n"
+        "    elif hits:\n"
+        "        print('ERROR: %r matches %d open documents (%s) - pass the index'\n"
+        "              % (sel, len(hits), ', '.join('[%d] %s' % (i, nm)\n"
+        "                 for i, nm in named if i in hits)))\n"
+        "    else:\n"
         "        print('ERROR: no open document matching %r' % sel)\n"
         "        print('open: ' + ', '.join(\n"
         "            [app.documents.item(i).name for i in range(n)]))\n"
@@ -501,7 +598,7 @@ def activate_document(name_or_index: str) -> str:
         "    try:\n"
         "        target.activate()\n"
         "    except Exception as _e:\n"
-        "        print('activate() failed: ' + str(_e)[:80])\n"
+        "        print('ERROR: activate() failed: ' + str(_e)[:80])\n"
         "    print('active document is now: ' + app.activeDocument.name)\n"
     ).format(sel=name_or_index)
     return _send(code, compact=False)
@@ -523,10 +620,12 @@ def run_async(code: str) -> str:
             return refused
         d = r.json()
         pm = _check_protocol(d)
-        if pm:
-            return pm
+        if pm or d.get("status") != "queued":
+            return pm or _fmt_envelope(d)    # refused before it became a job
         jid = d.get("job_id")
-        return ("SUCCESS:\nstarted job {} (status: {}). Poll job_status('{}') "
+        note = _others_note(d)
+        return (("{}\n".format(note) if note else "") +
+                "SUCCESS:\nstarted job {} (status: {}). Poll job_status('{}') "
                 "for progress and the final result.".format(jid, d.get("status"), jid))
     except Exception as e:
         return "CONNECTION ERROR: {}".format(e)
@@ -552,7 +651,8 @@ def job_status(job_id: str) -> str:
             return refused
         if r.status_code == 404:
             return "ERROR: no such job_id {}".format(job_id)
-        return _fmt_envelope(r.json())
+        # a polled job is always shown in full
+        return _fmt_envelope(r.json(), compact=False)
     except Exception as e:
         return "CONNECTION ERROR: {}".format(e)
 
@@ -562,7 +662,7 @@ def job_status(job_id: str) -> str:
 @mcp.tool()
 def run_fusion_code(code: str) -> str:
     """Execute arbitrary Python inside the running Fusion 360 session.
-    [server v1.9.1 - if this looks old, Claude Desktop is showing a CACHED tool
+    [server v1.12.0 - if this looks old, Claude Desktop is showing a CACHED tool
      schema; fully restart it.]
 
     `adsk`, `app`, `ui` are in scope, plus ~30 injected helpers. Fusion's API is
@@ -584,77 +684,123 @@ def run_fusion_code(code: str) -> str:
     return _send(code)
 
 
+# Generated-code fragment: which timeline items are new since a snapshot.
+# run_fusion_code_safe DELETES what this reports, so it must never report a
+# pre-existing feature. Equal entity tokens do mean the same feature, but
+# Fusion documents that a token "can be different over time" and must not be
+# compared to tell entities apart - so whatever the tokens leave unmatched is
+# compared entity to entity before it counts as different.
+_TIMELINE_DIFF = (
+    "def _mcp_tl_list(tl):\n"
+    "    out = []       # one entry per item, always, so indices line up\n"
+    "    for i in range(tl.count):\n"
+    "        ent, tok, name = None, None, '?'\n"
+    "        try:\n"
+    "            it = tl.item(i)\n"
+    "            name = it.name\n"
+    "            ent = it.entity\n"
+    "            tok = ent.entityToken\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "        out.append((ent, tok or 'name:' + str(name), name))\n"
+    "    return out\n"
+    "def _mcp_tl_same(a, b):\n"
+    "    try:\n"
+    "        return a is not None and b is not None and bool(a == b)\n"
+    "    except Exception:\n"
+    "        return False\n"
+    "def _mcp_tl_not_in(items, others):\n"
+    "    # indices of `items` that have no counterpart in `others`\n"
+    "    mine = set(t for _e, t, _n in items)\n"
+    "    theirs = set(t for _e, t, _n in others)\n"
+    "    rest = [e for e, t, _n in others if t not in mine]\n"
+    "    return [i for i, (e, t, _n) in enumerate(items) if t not in theirs\n"
+    "            and not any(_mcp_tl_same(e, o) for o in rest)]\n"
+)
+
+
 @mcp.tool()
-def run_fusion_code_safe(code: str) -> str:
+def run_fusion_code_safe(code: str, probe: bool = False) -> str:
     """Transactional version of run_fusion_code.
 
-    Records the timeline position first; if the code raises, deletes every
-    feature the call created and VERIFIES the timeline is back where it
-    started - it prints ROLLED BACK only when it is, and ROLLBACK INCOMPLETE
-    otherwise. Use for multi-step / risky operations so partial failures don't
-    leave orphaned geometry. Parametric documents only (design history on, the
-    default): a direct-modelling document has no timeline, and says so.
+    Snapshots the timeline first. If the code raises, every feature the call
+    CREATED is deleted - identified as entities, not by counting, so a call
+    that deletes old features and then builds new ones is still undone
+    correctly - and the
+    timeline is re-checked: ROLLED BACK only when none of the new features
+    remain, ROLLBACK INCOMPLETE otherwise. Pre-existing features the call
+    DELETED cannot be restored; they are listed by name. So build the
+    replacement first and delete the old one last (or use retire_body).
 
-    Same injected helpers as run_fusion_code (mm(), assert_scale(),
-    total_volume(), report_volume_delta(), sliver_face_count(),
-    log_sketch_areas(), delete_face()). Use mm() for inputs; never hand-divide.
+    probe=True is a dry run: the code runs and its output comes back, then
+    everything it created is rolled back even on success - for testing an
+    operation (does this fillet fit? what would this cut remove?) without
+    keeping it. Instead of raising on purpose to force a rollback.
+
+    Parametric documents only (design history on, the default): a direct-
+    modelling document has no timeline, and says so. Same injected helpers as
+    run_fusion_code. Use mm() for inputs; never hand-divide.
     """
     # The user's code runs as a compiled string, not re-indented into a try:
-    # block - indenting rewrote multi-line string literals and shifted every
-    # traceback line number. Wrapper names are _mcp_-prefixed so the user's
-    # code cannot clobber them.
+    # block (that rewrote multi-line strings and shifted traceback lines).
+    # Wrapper names are _mcp_-prefixed so the user's code cannot clobber them.
     wrapped = (
         "import traceback as _mcp_tb\n"
+        "_MCP_USER_CODE = " + repr(code) + "\n"
+        "_MCP_PROBE = " + repr(bool(probe)) + "\n"
+        + _TIMELINE_DIFF +
         "_mcp_tl = None\n"
         "try:\n"
         "    _mcp_tl = _require_design().timeline\n"
-        "    _mcp_count0 = _mcp_tl.count\n"
-        "    _mcp_marker0 = _mcp_tl.markerPosition\n"
+        "    _mcp_before = _mcp_tl_list(_mcp_tl)\n"
         "except Exception:\n"
         "    _mcp_tl = None\n"
-        "_MCP_USER_CODE = " + repr(code) + "\n"
-        "try:\n"
-        "    exec(compile(_MCP_USER_CODE, '<mcp>', 'exec'), globals())\n"
-        "    print('[safe] committed')\n"
-        "except Exception:\n"
-        "    _mcp_msg = _mcp_tb.format_exc()\n"
+        "def _mcp_undo(reason):\n"
         "    if _mcp_tl is None:\n"
         "        print('[safe] *** NO ROLLBACK: this document has no timeline '\n"
-        "              '(direct modelling) - any partial changes remain. ***')\n"
+        "              '(direct modelling) - any changes remain. ***')\n"
+        "        return\n"
+        "    created = _mcp_tl_not_in(_mcp_tl_list(_mcp_tl), _mcp_before)\n"
+        "    fails = []\n"
+        "    for i in reversed(created):\n"
+        "        try:\n"
+        "            ent = _mcp_tl.item(i).entity   # TimelineObject has no deleteMe\n"
+        "            if ent is None:\n"
+        "                fails.append('index %d: no entity' % i)\n"
+        "            else:\n"
+        "                ent.deleteMe()\n"
+        "        except Exception as _de:\n"
+        "            fails.append('index %d: %s' % (i, str(_de)[:60]))\n"
+        "    now = _mcp_tl_list(_mcp_tl)\n"
+        "    left = [now[i][2] for i in _mcp_tl_not_in(now, _mcp_before)]\n"
+        "    gone = [_mcp_before[i][2] for i in _mcp_tl_not_in(_mcp_before, now)]\n"
+        "    if not created:\n"
+        "        print('[safe] nothing to roll back - the call created no features')\n"
+        "    elif left:\n"
+        "        print('[safe] *** ROLLBACK INCOMPLETE: %d of %d feature(s) created by '\n"
+        "              'this call are still in the timeline (%s). Inspect with '\n"
+        "              'get_model_state before continuing. ***'\n"
+        "              % (len(left), len(created), ', '.join(left[:8])))\n"
+        "        for f in fails[:5]:\n"
+        "            print('       ' + f)\n"
         "    else:\n"
-        "        # New features are inserted AT the marker, so this call's own\n"
-        "        # features occupy [marker0, marker0 + n). Anything that was\n"
-        "        # already past a rolled-back marker is not ours and is kept.\n"
-        "        _mcp_n = _mcp_tl.count - _mcp_count0\n"
-        "        _mcp_fail = []\n"
-        "        for _mcp_i in range(_mcp_marker0 + _mcp_n - 1, _mcp_marker0 - 1, -1):\n"
-        "            try:\n"
-        "                # TimelineObject has no deleteMe - delete its entity\n"
-        "                _mcp_ent = _mcp_tl.item(_mcp_i).entity\n"
-        "                if _mcp_ent is None:\n"
-        "                    _mcp_fail.append('index %d: no entity' % _mcp_i)\n"
-        "                else:\n"
-        "                    _mcp_ent.deleteMe()\n"
-        "            except Exception as _mcp_e:\n"
-        "                _mcp_fail.append('index %d: %s' % (_mcp_i, str(_mcp_e)[:60]))\n"
-        "        _mcp_left = _mcp_tl.count - _mcp_count0\n"
-        "        if _mcp_n < 0:\n"
-        "            print('[safe] *** this call DELETED %d feature(s) before failing;'\n"
-        "                  ' rollback cannot restore deleted features. ***' % -_mcp_n)\n"
-        "        elif _mcp_n == 0:\n"
-        "            print('[safe] nothing to roll back - the error came before any '\n"
-        "                  'feature was created')\n"
-        "        elif _mcp_left <= 0:\n"
-        "            print('[safe] ROLLED BACK after error: removed %d feature(s), '\n"
-        "                  'timeline is back to %d item(s)' % (_mcp_n, _mcp_tl.count))\n"
-        "        else:\n"
-        "            print('[safe] *** ROLLBACK INCOMPLETE: %d of %d feature(s) '\n"
-        "                  'created by this call are still in the timeline. Inspect '\n"
-        "                  'with get_model_state before continuing. ***'\n"
-        "                  % (_mcp_left, _mcp_n))\n"
-        "            for _mcp_f in _mcp_fail[:5]:\n"
-        "                print('       ' + _mcp_f)\n"
+        "        print('[safe] %s: removed the %d feature(s) this call created'\n"
+        "              % (reason, len(created)))\n"
+        "    if gone:\n"
+        "        print('[safe] *** this call DELETED %d pre-existing feature(s) (%s). '\n"
+        "              'Rollback cannot restore deleted features. ***'\n"
+        "              % (len(gone), ', '.join(gone[:8])))\n"
+        "try:\n"
+        "    exec(compile(_MCP_USER_CODE, '<mcp>', 'exec'), globals())\n"
+        "except (Exception, SystemExit):     # sys.exit() is not an Exception\n"
+        "    _mcp_msg = _mcp_tb.format_exc()\n"
+        "    _mcp_undo('ROLLED BACK after error')\n"
         "    raise Exception(_mcp_msg)\n"
+        "if _MCP_PROBE:\n"
+        "    _mcp_undo('probe rolled back')\n"
+        "    print('[safe] probe only - nothing was kept')\n"
+        "else:\n"
+        "    print('[safe] committed')\n"
     )
     return _send(wrapped)
 
@@ -886,7 +1032,7 @@ def drill_hole(diameter_mm: float, x_mm: float, y_mm: float,
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "body = root.bRepBodies.item({bi})\n"
-        "_before = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
+        "_before = sum(volume_of(b) for b in root.bRepBodies)\n"
         + _TOP_DOWN_SKETCH +
         "ctr = adsk.core.Point3D.create({x}, {y}, 0)\n"
         "sk.sketchCurves.sketchCircles.addByCenterRadius(ctr, {R})\n"
@@ -898,7 +1044,7 @@ def drill_hole(diameter_mm: float, x_mm: float, y_mm: float,
         "# enclosure together), and body_index was silently ignored.\n"
         "inp.participantBodies = [body]\n"
         "ext.add(inp)\n"
-        "_after = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
+        "_after = sum(volume_of(b) for b in root.bRepBodies)\n"
         "_delta = _after - _before\n"
         "print('hole cut at ({xm}, {ym}) mm, {dpm} mm deep from the top of %s (z=%.2f mm) | volume delta: %+.4f cm^3'\n"
         "      % (body.name, _top * 10, _delta))\n"
@@ -941,25 +1087,26 @@ def fillet_edges(radius_mm: float, body_index: int = 0, which: str = "all") -> s
         "            _len_mm += _e.length * 10.0\n"
         "        except Exception:\n"
         "            pass\n"
-        "    _before = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
+        "    _before = sum(volume_of(b) for b in root.bRepBodies)\n"
         "    fil = root.features.filletFeatures\n"
         "    inp = fil.createInput()\n"
         "    inp.addConstantRadiusEdgeSet(edges, adsk.core.ValueInput.createByReal({R}), True)\n"
         "    fil.add(inp)\n"
-        "    _after = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
+        "    _after = sum(volume_of(b) for b in root.bRepBodies)\n"
         "    _delta = _after - _before\n"
         "    print('filleted ' + str(edges.count) + ' edges (which={w}, r={rmm}mm)')\n"
-        "    # A fillet of radius r along length L changes volume by at most\n"
-        "    # ~0.1*r^2*L. A big overshoot means the blend propagated past the\n"
-        "    # intended edges (tangent chain running into adjacent geometry).\n"
+        "    # A fillet of radius r along a 90-degree edge of length L changes\n"
+        "    # volume by (1 - pi/4)*r^2*L = 0.215*r^2*L. A 5x overshoot means the\n"
+        "    # blend propagated past the intended edges (tangent chain running\n"
+        "    # into adjacent geometry) - or an edge sharper than ~48 degrees.\n"
         "    # Fusion reports SUCCESS and the body stays valid, so this is the\n"
         "    # only cheap detector.\n"
-        "    _exp = 0.1 * ({rmm} ** 2) * _len_mm\n"
+        "    _exp = 0.215 * ({rmm} ** 2) * _len_mm\n"
         "    _act = abs(_delta) * 1000.0\n"
-        "    print('  volume delta %.2f mm^3 (expected <= ~%.2f for r=%s, L=%.1fmm)'\n"
+        "    print('  volume delta %.2f mm^3 (expected ~%.2f for r=%s, L=%.1fmm at 90 degrees)'\n"
         "          % (_act, _exp, {rmm}, _len_mm))\n"
-        "    if _exp > 0 and _act > 10.0 * _exp:\n"
-        "        print('  *** WARNING: %.1fx the expected maximum - the fillet '\n"
+        "    if _exp > 0 and _act > 5.0 * _exp:\n"
+        "        print('  *** WARNING: %.1fx the expected amount - the fillet '\n"
         "              'likely propagated BEYOND the selected edges and may have '\n"
         "              'filled in geometry elsewhere. Verify with cross_section.'\n"
         "              % (_act / _exp))\n"
@@ -976,7 +1123,7 @@ def shell_body(thickness_mm: float, body_index: int = 0, open_top: bool = True) 
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "body = root.bRepBodies.item({bi})\n"
-        "_before = body.volume if body.isValid else 0\n"
+        "_before = volume_of(body)\n"
         "shells = root.features.shellFeatures\n"
         "faces = adsk.core.ObjectCollection.create()\n"
         "if {ot}:\n"
@@ -991,7 +1138,7 @@ def shell_body(thickness_mm: float, body_index: int = 0, open_top: bool = True) 
         "inp.insideThickness = adsk.core.ValueInput.createByReal({T})\n"
         "shells.add(inp)\n"
         "_body2 = root.bRepBodies.item({bi})\n"
-        "_after = _body2.volume if _body2.isValid else 0\n"
+        "_after = volume_of(_body2)\n"
         "_delta = _after - _before\n"
         "_sliv = 0\n"
         "for f in _body2.faces:\n"
@@ -1111,7 +1258,7 @@ def tapped_hole(thread_size: str, x_mm: float, y_mm: float, depth_mm: float,
         "root = design.rootComponent\n"
         "body = root.bRepBodies.item({bi})\n"
         "_ts = {ts!r}\n"
-        "_before = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
+        "_before = sum(volume_of(b) for b in root.bRepBodies)\n"
         + _TOP_DOWN_SKETCH +
         "ctr = adsk.core.Point3D.create({x}, {y}, 0)\n"
         "sk.sketchCurves.sketchCircles.addByCenterRadius(ctr, {R})\n"
@@ -1121,7 +1268,7 @@ def tapped_hole(thread_size: str, x_mm: float, y_mm: float, depth_mm: float,
         "inp.setDistanceExtent(False, adsk.core.ValueInput.createByReal(-{D}))\n"
         "inp.participantBodies = [body]   # only the chosen body\n"
         "hole = ext.add(inp)\n"
-        "_after = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
+        "_after = sum(volume_of(b) for b in root.bRepBodies)\n"
         "_delta = _after - _before\n"
         "print('tap-drill hole (%s, dia {dmm}mm) cut at ({xm},{ym})mm, {dpm}mm deep from the top of %s (z=%.2fmm) | volume delta: %+.4f cm^3'\n"
         "      % (_ts, body.name, _top * 10, _delta))\n"
@@ -1270,10 +1417,19 @@ def hole_on_face(diameter_mm: float, u_mm: float, v_mm: float,
         "root = design.rootComponent\n"
         "if face is None:\n"
         "    print('ERROR: no face selected - call sketch_on_face first')\n"
+        "elif not face.isValid:\n"
+        "    print('ERROR: the selected face no longer exists (the body changed, or '\n"
+        "          'its document was closed) - call sketch_on_face again')\n"
         "else:\n"
-        "    _before = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
         "    comp = face.body.parentComponent\n"
-        "    sk = comp.sketches.add(face)\n"
+        "    # measured in the face's OWN component: the root's bodies do not\n"
+        "    # change when a component's do, so every such hole read as a no-op\n"
+        "    def _vol():\n"
+        "        return sum(volume_of(b) for b in comp.bRepBodies)\n"
+        "    _before = _vol()\n"
+        "    # sketches.add(face) also projects the face's edges, making a second\n"
+        "    # profile (the face around the hole) that item(0) could pick instead\n"
+        "    sk = comp.sketches.addWithoutEdges(face)\n"
         "    ctr2d = sk.modelToSketchSpace(face.centroid)\n"
         "    cpt = adsk.core.Point3D.create(ctr2d.x + {u}, ctr2d.y + {v}, 0)\n"
         "    sk.sketchCurves.sketchCircles.addByCenterRadius(cpt, {R})\n"
@@ -1287,8 +1443,7 @@ def hole_on_face(diameter_mm: float, u_mm: float, v_mm: float,
         "    else:\n"
         "        inp.setDistanceExtent(False, adsk.core.ValueInput.createByReal(-{D}))\n"
         "    ext.add(inp)\n"
-        "    _after = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
-        "    _delta = _after - _before\n"
+        "    _delta = _vol() - _before\n"
         "    print('hole on face at u={um} v={vm} mm | volume delta: {{:+.4f}} cm^3'.format(_delta))\n"
         "    if abs(_delta) < 1e-7:\n"
         "        print('WARNING: volume delta ~ZERO - cut had NO effect (missed body / wrong face / depth).')\n"
@@ -1351,7 +1506,7 @@ def get_model_state() -> str:
         "            pass\n"
         "    _sl = str(slivers) if _fcount <= 4000 else 'skipped(>4000 faces)'\n"
         "    lines.append('{}: valid={} vol={:.3f}cm^3 bbox={:.1f}x{:.1f}x{:.1f}mm faces={} edges={} slivers={}'.format(\n"
-        "        b.name, valid, b.volume, dx, dy, dz, _fcount, b.edges.count, _sl))\n"
+        "        b.name, valid, volume_of(b), dx, dy, dz, _fcount, b.edges.count, _sl))\n"
         "lines.append('--')\n"
         "lines.append('bodies: ' + str(root.bRepBodies.count) + '   sketches: ' + str(root.sketches.count))\n"
         "try:\n"
@@ -1409,6 +1564,13 @@ def cross_section(body_index: int = 0, axis: str = "z", at_mm: float = None,
     Sweeps `span_axis` across the bbox, holding the other two axes at their mid
     value (or at `at_mm` along `axis`). Pin the held axes with at_a_mm/at_b_mm
     to scan through a specific feature, e.g. span_axis='y', at_a_mm=3.8."""
+    if axis not in ("x", "y", "z") or span_axis not in ("x", "y", "z"):
+        return "ERROR: axis and span_axis must be 'x', 'y' or 'z' (got {!r}, {!r})".format(
+            axis, span_axis)
+    if at_mm is not None and axis == span_axis:
+        return ("ERROR: at_mm fixes `axis`, but the scan runs along that same axis "
+                "({0}), so it would be ignored. Pass a different axis or span_axis, "
+                "or pin the held axes with at_a_mm / at_b_mm.".format(axis))
     at_expr = "None" if at_mm is None else str(at_mm / 10.0)
     code = (
         "design = _require_design()\n"
@@ -1526,10 +1688,26 @@ def list_faces(body_index: int = 0, max_faces: int = 40) -> str:
     return _send(code, compact=False)
 
 
+# Generated-code fragment: the point half-way ALONG an edge (cm). Averaging the
+# end points gave the middle of the chord, which is off the curve for an arc -
+# an arch from z=0 up to z=20 and back read as z=0, so select_edges' z filter
+# picked the wrong edges. A closed edge (a hole's rim) gives its centre.
+_EDGE_MID = (
+    "def _mcp_edge_mid(e):\n"
+    "    ev = e.evaluator\n"
+    "    _ok, t0, t1 = ev.getParameterExtents()\n"
+    "    _ok, m = ev.getPointAtParameter((t0 + t1) / 2.0)\n"
+    "    _ok, a, b = ev.getEndPoints()\n"
+    "    if a.distanceTo(b) < 1e-6:\n"
+    "        return ((a.x + m.x) / 2.0, (a.y + m.y) / 2.0, (a.z + m.z) / 2.0)\n"
+    "    return (m.x, m.y, m.z)\n"
+)
+
+
 @mcp.tool()
 def list_edges(body_index: int = 0, max_edges: int = 40) -> str:
-    """List a body's edges with a stable tempId, length (mm), midpoint (mm), and
-    the ADJACENT SURFACE-TYPE PAIR (e.g. Cylinder|Cone) - which is how you
+    """List a body's edges with a stable tempId, length (mm), midpoint (mm; the
+    centre, for a closed edge such as a hole's rim), and the ADJACENT SURFACE-TYPE PAIR (e.g. Cylinder|Cone) - which is how you
     actually target a fillet. Sorted longest first. Degenerate edges (zero
     length or <2 faces) are skipped and counted, so iteration never raises
     'Bad index parameter'. Feed the tempIds to select_edges/fillet_edges_smart."""
@@ -1537,6 +1715,7 @@ def list_edges(body_index: int = 0, max_edges: int = 40) -> str:
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "body = root.bRepBodies.item(%d)\n"
+        + _EDGE_MID +
         "rows = []\n"
         "skipped = 0\n"
         "for e in body.edges:\n"
@@ -1546,9 +1725,7 @@ def list_edges(body_index: int = 0, max_edges: int = 40) -> str:
         "        if e.faces.count < 2 or e.length*10 < 1e-4:\n"
         "            skipped += 1\n"
         "            continue\n"
-        "        ev = e.evaluator\n"
-        "        ok, sp, ep = ev.getEndPoints()\n"
-        "        mid = ((sp.x+ep.x)/2*10, (sp.y+ep.y)/2*10, (sp.z+ep.z)/2*10)\n"
+        "        mid = tuple(v * 10 for v in _mcp_edge_mid(e))\n"
         "        L = e.length*10\n"
         "        fa = type(e.faces.item(0).geometry).__name__\n"
         "        fb = type(e.faces.item(1).geometry).__name__\n"
@@ -1585,11 +1762,13 @@ def heartbeat() -> str:
         pm = _check_protocol(d)
         if pm:
             return pm
+        note = _others_note(d, "in the last 10 minutes")
         return ("SUCCESS (Fusion ALIVE):\nbusy={} current_job={} idle_seconds={}\n"
                 "If busy=True a job is still running - poll job_status. If you "
                 "expected a result and busy=False, the op finished; call "
                 "get_state() or get_model_state().".format(
-                    d.get('busy'), d.get('current_job'), d.get('idle_seconds')))
+                    d.get('busy'), d.get('current_job'), d.get('idle_seconds'))
+                + ("\n" + note if note else ""))
     except Exception as e:
         return ("LISTENER NOT RESPONDING ({}).\nFusion likely crashed or the "
                 "add-in stopped. Restart it: Shift+S > Add-Ins > MCPListener > "
@@ -1599,110 +1778,327 @@ def heartbeat() -> str:
 # ==========================================================================
 # VISUAL FEEDBACK
 # ==========================================================================
+def _capture_program(shots, width, height, projection, show, hide,
+                     restore_camera, warmup_path):
+    """Generated code that takes one screenshot per shot.
+
+    Each shot is a dict (lengths in cm): {'orientation': name} or
+    {'eye': (x,y,z), 'target': (x,y,z), 'up': (x,y,z) or None}, plus optional
+    'zoom': (cx, cy, cz, radius) or 'extent' (visible width), 'path' and
+    'label'. Named orientations go through Fusion's ViewCube, so they follow
+    the design's up axis; an explicit view with no 'up' uses that axis too.
+    Bodies are shown/hidden for the shots and always restored."""
+    head = ("SHOTS = {!r}\nW, H = {!r}, {!r}\nORTHO = {!r}\nSHOW = {!r}\n"
+            "HIDE = {!r}\nRESTORE_CAMERA = {!r}\nWARMUP = {!r}\n").format(
+                shots, int(width), int(height), projection == "ortho",
+                list(show), list(hide), bool(restore_camera), warmup_path)
+    return head + (
+        "import math\n"
+        "vp = app.activeViewport\n"
+        "design = _require_design()\n"
+        "_bodies = []\n"
+        "for _c in design.allComponents:\n"
+        "    _bodies.extend(list(_c.bRepBodies) + list(_c.meshBodies))\n"
+        "_names = sorted(set(b.name for b in _bodies))\n"
+        "_missing = [n for n in SHOW + HIDE if n not in _names]\n"
+        "if _missing:\n"
+        "    raise RuntimeError('no body named %s. Bodies: %s'\n"
+        "                       % (', '.join(repr(n) for n in _missing), ', '.join(_names)))\n"
+        "_vis0 = [(b, b.isLightBulbOn) for b in _bodies]\n"
+        "_cam0 = vp.camera\n"
+        "_cam0.isSmoothTransition = False   # no animation into the next capture\n"
+        "_VC = dict(iso='IsoTopRightViewOrientation', top='TopViewOrientation',\n"
+        "           bottom='BottomViewOrientation', front='FrontViewOrientation',\n"
+        "           back='BackViewOrientation', left='LeftViewOrientation',\n"
+        "           right='RightViewOrientation')\n"
+        "def _set_type(t):\n"
+        "    # always on its own: extents or an eye distance assigned together\n"
+        "    # with a new camera type are lost (measured live)\n"
+        "    cam = vp.camera\n"
+        "    if cam.cameraType != t:\n"
+        "        cam.isSmoothTransition = False\n"
+        "        cam.cameraType = t\n"
+        "        vp.camera = cam\n"
+        "def _orient(name):\n"
+        "    cam = vp.camera\n"
+        "    cam.isSmoothTransition = False\n"
+        "    try:\n"
+        "        cam.viewOrientation = getattr(adsk.core.ViewOrientations, _VC[name])\n"
+        "        # isFitView makes the turn take effect at once. Without it the\n"
+        "        # viewport turns an event cycle or two LATER, so the camera read\n"
+        "        # back below was still the old one - and setting that again undid\n"
+        "        # the turn: 'front' came out as whatever was on screen before.\n"
+        "        cam.isFitView = True\n"
+        "        vp.camera = cam\n"
+        "        adsk.doEvents()\n"
+        "        return vp.camera, 'ViewCube ' + name\n"
+        "    except Exception as _oe:\n"
+        "        # fixed Z-up presets, used only if the ViewCube route fails\n"
+        "        eyes = dict(iso=(1, -1, 1), top=(0, 0, 1), bottom=(0, 0, -1), front=(0, -1, 0),\n"
+        "                    back=(0, 1, 0), right=(1, 0, 0), left=(-1, 0, 0))\n"
+        "        ups = dict(iso=(0, 0, 1), top=(0, 1, 0), bottom=(0, -1, 0), front=(0, 0, 1),\n"
+        "                   back=(0, 0, 1), right=(0, 0, 1), left=(0, 0, 1))\n"
+        "        e, u = eyes[name], ups[name]\n"
+        "        cam.target = adsk.core.Point3D.create(0, 0, 0)\n"
+        "        cam.eye = adsk.core.Point3D.create(e[0] * 10, e[1] * 10, e[2] * 10)\n"
+        "        cam.upVector = adsk.core.Vector3D.create(*u)\n"
+        "        vp.camera = cam\n"
+        "        return vp.camera, ('fixed Z-up preset - the ViewCube orientation '\n"
+        "                           'failed: %s' % str(_oe)[:60])\n"
+        "_design_up = []\n"
+        "def _up():\n"
+        "    # the design's own up axis = the camera's up in Fusion's front view\n"
+        "    if not _design_up:\n"
+        "        cam, _how = _orient('front')\n"
+        "        _design_up.append(cam.upVector)\n"
+        "    return _design_up[0]\n"
+        "_changed = False\n"
+        "try:\n"
+        "    _set_type(adsk.core.CameraTypes.OrthographicCameraType if ORTHO\n"
+        "              else adsk.core.CameraTypes.PerspectiveCameraType)\n"
+        "    for b, v in _vis0:\n"
+        "        want = (b.name in SHOW) if SHOW else v\n"
+        "        if b.name in HIDE:\n"
+        "            want = False\n"
+        "        if b.isLightBulbOn != want:\n"
+        "            b.isLightBulbOn = want\n"
+        "            _changed = True\n"
+        "    # the first capture after a camera or visibility change can come out\n"
+        "    # stale - take a small throwaway one first (seen live)\n"
+        "    vp.saveAsImageFile(WARMUP, 160, 120)\n"
+        "    for s in SHOTS:\n"
+        "        if 'orientation' in s:\n"
+        "            cam, how = _orient(s['orientation'])\n"
+        "        else:\n"
+        "            up = adsk.core.Vector3D.create(*s['up']) if s.get('up') else _up()\n"
+        "            cam = vp.camera\n"
+        "            cam.target = adsk.core.Point3D.create(*s['target'])\n"
+        "            cam.eye = adsk.core.Point3D.create(*s['eye'])\n"
+        "            cam.upVector = up\n"
+        "            how = 'explicit eye/target'\n"
+        "        cam.isSmoothTransition = False\n"
+        "        extent = s.get('extent')\n"
+        "        if s.get('zoom'):\n"
+        "            cx, cy, cz, rad = s['zoom']\n"
+        "            d = cam.target.vectorTo(cam.eye)\n"
+        "            d.normalize()\n"
+        "            dist = max(rad * 4.0, 0.1)\n"
+        "            cam.target = adsk.core.Point3D.create(cx, cy, cz)\n"
+        "            cam.eye = adsk.core.Point3D.create(cx + d.x * dist, cy + d.y * dist, cz + d.z * dist)\n"
+        "            # the whole radius has to fit across the SHORTER side\n"
+        "            extent = rad * 2.2 * max(1.0, W / float(H))\n"
+        "        if extent:\n"
+        "            tall = extent * H / float(W)\n"
+        "            if ORTHO:\n"
+        "                cam.setExtents(extent, tall)\n"
+        "            else:\n"
+        "                # a perspective camera has no extents: what it shows\n"
+        "                # follows from how far away the eye is\n"
+        "                d = cam.target.vectorTo(cam.eye)\n"
+        "                d.normalize()\n"
+        "                dist = tall / 2.0 / math.tan(cam.perspectiveAngle / 2.0)\n"
+        "                t = cam.target\n"
+        "                cam.eye = adsk.core.Point3D.create(t.x + d.x * dist, t.y + d.y * dist, t.z + d.z * dist)\n"
+        "        if not extent:\n"
+        "            # not vp.fit(): it animates for 0.55 s to reach the same view\n"
+        "            cam.isFitView = True\n"
+        "        vp.camera = cam\n"
+        "        adsk.doEvents()\n"
+        "        vp.refresh()\n"
+        "        adsk.doEvents()\n"
+        "        ok = vp.saveAsImageFile(s['path'], W, H)\n"
+        "        c = vp.camera\n"
+        "        d = c.eye.vectorTo(c.target)\n"
+        "        d.normalize()\n"
+        "        print('%s: %s | looking along (%.2f, %.2f, %.2f), up (%.2f, %.2f, %.2f) | %s'\n"
+        "              % (s['label'], 'screenshot ok' if ok else 'screenshot FAILED', d.x, d.y,\n"
+        "                 d.z, c.upVector.x, c.upVector.y, c.upVector.z, how))\n"
+        "finally:\n"
+        "    for b, v in _vis0:\n"
+        "        try:\n"
+        "            if b.isLightBulbOn != v:\n"
+        "                b.isLightBulbOn = v\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    if RESTORE_CAMERA:\n"
+        "        _set_type(_cam0.cameraType)\n"
+        "        vp.camera = _cam0\n"
+        "    if _changed:\n"
+        "        print('note: bodies were shown/hidden for the shots and then restored; '\n"
+        "              'Fusion still marks the document modified')\n"
+    )
+
+
+def _names(csv: str) -> list:
+    return [n.strip() for n in (csv or "").split(",") if n.strip()]
+
+
+def _run_capture(shots, width, height, projection, show, hide, restore_camera):
+    """Run a capture program; return (output text, [(label, png bytes or None)])."""
+    fd, warm = tempfile.mkstemp(prefix="fusion_view_", suffix=".png")
+    os.close(fd)
+    paths = []
+    for s in shots:
+        fd, p = tempfile.mkstemp(prefix="fusion_view_", suffix=".png")
+        os.close(fd)
+        s["path"] = p
+        paths.append(p)
+    try:
+        out = _send(_capture_program(shots, width, height, projection, show, hide,
+                                     restore_camera, warm), compact=False)
+        images = []
+        for s in shots:
+            data = None
+            if os.path.exists(s["path"]) and os.path.getsize(s["path"]) > 0:
+                with open(s["path"], "rb") as f:
+                    data = f.read()
+            images.append((s["label"], data))
+        return out, images
+    finally:
+        for p in paths + [warm]:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def _shot_from_spec(spec: dict, i: int) -> dict:
+    """Validate one capture_views entry (mm) and convert it to cm."""
+    label = str(spec.get("label") or "view %d" % (i + 1))
+    shot = {"label": label}
+    if "orientation" in spec:
+        o = spec["orientation"]
+        if o not in ORIENTATIONS:
+            raise ValueError("{}: unknown orientation {!r} (valid: {})".format(
+                label, o, ", ".join(ORIENTATIONS)))
+        shot["orientation"] = o
+    elif "eye" in spec and "target" in spec:
+        shot["eye"] = tuple(float(v) / 10.0 for v in spec["eye"])
+        shot["target"] = tuple(float(v) / 10.0 for v in spec["target"])
+        if any(len(shot[k]) != 3 for k in ("eye", "target")):
+            raise ValueError("{}: eye and target need 3 numbers each".format(label))
+        if shot["eye"] == shot["target"]:
+            raise ValueError("{}: eye and target are the same point".format(label))
+        if spec.get("up"):
+            shot["up"] = tuple(float(v) for v in spec["up"])
+    else:
+        raise ValueError("{}: give an 'orientation', or 'eye' and 'target'".format(label))
+    if spec.get("extent_mm"):
+        shot["extent"] = float(spec["extent_mm"]) / 10.0
+    return shot
+
+
 @mcp.tool()
 def view_model(orientation: str = "iso",
                zoom_x_mm: float = None, zoom_y_mm: float = None,
                zoom_z_mm: float = None, zoom_radius_mm: float = None,
-               width: int = 800, height: int = 600) -> Image:
+               width: int = 800, height: int = 600, projection: str = "perspective",
+               show: str = "", hide: str = "") -> Image:
     """Orient the camera, fit, screenshot the viewport, and RETURN the image.
 
-    orientation: iso / top / bottom / front / back / left / right. An
-    unrecognised value is an ERROR (it used to silently return the previous
-    view, which reads as "nothing changed" and wastes a round trip).
+    orientation: iso / top / bottom / front / back / left / right - Fusion's
+    own ViewCube views, so they follow the design's up axis (Y-up or Z-up).
+    The output says which direction the camera looked. Unknown -> ERROR.
 
     ZOOM: pass zoom_x_mm/zoom_y_mm/zoom_z_mm plus zoom_radius_mm to frame a
-    small detail instead of fitting the whole model. Inspecting a 4 mm feature
-    on a 76 mm part is impossible with a whole-model fit.
+    small detail instead of fitting the whole model.
 
-    COST: an image costs roughly (width*height)/750 tokens - 800x600 is ~640,
-    1200x900 is ~1440. The 800x600 default is legible for shape and placement.
-    Raise it only when judging a fine detail; drop to 640x480 (~410) for a
-    quick sanity look.
+    projection: 'perspective' (default) or 'ortho' (true side views, no
+    foreshortening). show / hide: comma-separated body names - show isolates
+    those bodies, hide hides them; visibility is restored afterwards (Fusion
+    still marks the document modified). For several views in one call, use
+    capture_views.
+
+    COST: an image costs roughly (width*height)/750 tokens - 800x600 is ~640.
+    Raise it only to judge a fine detail; 640x480 (~410) for a quick look.
     """
-    # A fresh temp file per call. The old fixed ~/fusion_view.png was shared
-    # by concurrent calls and left behind in the home folder.
-    fd, tmp = tempfile.mkstemp(prefix="fusion_view_", suffix=".png")
-    os.close(fd)
-    zoom = None
-    if None not in (zoom_x_mm, zoom_y_mm, zoom_z_mm) and zoom_radius_mm:
-        zoom = (zoom_x_mm / 10.0, zoom_y_mm / 10.0, zoom_z_mm / 10.0,
-                zoom_radius_mm / 10.0)
-    code = (
-        "vp = app.activeViewport\n"
-        "cam = vp.camera\n"
-        "o = {o!r}\n"
-        + VIEWS + UPS +
-        "if o not in eyes:\n"
-        "    print('ERROR: unknown orientation %r. Valid: %s'\n"
-        "          % (o, ', '.join(sorted(eyes))))\n"
-        "else:\n"
-        "    eye = eyes[o]; up = ups[o]\n"
-        "    ZOOM = {z!r}\n"
-        "    if ZOOM:\n"
-        "        cx, cy, cz, rad = ZOOM\n"
-        "        d = max(rad * 4.0, 0.1)\n"
-        "        import math\n"
-        "        L = math.sqrt(eye[0]**2 + eye[1]**2 + eye[2]**2) or 1.0\n"
-        "        ux, uy, uz = eye[0]/L, eye[1]/L, eye[2]/L\n"
-        "        cam.target = adsk.core.Point3D.create(cx, cy, cz)\n"
-        "        cam.eye = adsk.core.Point3D.create(cx+ux*d, cy+uy*d, cz+uz*d)\n"
-        "        cam.upVector = adsk.core.Vector3D.create(up[0],up[1],up[2])\n"
-        "        cam.isSmoothTransition = False\n"
-        "        cam.viewExtents = rad * 2.2\n"
-        "        vp.camera = cam\n"
-        "        print('framed detail at (%.1f, %.1f, %.1f) mm, radius %.1f mm'\n"
-        "              % (cx*10, cy*10, cz*10, rad*10))\n"
-        "    else:\n"
-        "        cam.eye = adsk.core.Point3D.create(eye[0],eye[1],eye[2])\n"
-        "        cam.target = adsk.core.Point3D.create(0,0,0)\n"
-        "        cam.upVector = adsk.core.Vector3D.create(up[0],up[1],up[2])\n"
-        "        cam.isSmoothTransition = False\n"
-        "        vp.camera = cam\n"
-        "        vp.fit()\n"
-        "    adsk.doEvents()\n"
-        "    res = vp.saveAsImageFile({path!r}, {w}, {h})\n"
-        "    print('screenshot ok' if res else 'screenshot FAILED')\n"
-    ).format(o=orientation, z=zoom, path=tmp,
-             w=max(320, int(width)), h=max(240, int(height)))
-    try:
-        result = _send(code)
-        if "unknown orientation" in result:
-            raise RuntimeError(result)
-        if "screenshot ok" not in result or os.path.getsize(tmp) == 0:
-            raise RuntimeError("view_model failed: " + result)
-        with open(tmp, "rb") as f:
-            data = f.read()
-    finally:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+    if orientation not in ORIENTATIONS:
+        raise RuntimeError("unknown orientation {!r}. Valid: {}".format(
+            orientation, ", ".join(ORIENTATIONS)))
+    if projection not in ("perspective", "ortho"):
+        raise RuntimeError("projection must be 'perspective' or 'ortho'")
+    shot = {"orientation": orientation, "label": orientation}
+    zoom = (zoom_x_mm, zoom_y_mm, zoom_z_mm, zoom_radius_mm)
+    if any(v is not None for v in zoom):
+        if None in zoom or zoom_radius_mm <= 0:
+            # used to be dropped silently, returning the fitted view instead
+            raise RuntimeError("zoom needs all of zoom_x_mm, zoom_y_mm, zoom_z_mm "
+                               "and a zoom_radius_mm > 0")
+        shot["zoom"] = (zoom_x_mm / 10.0, zoom_y_mm / 10.0, zoom_z_mm / 10.0,
+                        zoom_radius_mm / 10.0)
+    out, images = _run_capture([shot], max(320, int(width)), max(240, int(height)),
+                               projection, _names(show), _names(hide),
+                               restore_camera=False)
+    data = images[0][1]
+    if "screenshot ok" not in out or not data:
+        raise RuntimeError("view_model failed: " + out)
     return Image(data=data, format="png")
+
+
+@mcp.tool(**_LIST_TOOL)
+def capture_views(views_json: str, width: int = 800, height: int = 600,
+                  projection: str = "ortho", show: str = "", hide: str = "") -> list:
+    """Several screenshots in ONE call - e.g. side, close-up, underside - each
+    returned as an image, then the camera is put back as it was.
+
+    views_json: JSON list; each entry is either
+      {"orientation": "front"}                  (Fusion ViewCube view, fitted)
+      {"eye": [x,y,z], "target": [x,y,z]}       (mm; "up": [x,y,z] optional -
+                                                 defaults to the design's up axis)
+    plus optional "extent_mm" (visible width at the target; omit to fit the
+    model; in perspective the eye moves along its line of sight to give it) and
+    "label". Example: '[{"orientation":"front","label":"side"},
+    {"eye":[80,40,200],"target":[80,40,0],"extent_mm":60,"label":"arm"}]'
+
+    projection: 'ortho' (default - measurable side views) or 'perspective'.
+    show / hide: comma-separated body names, applied to every view and
+    restored afterwards (Fusion still marks the document modified).
+    COST: each image ~ (width*height)/750 tokens."""
+    try:
+        specs = _json.loads(views_json)
+        if not isinstance(specs, list) or not specs:
+            return "ERROR: views_json must be a non-empty JSON list"
+        shots = [_shot_from_spec(sp, i) for i, sp in enumerate(specs)]
+    except (ValueError, TypeError, AttributeError) as e:
+        return "ERROR: {}".format(e)
+    if projection not in ("perspective", "ortho"):
+        return "ERROR: projection must be 'perspective' or 'ortho'"
+    out, images = _run_capture(shots, max(320, int(width)), max(240, int(height)),
+                               projection, _names(show), _names(hide),
+                               restore_camera=True)
+    result = [out]
+    for label, data in images:
+        if data:
+            result.append(Image(data=data, format="png"))
+        else:
+            result.append("({}: no image was produced)".format(label))
+    return result
 
 
 @mcp.tool()
 def set_view(orientation: str = "iso") -> str:
     """Orient the camera without returning an image (iso/top/bottom/front/back/
-    right/left), then fit. Unknown orientations are reported as an ERROR rather
-    than silently falling back to iso."""
-    code = (
+    right/left - Fusion ViewCube views, following the design's up axis), then
+    fit. Unknown orientations are reported as an ERROR."""
+    if orientation not in ORIENTATIONS:
+        return "ERROR: unknown orientation {!r}. Valid: {}".format(
+            orientation, ", ".join(ORIENTATIONS))
+    code = ("_o = {!r}\n".format(orientation) +
         "vp = app.activeViewport\n"
         "cam = vp.camera\n"
-        "o = {o!r}\n"
-        + VIEWS + UPS +
-        "if o not in eyes:\n"
-        "    print('ERROR: unknown orientation %r. Valid: %s'\n"
-        "          % (o, ', '.join(sorted(eyes))))\n"
-        "else:\n"
-        "    eye = eyes[o]; up = ups[o]\n"
-        "    cam.eye = adsk.core.Point3D.create(eye[0],eye[1],eye[2])\n"
-        "    cam.target = adsk.core.Point3D.create(0,0,0)\n"
-        "    cam.upVector = adsk.core.Vector3D.create(up[0],up[1],up[2])\n"
-        "    cam.isSmoothTransition = False\n"
-        "    vp.camera = cam\n"
-        "    vp.fit()\n"
-        "    print('view set to ' + str(o))\n"
-    ).format(o=orientation)
+        "cam.isSmoothTransition = False\n"
+        "_VC = dict(iso='IsoTopRightViewOrientation', top='TopViewOrientation',\n"
+        "           bottom='BottomViewOrientation', front='FrontViewOrientation',\n"
+        "           back='BackViewOrientation', left='LeftViewOrientation',\n"
+        "           right='RightViewOrientation')\n"
+        "cam.viewOrientation = getattr(adsk.core.ViewOrientations, _VC[_o])\n"
+        "cam.isFitView = True     # fit, and turn now, not an event cycle later\n"
+        "vp.camera = cam\n"
+        "c = vp.camera\n"
+        "d = c.eye.vectorTo(c.target)\n"
+        "d.normalize()\n"
+        "print('view set to %s | looking along (%.2f, %.2f, %.2f)' % (_o, d.x, d.y, d.z))\n"
+    )
     return _send(code)
 
 
@@ -1733,7 +2129,7 @@ def list_components() -> str:
         "root = design.rootComponent\n"
         "lines = []\n"
         "for occ in root.allOccurrences:\n"
-        "    t = occ.transform.translation\n"
+        "    t = occ.transform2.translation\n"
         "    if occ.isGrounded:\n"
         "        _g = 'grounded'\n"
         "    elif getattr(occ, 'isGroundToParent', False):\n"
@@ -1782,7 +2178,9 @@ def move_component(component_name: str, x_mm: float, y_mm: float, z_mm: float) -
     its rotation. component_name: an occurrence name ('Screw:3') to pick one
     copy, or a component name used by exactly one occurrence - an ambiguous
     name is an ERROR listing the occurrence names. Position parts BEFORE
-    jointing; joints override transforms afterward."""
+    jointing; joints override transforms afterward. Fusion pins the first
+    component of a design to its parent; it is released first, and the new
+    position is read back."""
     x, y, z = x_mm / 10.0, y_mm / 10.0, z_mm / 10.0
     code = (
         "design = _require_design()\n"
@@ -1793,15 +2191,29 @@ def move_component(component_name: str, x_mm: float, y_mm: float, z_mm: float) -
         "if target is not None:\n"
         "    # Change ONLY the translation. Building a fresh identity matrix\n"
         "    # silently dropped any rotation the occurrence had.\n"
-        "    m = target.transform\n"
+        "    # transform2: Fusion retired `transform` for returning wrong results.\n"
+        "    # A pinned occurrence ignores its new position without a word: this\n"
+        "    # tool said 'moved' while the part stayed at 0,0,0 (seen live).\n"
+        "    pinned = getattr(target, 'isGroundToParent', False)\n"
+        "    if pinned:\n"
+        "        target.isGroundToParent = False\n"
+        "    m = target.transform2\n"
         "    m.translation = adsk.core.Vector3D.create({x}, {y}, {z})\n"
-        "    target.transform = m\n"
+        "    target.transform2 = m\n"
         "    try:\n"
         "        if design.snapshots.hasPendingSnapshot:\n"
         "            design.snapshots.add()\n"
         "    except Exception:\n"
         "        pass\n"
-        "    print('moved ' + str({cn!r}) + ' to ({xm},{ym},{zm})mm')\n"
+        "    now = [v * 10 for v in target.transform2.translation.asArray()]\n"
+        "    if max(abs(a - b) for a, b in zip(now, ({xm}, {ym}, {zm}))) > 1e-4:\n"
+        "        print('*** NOT APPLIED: %s is at (%g, %g, %g) mm - is it held by a joint? ***'\n"
+        "              % ((target.name,) + tuple(now)))\n"
+        "    else:\n"
+        "        print('moved ' + str({cn!r}) + ' to ({xm},{ym},{zm})mm')\n"
+        "        if pinned:\n"
+        "            print('NOTE: it was pinned to its parent, as Fusion does with the first '\n"
+        "                  'component, and is now free; ground_component holds it where it is')\n"
     ).format(cn=component_name, x=x, y=y, z=z, xm=x_mm, ym=y_mm, zm=z_mm)
     return _send(code)
 
@@ -1823,10 +2235,10 @@ def copy_component(component_name: str, count: int, dx_mm: float = 0,
         "root = design.rootComponent\n"
         "src = find_occurrence({cn!r})   # the copy to pattern from\n"
         "if src is not None:\n"
-        "    base = src.transform.translation\n"
+        "    base = src.transform2.translation\n"
         "    made = 0\n"
         "    for i in range(1, {cnt}+1):\n"
-        "        m = src.transform   # copies keep the source's rotation\n"
+        "        m = src.transform2   # copies keep the source's rotation\n"
         "        m.translation = adsk.core.Vector3D.create(base.x+{dx}*i, base.y+{dy}*i, base.z+{dz}*i)\n"
         "        root.occurrences.addExistingComponent(src.component, m)\n"
         "        made += 1\n"
@@ -1931,18 +2343,20 @@ def joint_at_point(component_a: str, ax_mm: float, ay_mm: float, az_mm: float,
 
 @mcp.tool()
 def list_joints() -> str:
-    """List all joints with their motion type."""
+    """List all joints with their motion type - including as-built joints and
+    those inside sub-components."""
     code = (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "types = {0:'rigid',1:'revolute',2:'slider',3:'cylindrical',4:'pin-slot',5:'planar',6:'ball'}\n"
         "lines = []\n"
-        "for j in root.joints:\n"
-        "    try:\n"
-        "        jt = types.get(j.jointMotion.jointType, '?')\n"
-        "    except Exception:\n"
-        "        jt = '?'\n"
-        "    lines.append(j.name + ': ' + jt)\n"
+        "for kind, js in (('', root.allJoints), (' (as-built)', root.allAsBuiltJoints)):\n"
+        "    for j in js:\n"
+        "        try:\n"
+        "            jt = types.get(j.jointMotion.jointType, '?')\n"
+        "        except Exception:\n"
+        "            jt = '?'\n"
+        "        lines.append(j.name + ': ' + jt + kind)\n"
         "print('\\n'.join(lines) if lines else 'no joints')\n"
     )
     return _send(code, compact=False)
@@ -2013,12 +2427,13 @@ def _joint_code(ca, cb, motion, axis, use_origin, ax, ay, az, bx, by, bz):
         "    print('note: %s was grounded to its parent; freed it so the joint can '\n"
         "          'move it' % a.name)\n"
         "_helpers = []\n"
-        + geo_setup +
         "_jbefore = root.joints.count\n"
-        "ji = root.joints.createInput(ga, gb)\n"
-        + motion_setup +
         "try:\n"
-        "    j = root.joints.add(ji)\n"
+        + textwrap.indent(
+            geo_setup
+            + "ji = root.joints.createInput(ga, gb)\n"
+            + motion_setup
+            + "j = root.joints.add(ji)\n", "    ") +
         "except Exception:\n"
         "    for _s in _helpers:        # leave no helper sketches behind\n"
         "        try:\n"
@@ -2051,15 +2466,24 @@ def _joint_code(ca, cb, motion, axis, use_origin, ax, ay, az, bx, by, bz):
 # ==========================================================================
 # EXPORT
 # ==========================================================================
-def _export_verify(kind: str, indent: int = 0) -> str:
+def _export_verify(kind: str, indent: int = 0, read_back: bool = False) -> str:
     """Generated-code tail shared by the export tools; expects _os, _p, _m0 and
     _ok to be set. CONFIRMED needs the call to succeed AND the file to have
     been written by THIS call: a file left at the same path by an earlier
-    export used to pass the size check even when this export failed."""
+    export used to pass the size check even when this export failed.
+
+    read_back: the tool wrote the file itself and _ok says that it was read back
+    complete. That proves more than the time stamp, which stays the same when two
+    exports fall into one tick of the clock (2 s on a USB stick)."""
     lines = [
+        "_sz = _os.path.getsize(_p) if _os.path.exists(_p) else -1",
+        "_m0, _fresh = None, _ok",
+    ] if read_back else [
         "_sz = _os.path.getsize(_p) if _os.path.exists(_p) else -1",
         "_m1 = _os.stat(_p).st_mtime_ns if _os.path.exists(_p) else None",
         "_fresh = _m1 is not None and _m1 != _m0",
+    ]
+    lines += [
         "if _ok and _sz > 0 and _fresh:",
         "    print('CONFIRMED: exported " + kind + " to %s (%d bytes)' % (_p, _sz))",
         "else:",
@@ -2097,32 +2521,232 @@ def export_step(filepath: str) -> str:
     return _send(code)
 
 
+# Shared by export_stl and export_3mf, which write their files themselves from
+# Fusion's own triangles. Fusion's exporter cannot be trusted with single bodies
+# (measured, build 2707.1.38). It returned True every time, while it
+#   - wrote the same STL for every quality and tolerance setting,
+#   - put a visible mesh body into the file of the solid that was asked for,
+#   - wrote no file for a mesh body, and an empty or no file for a hidden solid.
+# The mesh calculator keeps to its tolerance and needs nothing to be visible.
+_MESH_EXPORT_HEAD = (
+    "import os as _os\n"
+    "import struct as _struct\n"
+    "import zipfile as _zipfile\n"
+    "_ok = False\n"
+    "design = _require_design()\n"
+    "def _body_called(name):\n"
+    "    every = [b for c in design.allComponents for b in list(c.bRepBodies) + list(c.meshBodies)]\n"
+    "    hit = [b for b in every if b.name == name]\n"
+    "    if not hit:\n"
+    "        raise RuntimeError('no body named %r. Bodies: %s'\n"
+    "                           % (name, ', '.join(sorted(set(b.name for b in every)))))\n"
+    "    if len(hit) > 1:\n"
+    "        print('NOTE: %d bodies are named %r - exporting the one in %s'\n"
+    "              % (len(hit), name, hit[0].parentComponent.name))\n"
+    "    return hit[0]\n"
+    "def _is_mesh(b):\n"
+    "    return adsk.fusion.MeshBody.cast(b) is not None\n"
+    "def _facets(b):\n"
+    "    # -> points in mm, each once, and triangles as three point numbers\n"
+    "    if _is_mesh(b):\n"
+    "        m = b.mesh\n"
+    "        k = list(m.triangleNodeIndices)\n"
+    "        tri = list(zip(k[0::3], k[1::3], k[2::3]))\n"
+    "        if m.quadCount:\n"
+    "            k = list(m.quadNodeIndices)\n"
+    "            for q in zip(k[0::4], k[1::4], k[2::4], k[3::4]):\n"
+    "                tri += [(q[0], q[1], q[2]), (q[0], q[2], q[3])]\n"
+    "        if m.polygonCount:\n"
+    "            k, at = list(m.polygonNodeIndices), 0\n"
+    "            for n in m.nodeCountPerPolygon:\n"
+    "                tri += [(k[at], k[at + j], k[at + j + 1]) for j in range(1, n - 1)]\n"
+    "                at += n\n"
+    "    else:\n"
+    "        calc = b.meshManager.createMeshCalculator()\n"
+    "        calc.surfaceTolerance = TOL / 10.0\n"
+    "        calc.maxNormalDeviation = ANGLE    # in DEGREES, whatever the API docs say\n"
+    "        m = calc.calculate()\n"
+    "        if m is None:\n"
+    "            raise RuntimeError('Fusion could not mesh %r' % b.name)\n"
+    "        k = list(m.nodeIndices)\n"
+    "        tri = list(zip(k[0::3], k[1::3], k[2::3]))\n"
+    "    c = [round(v * 10.0, 6) + 0.0 for v in m.nodeCoordinatesAsDouble]\n"
+    "    # faces of a solid each bring their own copy of the points they share\n"
+    "    number, same = {}, []\n"
+    "    for q in zip(c[0::3], c[1::3], c[2::3]):\n"
+    "        same.append(number.setdefault(q, len(number)))\n"
+    "    tri = [(same[i], same[j], same[l]) for i, j, l in tri]\n"
+    "    return list(number), [f for f in tri if f[0] != f[1] and f[1] != f[2] and f[2] != f[0]]\n"
+    "def _holes(tri):\n"
+    "    # edges without exactly one neighbour running the other way\n"
+    "    if len(tri) > 600000:\n"
+    "        return None             # seconds of work; Fusion waits meanwhile\n"
+    "    seen = {}\n"
+    "    for i, j, l in tri:\n"
+    "        for e in ((i, j), (j, l), (l, i)):\n"
+    "            seen[e] = seen.get(e, 0) + 1\n"
+    "    return sum(1 for (i, j), n in seen.items() if seen.get((j, i), 0) != n)\n"
+    "def _tell(b, tri):\n"
+    "    print('%s body %r: %d triangles' % ('mesh' if _is_mesh(b) else 'solid', b.name, len(tri)))\n"
+    "    gaps = _holes(tri)\n"
+    "    if gaps:\n"
+    "        print('*** WARNING: %r is not watertight - %d open edge(s). A slicer may repair or '\n"
+    "              'misread it. ***' % (b.name, gaps))\n"
+    "def _count(path):\n"
+    "    # triangles in the finished file\n"
+    "    if path.lower().endswith('.3mf'):\n"
+    "        with _zipfile.ZipFile(path) as z:\n"
+    "            return z.read('3D/3dmodel.model').count(b'<triangle ')\n"
+    "    with open(path, 'rb') as f:\n"
+    "        head = f.read(84)\n"
+    "        n = _struct.unpack('<I', head[80:84])[0] if len(head) == 84 else 0\n"
+    "        if _os.path.getsize(path) == 84 + 50 * n:\n"
+    "            return n\n"
+    "        f.seek(0)\n"
+    "        return sum(ln.startswith(b'facet') for ln in f)\n"
+    "def _finish(want):\n"
+    "    # read it back: 'exported' has to mean the triangles are in the file\n"
+    "    got = _count(_p)\n"
+    "    if got != want or not want:\n"
+    "        print('the file holds %d triangles, expected %d' % (got, want))\n"
+    "        return False\n"
+    "    return True\n"
+)
+# quality: (largest gap to the true surface in mm, largest turn between facets)
+_REFINEMENTS = {"low": (0.1, 30.0), "medium": (0.03, 15.0), "high": (0.01, 10.0)}
+
+
+def _mesh_settings(filepath: str, ext: str, quality: str, tolerance_mm):
+    """(error text, generated-code lines setting TOL and ANGLE)"""
+    if not filepath.lower().endswith(ext):
+        return "ERROR: filepath must end in {} (got {!r})".format(ext, filepath), ""
+    if quality not in _REFINEMENTS:
+        return "ERROR: quality must be 'low', 'medium' or 'high' (got {!r})".format(quality), ""
+    tol, angle = _REFINEMENTS[quality]
+    if tolerance_mm is not None:
+        if not 0.001 <= tolerance_mm <= 5:
+            return "ERROR: tolerance_mm must be from 0.001 to 5 (got {!r})".format(tolerance_mm), ""
+        tol, angle = float(tolerance_mm), 15.0
+    return "", "TOL, ANGLE = {!r}, {!r}\n".format(tol, angle)
+
+
 @mcp.tool()
-def export_stl(filepath: str, body_index: int = 0, quality: str = "medium") -> str:
-    """Export a body to STL for 3D printing. quality: low/medium/high.
-    CONFIRMED only if the export succeeded AND wrote the file."""
-    # Actual members on this build are MeshRefinementLow/Medium/High/Custom.
-    # The *QualityTriangleMeshRefinement names do NOT exist and raise
-    # AttributeError at every quality setting.
-    qmap = {"low": "MeshRefinementLow",
-            "medium": "MeshRefinementMedium",
-            "high": "MeshRefinementHigh"}
-    if quality not in qmap:
-        return "ERROR: quality must be 'low', 'medium' or 'high' (got {!r})".format(quality)
-    ref = qmap[quality]
-    code = (_EXPORT_HEAD + (
-        "design = _require_design()\n"
-        "root = design.rootComponent\n"
-        "body = root.bRepBodies.item({bi})\n"
-        "em = design.exportManager\n"
-        "opts = em.createSTLExportOptions(body, _p)\n"
-        "try:\n"
-        "    opts.meshRefinement = getattr(adsk.fusion.MeshRefinementSettings, {ref!r})\n"
-        "except AttributeError:\n"
-        "    _avail = [a for a in dir(adsk.fusion.MeshRefinementSettings) if 'Refinement' in a]\n"
-        "    print('WARN: {ref} missing; available: ' + str(_avail))\n"
-        "_ok = em.execute(opts)\n"
-    )).format(bi=body_index, fp=filepath, ref=ref) + _export_verify("STL")
+def export_stl(filepath: str, body_index: int = 0, quality: str = "medium",
+               body_name: str = "", binary: bool = True,
+               tolerance_mm: float = None) -> str:
+    """Export ONE body to STL for 3D printing, visible or not, in its component's
+    own coordinates. body_name picks the body by name in any component - a solid
+    or a mesh body - and is safer than body_index, which shifts as bodies come
+    and go.
+
+    quality: low / medium / high keep the flat facets within 0.1 / 0.03 / 0.01 mm
+    of the true surface; tolerance_mm sets that distance yourself. A mesh body
+    keeps its own triangles. binary=True writes binary STL (smaller). CONFIRMED
+    only if this call wrote the file and every triangle is in it; warns when the
+    body is not watertight. 3MF (export_3mf) also carries units and names."""
+    bad, settings = _mesh_settings(filepath, ".stl", quality, tolerance_mm)
+    if bad:
+        return bad
+    code = "_p = {!r}\nNAME = {!r}\nBI = {!r}\nBINARY = {!r}\n".format(
+        filepath, body_name, body_index, bool(binary)) + settings + _MESH_EXPORT_HEAD + (
+        "body = _body_called(NAME) if NAME else design.rootComponent.bRepBodies.item(BI)\n"
+        "if body is None:\n"
+        "    raise RuntimeError('the root component has no body %d' % BI)\n"
+        "pts, tri = _facets(body)\n"
+        "_tell(body, tri)\n"
+        "def _normal(f):\n"
+        "    (ax, ay, az), (bx, by, bz), (cx, cy, cz) = [pts[i] for i in f]\n"
+        "    ux, uy, uz, vx, vy, vz = bx - ax, by - ay, bz - az, cx - ax, cy - ay, cz - az\n"
+        "    n = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)\n"
+        "    s = (n[0] ** 2 + n[1] ** 2 + n[2] ** 2) ** 0.5 or 1.0\n"
+        "    return (n[0] / s, n[1] / s, n[2] / s)\n"
+        "if BINARY:\n"
+        "    pack = _struct.Struct('<12fH').pack\n"
+        "    with open(_p, 'wb') as f:\n"
+        "        f.write(b'fusion-mcp'.ljust(80, b' ') + _struct.pack('<I', len(tri)))\n"
+        "        f.write(b''.join(pack(*_normal(q), *pts[q[0]], *pts[q[1]], *pts[q[2]], 0)\n"
+        "                         for q in tri))\n"
+        "else:\n"
+        "    with open(_p, 'w') as f:\n"
+        "        f.write('solid mesh\\n')\n"
+        "        for q in tri:\n"
+        "            f.write('facet normal %g %g %g\\nouter loop\\n' % _normal(q))\n"
+        "            f.write(''.join('vertex %.6f %.6f %.6f\\n' % pts[i] for i in q))\n"
+        "            f.write('endloop\\nendfacet\\n')\n"
+        "        f.write('endsolid mesh\\n')\n"
+        "_ok = _finish(len(tri))\n"
+    ) + _export_verify("STL", read_back=True)
+    return _send(code)
+
+
+@mcp.tool()
+def export_3mf(filepath: str, body_name: str = "", quality: str = "high",
+               tolerance_mm: float = None) -> str:
+    """Export to 3MF for a slicer. Unlike STL it carries the units and the body
+    names, and the file is much smaller. body_name exports one body from any
+    component - solid or mesh, visible or not, in its component's own coordinates.
+    Without it every VISIBLE body of the design goes into the file, each as an
+    object of its own, where it stands in the design.
+
+    quality: low / medium / high keep the flat facets within 0.1 / 0.03 / 0.01 mm
+    of the true surface; tolerance_mm sets that distance yourself. A mesh body
+    keeps its own triangles. CONFIRMED only if this call wrote the file and every
+    triangle is in it; warns when a body is not watertight."""
+    bad, settings = _mesh_settings(filepath, ".3mf", quality, tolerance_mm)
+    if bad:
+        return bad
+    code = "_p = {!r}\nNAME = {!r}\n".format(filepath, body_name) + settings + _MESH_EXPORT_HEAD + (
+        "from xml.sax.saxutils import quoteattr as _quoted\n"
+        "def _visible():\n"
+        "    # (body, placement in the design or None for the root component)\n"
+        "    root = design.rootComponent\n"
+        "    out = [(b, None) for b in list(root.bRepBodies) + list(root.meshBodies) if b.isVisible]\n"
+        "    for occ in root.allOccurrences:\n"
+        "        if occ.isVisible:\n"
+        "            for b in list(occ.component.bRepBodies) + list(occ.component.meshBodies):\n"
+        "                if b.createForAssemblyContext(occ).isVisible:\n"
+        "                    out.append((b, occ.transform2.asArray()))\n"
+        "    return out\n"
+        "def _placed(pts, m):\n"
+        "    # m: 4x4, row by row, its shift in cm\n"
+        "    return [tuple(m[r] * x + m[r + 1] * y + m[r + 2] * z + m[r + 3] * 10.0\n"
+        "                  for r in (0, 4, 8)) for x, y, z in pts]\n"
+        "every = [(_body_called(NAME), None)] if NAME else _visible()\n"
+        "if not every:\n"
+        "    raise RuntimeError('no body of the design is visible - nothing to export')\n"
+        "parts, items, total = [], [], 0\n"
+        "for i, (body, m) in enumerate(every, 1):\n"
+        "    pts, tri = _facets(body)\n"
+        "    _tell(body, tri)\n"
+        "    if not tri:\n"
+        "        continue\n"
+        "    total += len(tri)\n"
+        "    parts += ['<object id=\"%d\" type=\"model\" name=%s><mesh><vertices>\\n' % (i, _quoted(body.name)),\n"
+        "              ''.join('<vertex x=\"%.6f\" y=\"%.6f\" z=\"%.6f\"/>\\n' % q\n"
+        "                      for q in (_placed(pts, m) if m else pts)),\n"
+        "              '</vertices><triangles>\\n',\n"
+        "              ''.join('<triangle v1=\"%d\" v2=\"%d\" v3=\"%d\"/>\\n' % f for f in tri),\n"
+        "              '</triangles></mesh></object>\\n']\n"
+        "    items.append('<item objectid=\"%d\"/>' % i)\n"
+        "_xml = '<?xml version=\"1.0\" encoding=\"UTF-8\"?>\\n'\n"
+        "_ms = 'http://schemas.microsoft.com/3dmanufacturing/'\n"
+        "_ox = 'http://schemas.openxmlformats.org/package/2006/'\n"
+        "with _zipfile.ZipFile(_p, 'w', _zipfile.ZIP_DEFLATED) as z:\n"
+        "    z.writestr('[Content_Types].xml', _xml + '<Types xmlns=\"%scontent-types\"><Default '\n"
+        "               'Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.'\n"
+        "               'relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/'\n"
+        "               'vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>' % _ox)\n"
+        "    z.writestr('_rels/.rels', _xml + '<Relationships xmlns=\"%srelationships\"><Relationship '\n"
+        "               'Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"%s2013/01/3dmodel\"/>'\n"
+        "               '</Relationships>' % (_ox, _ms))\n"
+        "    z.writestr('3D/3dmodel.model', ''.join(\n"
+        "        [_xml, '<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"%score/2015/02\">'\n"
+        "         '<resources>\\n' % _ms] + parts + ['</resources><build>'] + items\n"
+        "        + ['</build></model>']).encode('utf-8'))\n"
+        "if not NAME:\n"
+        "    print('%d object(s), %d triangles' % (len(items), total))\n"
+        "_ok = _finish(total)\n"
+    ) + _export_verify("3MF", read_back=True)
     return _send(code)
 
 
@@ -2143,163 +2767,636 @@ def export_dxf(filepath: str, sketch_index: int = 0,
     return _send(code)
 
 
-# ==========================================================================
-# DOCUMENT PERSISTENCE
-# ==========================================================================
 @mcp.tool()
-def save_document(name: str = "", create_new: bool = False,
-                  force_new_lineage: bool = False) -> str:
-    """Save the active document and VERIFY what happened. Never guesses.
-
-    Lineage readable+present -> doc.save() (version the OPEN doc). Readable+
-    absent -> saveAs `name`. UNREADABLE (app.data broken) -> try doc.save()
-    FIRST (non-destructive) and never silently saveAs, which would duplicate an
-    already-saved design; use force_new_lineage=True to override.
-    create_new=True always saveAs. Reports version before/after and prints
-    CONFIRMED only when an independent signal agrees, else UNCONFIRMED - do not
-    report an UNCONFIRMED save as done."""
-    code = (
-        "doc = app.activeDocument\n"
-        "want_name = {n!r}\n"
-        "create_new = {cn}\n"
-        "force_new = {fn}\n"
-        "def ident():\n"
-        "    o = {{}}\n"
-        "    try:\n"
-        "        o['name'] = doc.name\n"
-        "    except Exception:\n"
-        "        o['name'] = '(unreadable)'\n"
-        "    for a, k in (('isSaved','saved_flag'), ('isModified','modified')):\n"
-        "        try:\n"
-        "            o[k] = bool(getattr(doc, a))\n"
-        "        except Exception:\n"
-        "            o[k] = None\n"
-        "    try:\n"
-        "        df = doc.dataFile\n"
-        "        o['data_ok'] = True\n"
-        "        o['lineage'] = df.id if df else None\n"
-        "        try:\n"
-        "            o['version'] = df.versionNumber if df else None\n"
-        "        except Exception:\n"
-        "            o['version'] = None\n"
-        "    except Exception as _e:\n"
-        "        o['data_ok'] = False\n"
-        "        o['lineage'] = 'UNKNOWN'\n"
-        "        o['version'] = None\n"
-        "    return o\n"
-        "before = ident()\n"
-        "print('BEFORE: name=%s saved_flag=%s modified=%s lineage=%s version=%s data_ok=%s'\n"
-        "      % (before['name'], before.get('saved_flag'), before.get('modified'),\n"
-        "         before.get('lineage'), before.get('version'), before.get('data_ok')))\n"
-        "action = None\n"
-        "err = None\n"
-        "if create_new:\n"
-        "    if not want_name:\n"
-        "        print('ERROR: create_new=True requires a name')\n"
-        "    else:\n"
-        "        try:\n"
-        "            proj = app.data.activeProject\n"
-        "            doc.saveAs(want_name, proj.rootFolder, 'created via MCP', '')\n"
-        "            action = 'saveAs (new lineage)'\n"
-        "        except Exception as _e:\n"
-        "            err = str(_e)[:120]\n"
-        "            print('saveAs FAILED: ' + err)\n"
-        "            print('app.data is required for saveAs. Ask the user to')\n"
-        "            print('create/save the document in the Fusion UI instead.')\n"
-        "elif before.get('data_ok') and before.get('lineage'):\n"
-        "    try:\n"
-        "        doc.save('saved via MCP')\n"
-        "        action = 'save (new version of OPEN document)'\n"
-        "    except Exception as _e:\n"
-        "        err = str(_e)[:120]\n"
-        "        print('save FAILED: ' + err)\n"
-        "elif before.get('data_ok') and not before.get('lineage'):\n"
-        "    if not want_name:\n"
-        "        print('ERROR: this document has never been saved - provide a name')\n"
-        "    else:\n"
-        "        try:\n"
-        "            proj = app.data.activeProject\n"
-        "            doc.saveAs(want_name, proj.rootFolder, 'created via MCP', '')\n"
-        "            action = 'saveAs (first save)'\n"
-        "        except Exception as _e:\n"
-        "            err = str(_e)[:120]\n"
-        "            print('saveAs FAILED: ' + err)\n"
-        "else:\n"
-        "    # lineage UNKNOWN: try the non-destructive path first\n"
-        "    print('lineage is UNREADABLE (app.data unavailable).')\n"
-        "    print('Trying doc.save() first - it versions the OPEN document and')\n"
-        "    print('needs no app.data. It cannot create a duplicate.')\n"
-        "    try:\n"
-        "        doc.save('saved via MCP (lineage unreadable)')\n"
-        "        action = 'save (new version of OPEN document)'\n"
-        "    except Exception as _e:\n"
-        "        err = str(_e)[:120]\n"
-        "        print('doc.save() failed: ' + err)\n"
-        "        if force_new and want_name:\n"
-        "            try:\n"
-        "                proj = app.data.activeProject\n"
-        "                doc.saveAs(want_name, proj.rootFolder, 'forced via MCP', '')\n"
-        "                action = 'saveAs (FORCED new lineage)'\n"
-        "            except Exception as _e2:\n"
-        "                print('forced saveAs also failed: ' + str(_e2)[:100])\n"
-        "        else:\n"
-        "            print('NOT falling back to saveAs. If this document already had')\n"
-        "            print('a lineage, saveAs would create a DUPLICATE design - the')\n"
-        "            print('exact failure this guard exists to prevent.')\n"
-        "            print('Ask the user to save in the Fusion UI, or re-call with')\n"
-        "            print('force_new_lineage=True if a new document is truly wanted.')\n"
-        "after = ident()\n"
-        "print('--')\n"
-        "print('AFTER : name=%s saved_flag=%s modified=%s lineage=%s version=%s'\n"
-        "      % (after['name'], after.get('saved_flag'), after.get('modified'),\n"
-        "         after.get('lineage'), after.get('version')))\n"
-        "print('action: %s' % (action or 'NONE'))\n"
-        "confirmed = False\n"
-        "if action:\n"
-        "    bv, av = before.get('version'), after.get('version')\n"
-        "    if bv is not None and av is not None and av > bv:\n"
-        "        confirmed = True\n"
-        "        print('CONFIRMED: version %s -> %s' % (bv, av))\n"
-        "    elif before.get('modified') and after.get('modified') is False:\n"
-        "        confirmed = True\n"
-        "        print('CONFIRMED: modified flag cleared')\n"
-        "    elif after.get('data_ok') and after.get('lineage') and not before.get('lineage'):\n"
-        "        confirmed = True\n"
-        "        print('CONFIRMED: document now has a lineage')\n"
-        "if action and not confirmed:\n"
-        "    print('*** UNCONFIRMED: the save call returned without error, but no')\n"
-        "    print('    independent signal (version bump / modified cleared /')\n"
-        "    print('    lineage appeared) confirms it landed. Do NOT report this')\n"
-        "    print('    as saved. Ask the user to check the Fusion title bar. ***')\n"
-        "if not action:\n"
-        "    print('*** NOTHING WAS SAVED. ***')\n"
-    ).format(n=name, cn=create_new, fn=force_new_lineage)
+def export_f3d(filepath: str) -> str:
+    """Export the active design as a Fusion archive (.f3d) at an absolute path -
+    a complete, re-importable local backup, independent of the cloud. Also the
+    recovery route when a save-as leaves a design with no cloud file: export
+    it, then upload the .f3d in the Fusion UI. CONFIRMED only if the export
+    succeeded AND wrote the file."""
+    code = (_EXPORT_HEAD + (
+        "design = _require_design()\n"
+        "em = design.exportManager\n"
+        "_ok = em.execute(em.createFusionArchiveExportOptions(_p))\n"
+    )).format(fp=filepath) + _export_verify("F3D")
     return _send(code)
 
 
+# ==========================================================================
+# MESH
+# ==========================================================================
+_MESH_UNITS = {"mm": "MillimeterMeshUnit", "cm": "CentimeterMeshUnit",
+               "m": "MeterMeshUnit", "in": "InchMeshUnit", "ft": "FootMeshUnit"}
+
+
 @mcp.tool()
-def list_recent_designs(limit: int = 15) -> str:
-    """List designs in the active project's root folder (name :: id). Use the id
-    with open_document to resume earlier work, or with list_versions to inspect
-    version history."""
-    code = (
+def import_mesh(filepath: str, name: str, units: str = "mm", replace: bool = True,
+                visible: bool = None, component_name: str = "") -> str:
+    """Import an STL / OBJ / 3MF file as a mesh body named `name` - e.g. a shape
+    generated outside Fusion. units: mm / cm / m / in / ft (the file's units).
+
+    replace=True (default) first removes the mesh this tool imported earlier
+    under the same name in that component - its two timeline items, '<name>
+    (mesh)' and '<name> mesh' - and keeps that mesh's visibility unless
+    `visible` is given. The old mesh goes only once the new one has loaded, so
+    an unreadable file changes nothing.
+    In a parametric design the mesh lands in a base feature named
+    '<name> (mesh)'. Reports triangle count and bounding box (mm)."""
+    if units not in _MESH_UNITS:
+        return "ERROR: units must be one of {} (got {!r})".format(
+            ", ".join(_MESH_UNITS), units)
+    if not name:
+        return "ERROR: name is required - it is how replace=True finds the old mesh"
+    code = ("import os\nPATH = {!r}\nNAME = {!r}\nUNITS = {!r}\nREPLACE = {!r}\n"
+            "VISIBLE = {!r}\nCN = {!r}\n").format(
+                filepath, name, _MESH_UNITS[units], bool(replace), visible,
+                component_name) + _TIMELINE_DIFF + (
+        "if not os.path.isfile(PATH):\n"
+        "    raise RuntimeError('mesh file not found: %r' % PATH)\n"
+        "design = _require_design()\n"
+        "host = find_component(CN)\n"
+        "PARAMETRIC = design.designType == adsk.fusion.DesignTypes.ParametricDesignType\n"
+        "# a direct-modelling design has no timeline: reading it raises\n"
+        "tl = design.timeline if PARAMETRIC else None\n"
+        "def _here(ent):\n"
+        "    # timeline names are matched design-wide, so without this check a\n"
+        "    # 'Lid' imported into one component deleted another component's 'Lid'\n"
+        "    try:\n"
+        "        return bool(ent.parentComponent == host)\n"
+        "    except Exception:\n"
+        "        return True      # item type that does not report its component\n"
+        "old_vis, removed, old_items = None, [], []\n"
+        "if REPLACE:\n"
+        "    olds = [m for m in host.meshBodies if m.name == NAME]\n"
+        "    if olds:\n"
+        "        old_vis = olds[0].isLightBulbOn\n"
+        "if REPLACE and tl is not None:\n"
+        "    # mesh feature first, then the base feature that holds it\n"
+        "    before = _mcp_tl_list(tl)\n"
+        "    for nm in (NAME + ' mesh', NAME + ' (mesh)'):\n"
+        "        old_items += [(nm, e) for e, _t, n in before\n"
+        "                      if n == nm and e is not None and _here(e)]\n"
+        "units = getattr(adsk.fusion.MeshUnits, UNITS)\n"
+        "n0 = host.meshBodies.count\n"
+        "bf = None\n"
+        "if tl is not None:\n"
+        "    before = _mcp_tl_list(tl)\n"
+        "    bf = host.features.baseFeatures.add()\n"
+        "    try:\n"
+        "        bf.startEdit()\n"
+        "        try:\n"
+        "            host.meshBodies.add(PATH, units, bf)\n"
+        "        finally:\n"
+        "            bf.finishEdit()\n"
+        "    except Exception:\n"
+        "        bf.deleteMe()     # no empty base feature left behind\n"
+        "        raise\n"
+        "else:\n"
+        "    host.meshBodies.add(PATH, units)\n"
+        "added = host.meshBodies.count - n0\n"
+        "if added < 1:\n"
+        "    if bf is not None:\n"
+        "        bf.deleteMe()\n"
+        "    raise RuntimeError('the import produced no mesh body - is %r a valid mesh '\n"
+        "                       'file? Nothing was replaced.' % PATH)\n"
+        "if tl is not None:\n"
+        "    # the new mesh is in - only now is it safe to drop the old one\n"
+        "    for nm, e in old_items:\n"
+        "        if getattr(e, 'isValid', True):     # may have gone with the first\n"
+        "            e.deleteMe()\n"
+        "        removed.append(nm)\n"
+        "    bf.name = NAME + ' (mesh)'\n"
+        "    # the import also adds a 'Base Mesh Feature' item: name it to match\n"
+        "    for i in _mcp_tl_not_in(_mcp_tl_list(tl), before):\n"
+        "        it = tl.item(i)\n"
+        "        if it.name != bf.name:\n"
+        "            it.name = NAME + ' mesh'\n"
+        "# the new bodies are the last `added`; re-fetched, as deleting shifted them\n"
+        "n1 = host.meshBodies.count\n"
+        "new = [host.meshBodies.item(i) for i in range(n1 - added, n1)]\n"
+        "if REPLACE:\n"
+        "    stale = [host.meshBodies.item(i) for i in range(n1 - added)\n"
+        "             if host.meshBodies.item(i).name == NAME]\n"
+        "    if stale:\n"
+        "        print('note: %d older mesh body/ies named %r were not imported by this '\n"
+        "              'tool (no %r timeline item) and were kept - delete them in the '\n"
+        "              'Fusion UI if they are stale' % (len(stale), NAME, NAME + ' (mesh)'))\n"
+        "for k, mb in enumerate(new):\n"
+        "    mb.name = NAME if k == 0 else '%s %d' % (NAME, k + 1)\n"
+        "    mb.isLightBulbOn = VISIBLE if VISIBLE is not None else (old_vis if old_vis is not None else True)\n"
+        "mb = new[0]\n"
+        "bb = mb.boundingBox\n"
         "try:\n"
-        "    proj = app.data.activeProject\n"
-        "    folder = proj.rootFolder\n"
-        "    items = folder.dataFiles\n"
+        "    tris = mb.displayMesh.triangleCount\n"
+        "except Exception:\n"
+        "    tris = -1\n"
+        "print('imported %r: %d triangle(s) | %.1f x %.1f x %.1f mm (x %.1f..%.1f, y %.1f..%.1f, '\n"
+        "      'z %.1f..%.1f) | visible %s' % (mb.name, tris,\n"
+        "      (bb.maxPoint.x - bb.minPoint.x) * 10, (bb.maxPoint.y - bb.minPoint.y) * 10,\n"
+        "      (bb.maxPoint.z - bb.minPoint.z) * 10, bb.minPoint.x * 10, bb.maxPoint.x * 10,\n"
+        "      bb.minPoint.y * 10, bb.maxPoint.y * 10, bb.minPoint.z * 10, bb.maxPoint.z * 10,\n"
+        "      mb.isLightBulbOn))\n"
+        "if len(new) > 1:\n"
+        "    print('note: the file held %d meshes; the others are named %r, %r...' % (len(new), NAME + ' 2', NAME + ' 3'))\n"
+        "if removed:\n"
+        "    print('replaced the previous import (%s)' % ', '.join(removed))\n"
+    )
+    return _send(code)
+
+
+# ==========================================================================
+# MESH WORK IN THE SERVER (print_check, melt_join): fusion_mesh.py + numpy
+# ==========================================================================
+def _mesh_math():
+    """fusion_mesh.py, or a RuntimeError that says what is missing."""
+    if fusion_mesh:
+        return fusion_mesh
+    if "fusion_mesh" in str(_MESH_ERROR):
+        raise RuntimeError("fusion_mesh.py is missing - it belongs next to fusion_mcp_server.py in {}. "
+                           "Restart Claude Desktop once it is there"
+                           .format(os.path.dirname(os.path.abspath(__file__))))
+    raise RuntimeError("this tool needs numpy, which is not installed for {} ({}). Install it with: "
+                       "python -m pip install numpy - then restart Claude Desktop"
+                       .format(sys.executable, _MESH_ERROR))
+
+
+# Generated-code fragment. _mcp_dump(path, [(label, body)], extra): triangles of solid
+# and mesh bodies into one file, for fusion_mesh.read_dump(). 300,000 triangles take
+# well under a second this way; as text they would not fit in an answer.
+_DUMP_MESHES = (
+    "import array as _array\n"
+    "import json as _json\n"
+    "def _mcp_dump(path, bodies, extra):\n"
+    "    heads, data = [], []\n"
+    "    for label, b in bodies:\n"
+    "        mesh = adsk.fusion.MeshBody.cast(b)\n"
+    "        if mesh:\n"
+    "            m = b.mesh\n"
+    "            tri = list(m.triangleNodeIndices)\n"
+    "            k = m.quadNodeIndices if m.quadCount else ()\n"
+    "            for i in range(0, len(k), 4):\n"
+    "                tri += [k[i], k[i + 1], k[i + 2], k[i], k[i + 2], k[i + 3]]\n"
+    "            if m.polygonCount:\n"
+    "                k, at = m.polygonNodeIndices, 0\n"
+    "                for n in m.nodeCountPerPolygon:\n"
+    "                    for j in range(1, n - 1):\n"
+    "                        tri += [k[at], k[at + j], k[at + j + 1]]\n"
+    "                    at += n\n"
+    "            normals = None\n"
+    "        else:\n"
+    "            calc = b.meshManager.createMeshCalculator()\n"
+    "            calc.surfaceTolerance = 0.002      # cm\n"
+    "            calc.maxNormalDeviation = 10       # in DEGREES, whatever the API docs say\n"
+    "            m = calc.calculate()\n"
+    "            if m is None:\n"
+    "                raise RuntimeError('Fusion could not mesh %r' % label)\n"
+    "            tri, normals = m.nodeIndices, m.normalVectorsAsDouble\n"
+    "        xyz = m.nodeCoordinatesAsDouble\n"
+    "        heads.append({'name': label, 'kind': 'mesh' if mesh else 'solid', 'normals': bool(normals),\n"
+    "                      'nodes': len(xyz) // 3, 'tris': len(tri) // 3})\n"
+    "        data += [_array.array('d', xyz)] + ([_array.array('d', normals)] if normals else [])\n"
+    "        data.append(_array.array('i', tri))\n"
+    "    with open(path, 'wb') as f:\n"
+    "        f.write(_json.dumps(dict(extra, bodies=heads)).encode('utf-8') + b'\\n')\n"
+    "        for d in data:\n"
+    "            d.tofile(f)\n"
+)
+
+
+def _fetch_meshes(code: str, path: str):
+    """Run code that ends in _mcp_dump(PATH, ...): (error text, None) or ("", dump)."""
+    answer = _send(code, compact=False)
+    if not answer.startswith("STATUS: OK"):
+        return answer, None
+    try:
+        return "", _mesh_math().read_dump(path)
+    except (OSError, ValueError) as e:
+        return "ERROR: could not read the meshes back from Fusion: {}\n{}".format(e, answer), None
+
+
+@mcp.tool()
+def print_check(body_names: str = "", up: str = "z", bed_mm: str = "220x220x250",
+                max_overhang_deg: float = 45.0, min_wall_mm: float = 0.8,
+                min_gap_mm: float = 0.2) -> str:
+    """Will it print? Checks bodies for a filament printer before anything is
+    exported, and says where each problem is: walls thinner than min_wall_mm, slots
+    that would print shut, overhangs beyond max_overhang_deg from upright (with how
+    far they reach out from what carries them), parts that start in mid-air, too
+    little contact with the bed or a part that tips over, bodies that are too big for
+    the bed (also turned on it), loose pieces and open meshes, and bodies that
+    overlap, touch or are closer than min_gap_mm to each other. If another side up
+    prints better, it says which. Changes nothing.
+
+    body_names: comma-separated; empty = every visible body. Each is judged on its
+    own, set down on the bed with `up` upwards ('z', '-z', 'x', '-x', 'y', '-y');
+    gaps are measured where the bodies are now. Solids and meshes both work."""
+    try:
+        bed = [_finite(float(v)) for v in bed_mm.lower().replace(" ", "").split("x")]
+        if len(bed) != 3 or min(bed) <= 0:
+            raise ValueError
+    except ValueError:
+        return "ERROR: bed_mm must be 'width x depth x height' in mm, e.g. '220x220x250'"
+    if up not in ("z", "-z", "x", "-x", "y", "-y"):
+        return "ERROR: up must be 'z', '-z', 'x', '-x', 'y' or '-y'"
+    if not 0 < max_overhang_deg < 90 or not 0 <= min_wall_mm <= 20 or not 0 <= min_gap_mm <= 20:
+        return ("ERROR: max_overhang_deg must be between 0 and 90, and min_wall_mm and min_gap_mm "
+                "from 0 to 20")
+    names = [n.strip() for n in body_names.split(",") if n.strip()]
+    path = os.path.join(tempfile.gettempdir(), "fusion_mcp_{}.bin".format(uuid.uuid4().hex))
+    code = "PATH = {!r}\nNAMES = {!r}\nGAP = {!r}\n".format(path, names, float(min_gap_mm)) + (
+        "design = _require_design()\n"
+    ) + _DUMP_MESHES + (
+        "root = design.rootComponent\n"
+        "found = [(b.name, b) for b in list(root.bRepBodies) + list(root.meshBodies)]\n"
+        "for occ in root.allOccurrences:\n"
+        "    inside = list(occ.bRepBodies)          # where they are in the design\n"
+        "    for m in occ.component.meshBodies:\n"
+        "        inside.append(m.createForAssemblyContext(occ))\n"
+        "    found += [(occ.fullPathName.replace('+', '/') + '/' + b.name, b) for b in inside]\n"
+        "if NAMES:\n"
+        "    pick = []\n"
+        "    for n in NAMES:\n"
+        "        hit = [q for q in found if n in (q[0], q[1].name)]\n"
+        "        if len(hit) != 1:\n"
+        "            raise RuntimeError('%s body is named %r. Bodies: %s' % (\n"
+        "                'more than one' if hit else 'no', n, ', '.join(q[0] for q in (hit or found)[:60])))\n"
+        "        pick += hit\n"
+        "else:\n"
+        "    pick = [q for q in found if q[1].isVisible]\n"
+        "if not 0 < len(pick) <= 60:\n"
+        "    raise RuntimeError('%d visible bodies - name the ones to check in body_names (60 at most)' % len(pick))\n"
+        "number = {}\n"
+        "for n, _b in pick:\n"
+        "    number[n] = number.get(n, 0) + 1\n"
+        "pick = [(n if number[n] == 1 else '%s #%d' % (n, i + 1), b) for i, (n, b) in enumerate(pick)]\n"
+        "temp, pairs = adsk.fusion.TemporaryBRepManager.get(), []\n"
+        "solids = [(n, b, b.boundingBox.minPoint.asArray(), b.boundingBox.maxPoint.asArray())\n"
+        "          for n, b in pick if not adsk.fusion.MeshBody.cast(b)]\n"
+        "for i, (n, b, lo, hi) in enumerate(solids):\n"
+        "    for m, c, lo2, hi2 in solids[i + 1:]:\n"
+        "        if max(max(p - q for p, q in zip(lo, hi2)), max(p - q for p, q in zip(lo2, hi))) * 10 >= GAP + 0.01:\n"
+        "            continue\n"
+        "        r = app.measureManager.measureMinimumDistance(b, c)\n"
+        "        shared, at = 0.0, [(p + q) * 5 for p, q in zip(r.positionOne.asArray(), r.positionTwo.asArray())]\n"
+        "        if r.value < 1e-6:\n"
+        "            both = temp.copy(b)\n"
+        "            try:\n"
+        "                temp.booleanOperation(both, temp.copy(c), adsk.fusion.BooleanTypes.IntersectionBooleanType)\n"
+        "                shared = volume_of(both) * 1000 if both.faces.count else 0.0\n"
+        "                if shared:\n"
+        "                    # (a temporary body reports its centre of mass as 0, 0, 0)\n"
+        "                    at = [(p + q) * 5 for p, q in zip(both.boundingBox.minPoint.asArray(),\n"
+        "                                                      both.boundingBox.maxPoint.asArray())]\n"
+        "            except Exception:\n"
+        "                shared = 0.0        # they touch; how much they overlap is not known\n"
+        "        pairs.append({'a': n, 'b': m, 'gap': r.value * 10, 'at': at,\n"
+        "                      'overlap': shared if shared > 0.001 else 0.0})\n"
+        "_mcp_dump(PATH, pick, {'pairs': pairs})\n"
+        "print('%d body/ies read' % len(pick))\n"
+    )
+    try:
+        mm = _mesh_math()
+        error, dump = _fetch_meshes(code, path)
+        if error:
+            return error
+        return "STATUS: OK\n" + mm.print_check(dump, bed, up, float(max_overhang_deg),
+                                               float(min_wall_mm), float(min_gap_mm))
+    except (RuntimeError, ArithmeticError, ValueError) as e:
+        return "ERROR: {}".format(e)
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
+
+@mcp.tool()
+def melt_join(target_body: str, tool_bodies: str, blend_mm: float, name: str = "Melted",
+              detail_mm: float = 0.0, cut_bodies: str = "", hide_originals: bool = True,
+              component_name: str = "") -> str:
+    """Melt bodies into ONE mesh body whose joints are rounded with radius blend_mm.
+    Works where Fusion cannot round a joint: forks at narrow angles, many branches
+    meeting in one place, surfaces that only just touch. Use join_smooth first - it
+    keeps an editable solid; this result is a mesh for printing.
+
+    Bodies are named (tool_bodies and cut_bodies comma-separated), all in one
+    component, solids or meshes. Away from the joints every surface stays as it is;
+    faces that lie flush, such as undersides, stay flat; a body's own corners and
+    holes are not filled. cut_bodies are cut out after the melting and keep sharp
+    edges - use them for holes that run through a joint.
+
+    detail_mm: size of the mesh cells; 0 picks it (finer = slower: a few seconds to a
+    minute). The originals are kept and hidden, so change them and call this again
+    with the same name to replace the mesh."""
+    target = target_body.strip()
+    tools, cuts = ([b.strip() for b in s.split(",") if b.strip()] for s in (tool_bodies, cut_bodies))
+    everyone = [target] + tools + cuts
+    if not target or not tools:
+        return "ERROR: name the target_body and at least one of tool_bodies"
+    if len(set(everyone)) != len(everyone):
+        return "ERROR: each body can be named only once"
+    if not name.strip() or name.strip() in everyone:
+        return "ERROR: name the result differently from the bodies it is made of"
+    name = name.strip()
+    if not 0 <= blend_mm <= 200:
+        return "ERROR: blend_mm must be from 0 to 200"
+    if detail_mm and not 0.1 <= detail_mm <= 10:
+        return "ERROR: detail_mm must be from 0.1 to 10, or 0 to have it picked"
+    stem = os.path.join(tempfile.gettempdir(), "fusion_mcp_{}".format(uuid.uuid4().hex))
+    head = "CN = {!r}\nNAMES = {!r}\n".format(component_name, everyone) + (
+        "design = _require_design()\n"
+        "host = find_component(CN)   # raises on a miss; never falls back to root\n"
+        "every = list(host.bRepBodies) + list(host.meshBodies)\n"
+        "pick = []\n"
+        "for n in NAMES:\n"
+        "    hit = [b for b in every if b.name == n]\n"
+        "    if len(hit) != 1:\n"
+        "        raise RuntimeError('%s body is named %r in %s. Bodies: %s' % (\n"
+        "            'more than one' if hit else 'no', n, host.name, ', '.join(sorted(b.name for b in every))))\n"
+        "    pick.append((n, hit[0]))\n")
+    try:
+        mm = _mesh_math()
+        error, dump = _fetch_meshes("PATH = {!r}\n".format(stem + ".bin") + head + _DUMP_MESHES + (
+            "_mcp_dump(PATH, pick, {})\nprint('%d bodies read' % len(pick))\n"), stem + ".bin")
+        if error:
+            return error
+        report, stl = mm.melt_report(dump, len(cuts), float(blend_mm), float(detail_mm), stem + ".stl")
+        if not stl:
+            return "ERROR: " + report
+        done = import_mesh(stem + ".stl", name, component_name=component_name)
+        if not done.startswith("STATUS: OK"):
+            return done
+        lines = ["STATUS: OK", report, done.split("\n", 1)[-1].strip()]
+        if hide_originals:
+            hid = _send(head + "for n, b in pick:\n    b.isLightBulbOn = False\n"
+                               "print('hidden')\n")
+            lines.append("the originals are hidden, not deleted" if hid.startswith("STATUS: OK") else
+                         "WARNING: could not hide the originals:\n" + hid)
+        return "\n".join(lines)
+    except (RuntimeError, ArithmeticError, ValueError, MemoryError) as e:
+        return "ERROR: {}".format(str(e) or type(e).__name__)
+    finally:
+        for ext in (".bin", ".stl"):
+            if os.path.exists(stem + ext):
+                os.remove(stem + ext)
+
+
+# ==========================================================================
+# DOCUMENT PERSISTENCE
+# ==========================================================================
+# How long a save waits for the cloud to show it. Fusion uploads
+# asynchronously, so the version number lags the save call by seconds.
+# Module-level so tests can shrink it.
+SAVE_POLL_S = 20.0
+SAVE_POLL_STEP_S = 1.0
+
+# Generated-code fragment: resolve the cloud project for a new design.
+# Expects WANT_PROJECT; defines _mcp_project(want) -> (project, how).
+_PROJECT_RESOLVER = (
+    "def _mcp_project(want):\n"
+    "    # app.data.activeProject can raise InternalValidationError for a whole\n"
+    "    # session (seen after a crash) while the hub's project list still\n"
+    "    # works - so it is the first choice, not the only one.\n"
+    "    data = app.data\n"
+    "    try:\n"
+    "        hub = data.activeHub\n"
+    "        projs = [hub.dataProjects.item(i) for i in range(hub.dataProjects.count)]\n"
+    "    except Exception:\n"
+    "        projs = []\n"
+    "    if want:\n"
+    "        for p in projs:\n"
+    "            if p.name == want:\n"
+    "                return p, 'project %r (by name)' % want\n"
+    "        raise RuntimeError('no project named %r. Projects: %s'\n"
+    "                           % (want, ', '.join(p.name for p in projs) or '(none readable)'))\n"
+    "    try:\n"
+    "        p = data.activeProject\n"
+    "        p.rootFolder\n"
+    "        return p, 'active project %r' % p.name\n"
+    "    except Exception as _pe:\n"
+    "        why = str(_pe)[:80]\n"
+    "    if not projs:\n"
+    "        raise RuntimeError('the active-project lookup failed (%s) and the hub '\n"
+    "                           'project list is unavailable' % why)\n"
+    "    def _ndesigns(p):\n"
+    "        try:\n"
+    "            return p.rootFolder.dataFiles.count\n"
+    "        except Exception:\n"
+    "            return -1\n"
+    "    best = max(projs, key=_ndesigns)\n"
+    "    how = ('the active-project lookup failed (%s); using hub project %r'\n"
+    "           % (why, best.name))\n"
+    "    if len(projs) > 1:\n"
+    "        how += (', the one with the most designs of %d (%s). Pass project_name '\n"
+    "                'to choose another.' % (len(projs), ', '.join(p.name for p in projs)))\n"
+    "    return best, how\n"
+)
+
+# Generated-code fragment: cloud lookups for confirming a save.
+# Expects POLL_S / POLL_STEP.
+_CLOUD_HELPERS = (
+    "import time as _mcp_time\n"
+    "def _mcp_find_in_folder(folder, name, lineage=None):\n"
+    "    # list the folder FRESH each call - a cached listing never sees the save\n"
+    "    try:\n"
+    "        fs = folder.dataFiles\n"
+    "        items = [fs.item(i) for i in range(fs.count)]\n"
+    "        for f in items:\n"
+    "            if lineage and f.id == lineage:\n"
+    "                return f\n"
+    "        for f in items:\n"
+    "            if f.name == name:\n"
+    "                return f\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "    return None\n"
+    "def _mcp_poll(fetch, done):\n"
+    "    deadline = _mcp_time.time() + POLL_S\n"
+    "    v = fetch()\n"
+    "    while not done(v) and _mcp_time.time() < deadline:\n"
+    "        adsk.doEvents()\n"
+    "        _mcp_time.sleep(POLL_STEP)\n"
+    "        v = fetch()\n"
+    "    return v\n"
+)
+
+_SAVE_BODY = (
+    "doc = app.activeDocument\n"
+    "def ident():\n"
+    "    o = dict(folder=None, version=None)\n"
+    "    try:\n"
+    "        o['name'] = doc.name\n"
+    "    except Exception:\n"
+    "        o['name'] = '(unreadable)'\n"
+    "    for a, k in (('isSaved', 'saved_flag'), ('isModified', 'modified')):\n"
+    "        try:\n"
+    "            o[k] = bool(getattr(doc, a))\n"
+    "        except Exception:\n"
+    "            o[k] = None\n"
+    "    try:\n"
+    "        df = doc.dataFile\n"
+    "        o['data_ok'] = True\n"
+    "        o['lineage'] = df.id if df else None\n"
+    "        if df:\n"
+    "            try:\n"
+    "                o['version'] = o['latest'] = df.versionNumber\n"
+    "                o['folder'] = df.parentFolder\n"
+    "                o['file'] = df.name     # doc.name can carry a ' v5' suffix\n"
+    "                o['latest'] = max(df.versionNumber, df.latestVersionNumber)\n"
+    "            except Exception:\n"
+    "                pass\n"
+    "    except Exception:\n"
+    "        o['data_ok'] = False\n"
+    "        o['lineage'] = 'UNKNOWN'\n"
+    "    return o\n"
+    "def _show(label, o):\n"
+    "    print('%s: name=%s saved_flag=%s modified=%s lineage=%s version=%s data_ok=%s'\n"
+    "          % (label, o['name'], o.get('saved_flag'), o.get('modified'),\n"
+    "             o.get('lineage'), o.get('version'), o.get('data_ok')))\n"
+    "def _save_as(label):\n"
+    "    # returns (action, folder) or (None, None); prints what happened\n"
+    "    try:\n"
+    "        proj, how = _mcp_project(WANT_PROJECT)\n"
+    "        folder = proj.rootFolder\n"
+    "        print('target: ' + how)\n"
+    "        if _mcp_find_in_folder(folder, want_name) is not None:\n"
+    "            print('ERROR: a design named %r already exists in project %r - '\n"
+    "                  'choose another name.' % (want_name, proj.name))\n"
+    "            return None, None\n"
+    "        ok = doc.saveAs(want_name, folder, 'saved via MCP', '')\n"
+    "        print('saveAs returned: %s' % ok)\n"
+    "        return label, folder\n"
+    "    except Exception as _e:\n"
+    "        print('saveAs FAILED: ' + str(_e)[:160])\n"
+    "        return None, None\n"
+    "before = ident()\n"
+    "_show('BEFORE', before)\n"
+    "action, target = None, None\n"
+    "if create_new:\n"
+    "    if not want_name:\n"
+    "        print('ERROR: create_new=True requires a name')\n"
+    "    else:\n"
+    "        action, target = _save_as('saveAs (new lineage)')\n"
+    "elif before.get('data_ok') and before.get('lineage'):\n"
+    "    try:\n"
+    "        doc.save('saved via MCP')\n"
+    "        action = 'save (new version of OPEN document)'\n"
+    "    except Exception as _e:\n"
+    "        print('save FAILED: ' + str(_e)[:120])\n"
+    "elif before.get('data_ok') and not before.get('lineage'):\n"
+    "    if not want_name:\n"
+    "        print('ERROR: this document has never been saved - provide a name')\n"
+    "    else:\n"
+    "        action, target = _save_as('saveAs (first save)')\n"
+    "else:\n"
+    "    # lineage UNKNOWN: try the non-destructive path first\n"
+    "    print('lineage is UNREADABLE (app.data unavailable).')\n"
+    "    print('Trying doc.save() first - it versions the OPEN document and')\n"
+    "    print('cannot create a duplicate.')\n"
+    "    try:\n"
+    "        doc.save('saved via MCP (lineage unreadable)')\n"
+    "        action = 'save (new version of OPEN document)'\n"
+    "    except Exception as _e:\n"
+    "        print('doc.save() failed: ' + str(_e)[:120])\n"
+    "        if force_new and want_name:\n"
+    "            action, target = _save_as('saveAs (FORCED new lineage)')\n"
+    "        else:\n"
+    "            print('NOT falling back to saveAs. If this document already had')\n"
+    "            print('a lineage, saveAs would create a DUPLICATE design - the')\n"
+    "            print('exact failure this guard exists to prevent.')\n"
+    "            print('Ask the user to save in the Fusion UI, or re-call with')\n"
+    "            print('force_new_lineage=True if a new document is truly wanted.')\n"
+    "after = ident()\n"
+    "print('--')\n"
+    "_show('AFTER ', after)\n"
+    "print('action: %s' % (action or 'NONE'))\n"
+    "# CONFIRMED only from the CLOUD. Fusion's flags are not proof: a save-as\n"
+    "# once returned True and cleared them without creating any cloud file.\n"
+    "if action and target is None:\n"
+    "    # Compare with the LATEST version, not the open one: with v3 of 7 open,\n"
+    "    # the cloud already 'shows a higher version' before anything is saved.\n"
+    "    bv, folder = before.get('latest'), before.get('folder')\n"
+    "    fname = before.get('file') or before['name']\n"
+    "    if bv is None or folder is None:\n"
+    "        print('*** UNCONFIRMED: the previous version could not be read, so the '\n"
+    "              'cloud cannot confirm this save. Do NOT report it as saved - ask '\n"
+    "              'the user to check the Fusion title bar. ***')\n"
+    "    else:\n"
+    "        f = _mcp_poll(lambda: _mcp_find_in_folder(folder, fname, before.get('lineage')),\n"
+    "                      lambda f: f is not None and f.latestVersionNumber > bv)\n"
+    "        cv = f.latestVersionNumber if f is not None else None\n"
+    "        if cv is not None and cv > bv:\n"
+    "            print('CONFIRMED: the cloud shows version %s -> %s' % (bv, cv))\n"
+    "        else:\n"
+    "            print('*** UNCONFIRMED: the cloud still shows version %s after %ds. '\n"
+    "                  'The upload may still be running - check list_versions() '\n"
+    "                  'shortly; do NOT report this as saved yet. ***' % (cv, POLL_S))\n"
+    "            if before.get('modified') is False:\n"
+    "                print('    Fusion reported NO unsaved changes before this call; it '\n"
+    "                      'makes no new version then, so there may be nothing to save.')\n"
+    "elif action:\n"
+    "    f = _mcp_poll(lambda: _mcp_find_in_folder(target, want_name),\n"
+    "                  lambda f: f is not None)\n"
+    "    if f is not None:\n"
+    "        print('CONFIRMED: %r is in the cloud (version %s)'\n"
+    "              % (want_name, f.latestVersionNumber))\n"
+    "    else:\n"
+    "        print('*** UNCONFIRMED: saveAs returned, but no design named %r appeared '\n"
+    "              'in the target folder within %ds. Do NOT report it as saved. ***'\n"
+    "              % (want_name, POLL_S))\n"
+    "        print('    A save-as on a document that was itself just save-as\\'d has '\n"
+    "              'failed exactly this way. Recover: export_f3d(<file>.f3d), upload '\n"
+    "              'it in the Fusion UI, open it, and close this copy without saving.')\n"
+    "if not action:\n"
+    "    print('*** NOTHING WAS SAVED. ***')\n"
+)
+
+
+@mcp.tool()
+def save_document(name: str = "", create_new: bool = False,
+                  force_new_lineage: bool = False, project_name: str = "") -> str:
+    """Save the active document and VERIFY it against the cloud. Never guesses.
+
+    Lineage readable+present -> doc.save() (a new version of the OPEN doc).
+    Readable+absent -> saveAs `name` (first save). UNREADABLE (app.data
+    broken) -> doc.save() FIRST (non-destructive) and never a silent saveAs,
+    which would duplicate an already-saved design; force_new_lineage=True
+    overrides. create_new=True always saveAs.
+
+    A new design goes to project_name, else the active project, else - when
+    Fusion's active-project lookup fails, as it can for a whole session - the
+    hub project with the most designs (the output names it). A name already
+    used in that folder is refused.
+
+    CONFIRMED only when the CLOUD shows it: the version number goes up, or a
+    design with the new name appears in the folder. It waits up to ~20 s,
+    because uploads lag the call. Otherwise UNCONFIRMED - do not report an
+    UNCONFIRMED save as done."""
+    code = ("want_name = {!r}\ncreate_new = {!r}\nforce_new = {!r}\n"
+            "WANT_PROJECT = {!r}\nPOLL_S = {!r}\nPOLL_STEP = {!r}\n").format(
+                name, create_new, force_new_lineage, project_name,
+                SAVE_POLL_S, SAVE_POLL_STEP_S)
+    return _send(code + _PROJECT_RESOLVER + _CLOUD_HELPERS + _SAVE_BODY)
+
+
+@mcp.tool()
+def list_recent_designs(limit: int = 15, project_name: str = "") -> str:
+    """List designs in a project's root folder (name :: id): project_name, else
+    the active project, else the hub project with the most designs when the
+    active-project lookup fails (the output says which). Use the id with
+    open_document to resume earlier work, or with list_versions."""
+    code = ("WANT_PROJECT = {!r}\nLIMIT = {!r}\n".format(project_name, limit)
+            + _PROJECT_RESOLVER + (
+        "try:\n"
+        "    proj, how = _mcp_project(WANT_PROJECT)\n"
+        "    print('project: ' + how)\n"
+        "    items = proj.rootFolder.dataFiles\n"
         "    lines = []\n"
-        "    n = min({lim}, items.count)\n"
-        "    for i in range(n):\n"
+        "    for i in range(min(LIMIT, items.count)):\n"
         "        f = items.item(i)\n"
         "        lines.append(f.name + '  ::  ' + f.id)\n"
-        "    print('\\n'.join(lines) if lines else 'no designs in active project root')\n"
+        "    print('\\n'.join(lines) if lines else 'no designs in that project root')\n"
         "except Exception as _e:\n"
         "    print('ERROR: ' + str(_e))\n"
-        "    print('NOTE: this build can raise InternalValidationError on ALL '\n"
-        "          'app.data access, which disables list/open/saveAs for the '\n"
-        "          'whole session. Versioning an already-open document still '\n"
-        "          'works via save_document.')\n"
-    ).format(lim=limit)
+    ))
     return _send(code, compact=False)
 
 
@@ -2367,55 +3464,103 @@ def open_document(design_id: str) -> str:
 # ==========================================================================
 # CURVED-SURFACE FEATURES (wrap / emboss / project)
 # ==========================================================================
+# Generated-code fragment: the entities a tempId names in one body, [] if none.
+# Fusion RAISES 'invalid argument tempId' for an id that is gone.
+_BY_TEMP_ID = (
+    "def _mcp_by_id(b, tid):\n"
+    "    try:\n"
+    "        return list(b.findByTempId(tid) or [])\n"
+    "    except RuntimeError:\n"
+    "        return []\n"
+)
+
+# The one solid body of `host` with this name; never a guess.
+_NAMED_BODY = (
+    "def _named(n):\n"
+    "    hit = [b for b in host.bRepBodies if b.name == n]\n"
+    "    if len(hit) != 1:\n"
+    "        raise RuntimeError('%s solid body is named %r in %s. Bodies: %s' % (\n"
+    "            'no' if not hit else 'more than one', n, host.name,\n"
+    "            ', '.join(sorted(b.name for b in host.bRepBodies))))\n"
+    "    return hit[0]\n"
+)
+
+# Generated-code fragment shared by wrap_cut and project_to_surface. Expects
+# `host`; BI < 0 means every body of the component.
+_FACE_TARGETS = _BY_TEMP_ID + (
+    "_tbodies = [host.bRepBodies.item(BI)] if BI >= 0 else list(host.bRepBodies)\n"
+    "def _mcp_faces_by_id(tid):\n"
+    "    # tempIds are unique within ONE body only, and findByTempId returns\n"
+    "    # edges and vertices too. A stale id used to be ignored silently, and\n"
+    "    # the largest curved face was cut instead.\n"
+    "    hits = []\n"
+    "    for b in _tbodies:\n"
+    "        for e in _mcp_by_id(b, tid):\n"
+    "            f = adsk.fusion.BRepFace.cast(e)\n"
+    "            if f is not None:\n"
+    "                hits.append((b.name, f))\n"
+    "    if not hits:\n"
+    "        raise RuntimeError('no face has tempId %d - tempIds change whenever the body '\n"
+    "                           'does. Re-run list_faces, or omit the id to target the '\n"
+    "                           'largest curved face.' % tid)\n"
+    "    owners = sorted(set(n for n, _f in hits))\n"
+    "    if len(owners) > 1:\n"
+    "        raise RuntimeError('tempId %d exists on %d bodies (%s) - pass body_index to '\n"
+    "                           'say which' % (tid, len(owners), ', '.join(owners)))\n"
+    "    return [f for _n, f in hits]\n"
+    "def _mcp_largest_curved():\n"
+    "    best = None\n"
+    "    for b in _tbodies:\n"
+    "        for f in b.faces:\n"
+    "            try:\n"
+    "                if 'Plane' in type(f.geometry).__name__:\n"
+    "                    continue\n"
+    "                if best is None or f.area > best.area:\n"
+    "                    best = f\n"
+    "            except Exception:\n"
+    "                pass\n"
+    "    return best\n"
+)
+
+
 @mcp.tool()
 def wrap_cut(sketch_index: int = -1, depth_mm: float = 1.0,
              face_tempids: str = "", protrude: bool = False,
-             component_name: str = "") -> str:
+             component_name: str = "", body_index: int = -1) -> str:
     """Wrap a flat sketch onto a NON-PLANAR face and cut (or emboss) to depth -
     the primitive for patterns/text/texture on curved and revolved bodies. Do
     not hand-roll it; the spline/ruled-surface/loft alternatives are unreliable.
 
     sketch_index -1 = newest sketch. OMIT face_tempids to auto-target the
-    largest curved face (recommended - tempIds die when faces split). Cuts
-    per-profile with individual volume checks and reports ok/no-op/failed. A
+    largest curved face (recommended - tempIds die when faces split); an id
+    that no longer resolves is an ERROR and nothing is cut. body_index limits
+    the search to one body (-1 = all). Cuts per-profile with individual volume
+    checks and reports ok/no-op/failed. A
     no-op profile fell outside the face's angular sector: one flat sketch wraps
     onto only ~70-100 deg, so split large patterns into sectors."""
+    try:
+        ids = [int(t) for t in face_tempids.split(",") if t.strip()]
+    except ValueError:
+        return "ERROR: face_tempids must be comma-separated integers (got {!r})".format(
+            face_tempids)
     code = (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "cn = {cn!r}\n"
+        "BI = {bi}\n"
         "host = find_component(cn)   # raises on a miss; never falls back to root\n"
+        + _FACE_TARGETS +
         "if host.sketches.count == 0:\n"
         "    print('ERROR: no sketches to wrap')\n"
         "else:\n"
         "    si = {si}\n"
         "    sk = host.sketches.item(host.sketches.count - 1 if si < 0 else si)\n"
-        "    ids = {fid!r}\n"
         "    faces = []\n"
-        "    if ids.strip():\n"
-        "        for b in host.bRepBodies:\n"
-        "            for tok in ids.split(','):\n"
-        "                tok = tok.strip()\n"
-        "                if not tok:\n"
-        "                    continue\n"
-        "                try:\n"
-        "                    f = b.findByTempId(int(tok))\n"
-        "                    if f:\n"
-        "                        faces.extend(list(f) if hasattr(f,'__iter__') else [f])\n"
-        "                except Exception:\n"
-        "                    pass\n"
+        "    for tid in {ids!r}:\n"
+        "        faces.extend(_mcp_faces_by_id(tid))\n"
         "    if not faces:\n"
         "        # auto-target: largest NON-planar face (tempIds are unstable)\n"
-        "        best = None\n"
-        "        for b in host.bRepBodies:\n"
-        "            for f in b.faces:\n"
-        "                try:\n"
-        "                    if 'Plane' in type(f.geometry).__name__:\n"
-        "                        continue\n"
-        "                    if best is None or f.area > best.area:\n"
-        "                        best = f\n"
-        "                except Exception:\n"
-        "                    pass\n"
+        "        best = _mcp_largest_curved()\n"
         "        if best is not None:\n"
         "            faces = [best]\n"
         "            print('auto-targeted largest curved face: area=%.2f mm^2' % (best.area*100))\n"
@@ -2431,7 +3576,7 @@ def wrap_cut(sketch_index: int = -1, depth_mm: float = 1.0,
         "        print('wrapping %d profile(s)...' % n)\n"
         "        for i in range(n):\n"
         "            prof = sk.profiles.item(i)\n"
-        "            _b = sum((bd.volume if bd.isValid else 0) for bd in host.bRepBodies)\n"
+        "            _b = sum(volume_of(bd) for bd in host.bRepBodies)\n"
         "            try:\n"
         "                # createInput takes EXACTLY 3 positional args:\n"
         "                # (profiles_list, faces_list, depth_ValueInput)\n"
@@ -2439,7 +3584,7 @@ def wrap_cut(sketch_index: int = -1, depth_mm: float = 1.0,
         "                    [prof], faces,\n"
         "                    adsk.core.ValueInput.createByReal(depth))\n"
         "                embosses.add(ei)\n"
-        "                _a = sum((bd.volume if bd.isValid else 0) for bd in host.bRepBodies)\n"
+        "                _a = sum(volume_of(bd) for bd in host.bRepBodies)\n"
         "                if abs(_a - _b) < 1e-9:\n"
         "                    noop += 1\n"
         "                else:\n"
@@ -2453,55 +3598,68 @@ def wrap_cut(sketch_index: int = -1, depth_mm: float = 1.0,
         "            print('NOTE: no-op profiles almost always fall OUTSIDE the '\n"
         "                  'face angular sector (~70-100 deg per flat sketch). '\n"
         "                  'Split the pattern into sectors and wrap each.')\n"
-    ).format(cn=component_name, si=sketch_index, fid=face_tempids,
+        "        if n == 0:\n"
+        "            print('ERROR: sketch %r has no closed profile to wrap' % sk.name)\n"
+        "        elif failed or not ok:\n"
+        "            print('*** WARNING: only %d of %d profile(s) changed the body. ***' % (ok, n))\n"
+    ).format(cn=component_name, si=sketch_index, ids=ids, bi=body_index,
              d=depth_mm / 10.0, pro=protrude)
     return _send(code)
 
 
 @mcp.tool()
 def project_to_surface(sketch_index: int = -1, face_tempid: int = 0,
-                       component_name: str = "") -> str:
+                       component_name: str = "", body_index: int = -1) -> str:
     """Project a sketch's curves onto a face, standalone (no cut). Useful to
     check where a pattern will actually land before committing to wrap_cut.
-    face_tempid 0 = auto-target the largest curved face."""
+    face_tempid 0 = auto-target the largest curved face; an id that no longer
+    resolves is an ERROR. body_index limits the search to one body (-1 = all).
+    The curves land in a NEW sketch, '<sketch> projected' - so afterwards pass
+    wrap_cut the pattern's own sketch_index (the output gives it), not -1."""
     code = (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "cn = {cn!r}\n"
+        "BI = {bi}\n"
         "host = find_component(cn)   # raises on a miss; never falls back to root\n"
-        "sk = host.sketches.item(host.sketches.count - 1 if {si} < 0 else {si})\n"
+        + _FACE_TARGETS +
+        "if host.sketches.count == 0:\n"
+        "    raise RuntimeError('no sketches to project')\n"
+        "si = host.sketches.count - 1 if {si} < 0 else {si}\n"
+        "sk = host.sketches.item(si)\n"
         "tid = {tid}\n"
-        "face = None\n"
-        "if tid:\n"
-        "    for b in host.bRepBodies:\n"
-        "        try:\n"
-        "            f = b.findByTempId(tid)\n"
-        "            if f:\n"
-        "                face = f[0] if hasattr(f,'__iter__') else f\n"
-        "                break\n"
-        "        except Exception:\n"
-        "            pass\n"
-        "if face is None:\n"
-        "    best = None\n"
-        "    for b in host.bRepBodies:\n"
-        "        for f in b.faces:\n"
-        "            if 'Plane' in type(f.geometry).__name__:\n"
-        "                continue\n"
-        "            if best is None or f.area > best.area:\n"
-        "                best = f\n"
-        "    face = best\n"
-        "if face is None:\n"
+        "faces = _mcp_faces_by_id(tid) if tid else [f for f in [_mcp_largest_curved()] if f]\n"
+        "if not faces:\n"
         "    print('ERROR: no target face')\n"
         "else:\n"
-        "    cnt = 0\n"
-        "    for c in sk.sketchCurves:\n"
+        "    cnt, errs = 0, []\n"
+        "    # Fusion refuses to project a sketch's curves into that same sketch.\n"
+        "    out = host.sketches.add(host.xYConstructionPlane)\n"
+        "    # The API takes a LIST of curves; one at a time shows which ones fail.\n"
+        "    # Its return value is empty even when it worked, so count what appeared.\n"
+        "    for c in list(sk.sketchCurves):\n"
+        "        had = out.sketchCurves.count\n"
         "        try:\n"
-        "            sk.projectToSurface([face], c, adsk.fusion.SurfaceProjectTypes.ClosestPointSurfaceProjectType)\n"
-        "            cnt += 1\n"
+        "            out.projectToSurface(faces, [c], adsk.fusion.SurfaceProjectTypes.ClosestPointSurfaceProjectType)\n"
+        "            if out.sketchCurves.count > had:\n"
+        "                cnt += 1\n"
+        "            else:\n"
+        "                errs.append('no curve was created')\n"
         "        except Exception as _e:\n"
-        "            pass\n"
-        "    print('projected %d curve(s) onto face (area=%.2f mm^2)' % (cnt, face.area*100))\n"
-    ).format(cn=component_name, si=sketch_index, tid=face_tempid)
+        "            errs.append(str(_e)[:100])\n"
+        "    if cnt:\n"
+        "        out.name = sk.name + ' projected'\n"
+        "    else:\n"
+        "        out.deleteMe()\n"
+        "    print('projected %d curve(s) onto face (area=%.2f mm^2)'\n"
+        "          % (cnt, sum(f.area for f in faces) * 100))\n"
+        "    if cnt:\n"
+        "        print('they are in the new sketch %r; the pattern %r is still sketch_index=%d'\n"
+        "              % (out.name, sk.name, si))\n"
+        "    if errs or not cnt:\n"
+        "        print('*** WARNING: %d curve(s) were NOT projected%s ***'\n"
+        "              % (len(errs), ': ' + errs[0] if errs else ' - the sketch has none'))\n"
+    ).format(cn=component_name, si=sketch_index, tid=face_tempid, bi=body_index)
     return _send(code)
 
 
@@ -2540,10 +3698,12 @@ def construction_plane_offset(offset_mm: float, base: str = "xy",
 @mcp.tool()
 def construction_plane_tangent(angle_deg: float = 0.0, body_index: int = 0,
                                component_name: str = "") -> str:
-    """Create a construction plane TANGENT to the largest cylindrical/curved
-    face at a given angle around its axis. This is the reliable way to place
-    sketches for multi-sector wraps (0/90/180/270 deg) on revolved bodies.
-    Echoes world position so unit/orientation slips surface immediately.
+    """Create a construction plane TANGENT to the largest curved face of any
+    kind (cylinder, cone, loft, ...) at a given angle around its axis, and name
+    the face it used. This is the reliable way to place sketches for
+    multi-sector wraps (0/90/180/270 deg) on revolved and lofted bodies.
+    Angle 0 is +X (+Y for a cylinder lying along X), counter-clockwise about
+    the axis. Echoes world position so unit/orientation slips surface immediately.
     The plane is built from a sketch point, so each call leaves one hidden
     reference sketch named mcp_tangent_ref_<angle>deg - the plane depends on
     it, so do not delete it."""
@@ -2556,27 +3716,72 @@ def construction_plane_tangent(angle_deg: float = 0.0, body_index: int = 0,
         "body = host.bRepBodies.item({bi})\n"
         "best = None\n"
         "for f in body.faces:\n"
-        "    if 'Cylinder' in type(f.geometry).__name__:\n"
+        "    # any curved face: cylinders used to win at ANY size, so a vase with a\n"
+        "    # 1 mm drain hole got its plane inside the hole\n"
+        "    if 'Plane' not in type(f.geometry).__name__:\n"
         "        if best is None or f.area > best.area:\n"
         "            best = f\n"
         "if best is None:\n"
-        "    for f in body.faces:\n"
-        "        if 'Plane' not in type(f.geometry).__name__:\n"
-        "            if best is None or f.area > best.area:\n"
-        "                best = f\n"
-        "if best is None:\n"
         "    print('ERROR: no curved face found')\n"
         "else:\n"
-        "    bb = body.boundingBox\n"
-        "    cx = (bb.minPoint.x + bb.maxPoint.x) / 2.0\n"
-        "    cy = (bb.minPoint.y + bb.maxPoint.y) / 2.0\n"
-        "    cz = (bb.minPoint.z + bb.maxPoint.z) / 2.0\n"
-        "    r = max(bb.maxPoint.x - cx, bb.maxPoint.y - cy)\n"
         "    th = math.radians({ang})\n"
-        "    px = cx + r * math.cos(th)\n"
-        "    py = cy + r * math.sin(th)\n"
+        "    if 'Cylinder' in type(best.geometry).__name__:\n"
+        "        # Go around the cylinder's OWN axis. The body's centre and +Z are\n"
+        "        # only the same thing when the cylinder is upright and centred: a\n"
+        "        # boss on a plate, or a lying tube, got a plane somewhere else.\n"
+        "        g0 = best.geometry\n"
+        "        a = (g0.axis.x, g0.axis.y, g0.axis.z)\n"
+        "        _n = math.sqrt(sum(c * c for c in a)) or 1.0\n"
+        "        _s = 1.0 if max(a, key=abs) > 0 else -1.0     # always about the + axis\n"
+        "        a = tuple(c * _s / _n for c in a)\n"
+        "        ref = (0.0, 1.0, 0.0) if abs(a[0]) > 0.9 else (1.0, 0.0, 0.0)\n"
+        "        _d = sum(p * q for p, q in zip(ref, a))\n"
+        "        u = tuple(p - _d * q for p, q in zip(ref, a))\n"
+        "        _n = math.sqrt(sum(c * c for c in u))\n"
+        "        u = tuple(c / _n for c in u)\n"
+        "        v = (a[1]*u[2] - a[2]*u[1], a[2]*u[0] - a[0]*u[2], a[0]*u[1] - a[1]*u[0])\n"
+        "        # the point of the axis level with the middle of the face\n"
+        "        fb, o = best.boundingBox, g0.origin\n"
+        "        o = (o.x, o.y, o.z)\n"
+        "        mid = ((fb.minPoint.x + fb.maxPoint.x) / 2.0, (fb.minPoint.y + fb.maxPoint.y) / 2.0,\n"
+        "               (fb.minPoint.z + fb.maxPoint.z) / 2.0)\n"
+        "        t = sum((m - p) * q for m, p, q in zip(mid, o, a))\n"
+        "        cx, cy, cz = (p + t * q for p, q in zip(o, a))\n"
+        "        r = g0.radius\n"
+        "        px, py, pz = (c + r * (math.cos(th) * p + math.sin(th) * q)\n"
+        "                      for c, p, q in zip((cx, cy, cz), u, v))\n"
+        "    else:\n"
+        "        # Any other shape: shoot a level ray from the vertical axis and use the\n"
+        "        # point where it leaves the wall. A guessed point beside the wall gives\n"
+        "        # a plane that is tilted and at another angle.\n"
+        "        def _mid(b):\n"
+        "            return [(getattr(b.minPoint, q) + getattr(b.maxPoint, q)) / 2.0 for q in 'xyz']\n"
+        "        def _wall(c, a):\n"
+        "            pts = adsk.core.ObjectCollection.create()\n"
+        "            hit = host.findBRepUsingRay(\n"
+        "                adsk.core.Point3D.create(*c), adsk.core.Vector3D.create(math.cos(a), math.sin(a), 0),\n"
+        "                adsk.fusion.BRepEntityTypes.BRepFaceEntityType, -1.0, False, pts)\n"
+        "            return [(math.hypot(pts.item(i).x - c[0], pts.item(i).y - c[1]), hit.item(i), pts.item(i))\n"
+        "                    for i in range(hit.count) if hit.item(i).body == body\n"
+        "                    and 'Plane' not in type(hit.item(i).geometry).__name__]\n"
+        "        def _own(c, a):\n"
+        "            return [h for h in _wall(c, a) if h[1] == best]\n"
+        "        c = _mid(best.boundingBox)\n"
+        "        if not all(_own(c, th + k * math.pi / 2.0) for k in range(4)):\n"
+        "            # the face goes only part of the way round, so its own middle is\n"
+        "            # not the axis - use the body's\n"
+        "            c = _mid(body.boundingBox)[:2] + c[2:]\n"
+        "        hits = _own(c, th) or _wall(c, th)      # a wall may be several faces\n"
+        "        if not hits:\n"
+        "            raise RuntimeError('no curved face at %.1f deg around (%.2f, %.2f) mm, at '\n"
+        "                               'z = %.2f mm - nothing was created'\n"
+        "                               % ({ang}, c[0]*10, c[1]*10, c[2]*10))\n"
+        "        _far, best, _p = max(hits, key=lambda h: h[0])\n"
+        "        px, py, pz = _p.x, _p.y, _p.z\n"
+        "    print('using the %s face, area %.1f mm^2 (face %s)' % (\n"
+        "        type(best.geometry).__name__, best.area * 100.0, best.tempId))\n"
         "    sk3 = host.sketches.add(host.xYConstructionPlane)\n"
-        "    pt = sk3.sketchPoints.add(adsk.core.Point3D.create(px, py, cz))\n"
+        "    pt = sk3.sketchPoints.add(adsk.core.Point3D.create(px, py, pz))\n"
         "    # The plane is defined BY this sketch point, so the sketch must stay\n"
         "    # (deleting it breaks the plane). Name and hide it so it reads as a\n"
         "    # deliberate reference rather than stray geometry.\n"
@@ -2653,7 +3858,6 @@ def cut_prisms(prisms: str, body_index: int = 0, component_name: str = "") -> st
 
     Reports volume delta and warns on a no-op.
     """
-    import json as _json
     try:
         items = _json.loads(prisms)
         if not isinstance(items, list) or not items:
@@ -2669,6 +3873,8 @@ def cut_prisms(prisms: str, body_index: int = 0, component_name: str = "") -> st
                             float(p["d"]) / 10.0, float(p["h"]) / 10.0))
         except Exception as e:
             return "ERROR: bad prism entry {!r}: {}".format(p, e)
+        if min(cutters[-1][3:]) <= 0:
+            return "ERROR: bad prism entry {!r}: w, d and h must be > 0".format(p)
 
     code = (
         "design = _require_design()\n"
@@ -2676,9 +3882,13 @@ def cut_prisms(prisms: str, body_index: int = 0, component_name: str = "") -> st
         "cn = {cn!r}\n"
         "host = find_component(cn)   # raises on a miss; never falls back to root\n"
         "body = host.bRepBodies.item({bi})\n"
-        "_before = body.volume if body.isValid else 0\n"
+        "def _vol():\n"
+        "    # every body of the component: a cut can split the target in two\n"
+        "    return sum(volume_of(b) for b in host.bRepBodies)\n"
+        "_before = _vol()\n"
         "CUTTERS = {cut!r}\n"
-        "tbm = adsk.fusion.TemporaryBRepManager.get()\n"
+        "# not named tbm: that is an injected helper, and ops in one batch share names\n"
+        "_tmgr = adsk.fusion.TemporaryBRepManager.get()\n"
         "tool = None\n"
         "made = 0\n"
         "for (x, y, z, w, d, h) in CUTTERS:\n"
@@ -2688,45 +3898,45 @@ def cut_prisms(prisms: str, body_index: int = 0, component_name: str = "") -> st
         "            adsk.core.Vector3D.create(1, 0, 0),\n"
         "            adsk.core.Vector3D.create(0, 1, 0),\n"
         "            w, d, h)\n"
-        "        blk = tbm.createBox(obb)\n"
+        "        blk = _tmgr.createBox(obb)\n"
         "        if tool is None:\n"
         "            tool = blk\n"
         "        else:\n"
-        "            tbm.booleanOperation(tool, blk,\n"
+        "            _tmgr.booleanOperation(tool, blk,\n"
         "                adsk.fusion.BooleanTypes.UnionBooleanType)\n"
         "        made += 1\n"
         "    except Exception as _e:\n"
-        "        print('  cutter failed: ' + str(_e)[:80])\n"
+        "        print('*** WARNING: cutter at (%.2f, %.2f, %.2f) mm was SKIPPED: %s ***'\n"
+        "              % (x*10, y*10, z*10, str(_e)[:80]))\n"
         "if tool is None:\n"
         "    print('ERROR: no cutter bodies built')\n"
         "else:\n"
-        "    print('built %d cutter prism(s) as one temp tool body' % made)\n"
+        "    print('built %d of %d cutter prism(s) as one temp tool body' % (made, len(CUTTERS)))\n"
         "    bf = host.features.baseFeatures.add()\n"
         "    bf.startEdit()\n"
-        "    tool_body = host.bRepBodies.add(tool, bf)\n"
-        "    _tname = tool_body.name\n"
+        "    host.bRepBodies.add(tool, bf)\n"
         "    bf.finishEdit()\n"
-        "    # The handle from bRepBodies.add() is STALE after finishEdit():\n"
-        "    # reusing it raises ALL_TOOL_BODY_REFERENCE_LOST. Re-fetch by name.\n"
-        "    tool_body = None\n"
-        "    for _b in host.bRepBodies:\n"
-        "        if _b.name == _tname:\n"
-        "            tool_body = _b\n"
-        "            break\n"
-        "    if tool_body is None:\n"
-        "        print('ERROR: could not re-fetch tool body %r after finishEdit'\n"
-        "              % _tname)\n"
-        "        raise RuntimeError('tool body reference lost')\n"
+        "    # bRepBodies.add() returns the SOURCE body, which exists only while the\n"
+        "    # base feature is being edited; finishing makes a copy with a name of its\n"
+        "    # own. Looking the source's name up afterwards found the target itself\n"
+        "    # (both 'Body1') or an unrelated body. bf.bodies is the real result.\n"
+        "    if bf.bodies.count != 1:\n"
+        "        bf.deleteMe()\n"
+        "        raise RuntimeError('the cutters did not become one tool body - '\n"
+        "                           'nothing was cut')\n"
+        "    tool_body = bf.bodies.item(0)\n"
         "    combines = host.features.combineFeatures\n"
         "    tools_col = adsk.core.ObjectCollection.create()\n"
         "    tools_col.add(tool_body)\n"
         "    ci = combines.createInput(body, tools_col)\n"
         "    ci.operation = adsk.fusion.FeatureOperations.CutFeatureOperation\n"
         "    ci.isKeepToolBodies = False\n"
-        "    combines.add(ci)\n"
-        "    _b2 = host.bRepBodies.item({bi})\n"
-        "    _after = _b2.volume if _b2.isValid else 0\n"
-        "    _delta = _after - _before\n"
+        "    try:\n"
+        "        combines.add(ci)\n"
+        "    except Exception:\n"
+        "        bf.deleteMe()     # do not leave the tool behind as a stray solid\n"
+        "        raise\n"
+        "    _delta = _vol() - _before\n"
         "    print('cut_prisms done | volume delta: %+.4f cm^3 (%+.1f mm^3)'\n"
         "          % (_delta, _delta * 1000.0))\n"
         "    if abs(_delta) < 1e-9:\n"
@@ -2754,10 +3964,13 @@ _ASM_HINTS = {
         "the radius exceeds the available face width. Step the radius down.",
     "ASM_BL_UNFIN_SHEET":
         "the blend left an unfinished sheet - the surrounding faces cannot heal. "
-        "Try tangent chaining, or fillet a shorter sub-chain.",
+        "Try tangent chaining, or fillet a shorter sub-chain. Where two tubes "
+        "fork, the crotch is usually too tight: let the branch leave at 50-60 "
+        "degrees (fusion_help('organic')).",
     "ALL_TOOL_BODY_REFERENCE_LOST":
         "a body handle went stale (typical after BaseFeature.finishEdit). "
-        "Re-fetch the body from root.bRepBodies by name before reusing it.",
+        "Take the finished body from baseFeature.bodies.item(0) - not by name: the "
+        "body gets a different name when the edit finishes.",
     "ASM_ABL_NO_GEOM_EF":
         "no blend geometry exists for this edge/face combination - the radius "
         "exceeds what the adjacent face can absorb. Step the radius down, or "
@@ -2784,6 +3997,10 @@ _ASM_HINTS = {
         "the result would self-intersect. For a SWEEP this is usually the PATH, "
         "not the profile: the path's minimum curvature radius is smaller than "
         "the tube radius. Check with sweep_tube_check(), which reports curvature.",
+    "ASM_DR_ANGLE_OR":
+        "the taper is too steep for the profile. On a SWEEP it also appears when the "
+        "path is a spline through points in a straight line: use a line instead "
+        "(tapered_tube does).",
     "FILLET_NO_EDGE_FOUND":
         "the edge selection resolved to nothing - typically stale tempIds after "
         "an operation split faces. Re-query with list_edges / select_edges.",
@@ -2814,34 +4031,81 @@ def explain_fillet_error(message: str) -> str:
 @mcp.tool()
 def fillet_edges_smart(radius_mm: float, body_index: int = 0,
                        which: str = "all", min_radius_mm: float = 0.2,
-                       edge_tempids: str = "", component_name: str = "") -> str:
+                       edge_tempids: str = "", component_name: str = "",
+                       body_name: str = "", pick_json: str = "") -> str:
     """Fillet that searches for a working configuration AND verifies the result.
 
-    Pass `edge_tempids` (from select_edges/list_edges) for real selection;
-    `which` (all/vertical/top) is a crude fallback. Tries tangent-chain on/off
+    Say which edges with `pick_json`: the criteria of select_edges as an object,
+    e.g. '{"corner": "outside", "face_pair": "z|curved", "expect": 4}'. If another
+    number of edges matches, nothing is filleted. Or pass `edge_tempids` from
+    select_edges; `which` (all/vertical/top) is a crude fallback. Tries tangent-chain on/off
     across descending radii, and after each success checks volume (delta vs
-    ~0.1*r^2*L) AND topology (faces consumed smaller than 4r^2 - an over-large
+    0.215*r^2*L, a 90-degree edge) AND topology (faces consumed smaller than 4r^2 - an over-large
     radius eats narrow features while volume still looks fine). Overshoots roll
     back. Zero delta at every radius = the surfaces already meet tangentially
-    and need no fillet, reported as a result not a failure.
+    and need no fillet, reported as a result not a failure, and nothing is
+    left in the timeline. An edge_tempid that no longer resolves is an ERROR
+    and nothing is filleted.
 
-    component_name: the component that owns the body (empty = root) - pass
-    the same one you gave select_edges, or its tempIds will not resolve."""
+    body_name is safer than body_index. component_name: the component that owns
+    the body (empty = root) - pass the same one you gave select_edges, or its
+    tempIds will not resolve."""
+    want = None
+    if pick_json:
+        if edge_tempids:
+            return "ERROR: give pick_json or edge_tempids, not both"
+        try:
+            want = _json.loads(pick_json)
+            if not isinstance(want, dict):
+                raise ValueError("it must be an object, e.g. {\"corner\": \"outside\"}")
+            want = _edge_criteria(want)
+            if not want:
+                raise ValueError("it names no criteria")
+        except ValueError as e:
+            return "ERROR: pick_json: {}".format(e)
     if not edge_tempids and which not in ("all", "vertical", "top"):
         return "ERROR: which must be 'all', 'vertical' or 'top' (got {!r})".format(which)
-    R0 = radius_mm / 10.0
-    RMIN = min_radius_mm / 10.0
+    if not (radius_mm > 0 and min_radius_mm > 0):
+        # halving towards a floor of 0 never ended, hanging Fusion
+        return "ERROR: radius_mm and min_radius_mm must be > 0"
+    # Halve down to the floor and finish ON it. Asking for less than the floor
+    # used to try nothing at all and report NO WORKING CONFIGURATION.
+    floor = min(min_radius_mm, radius_mm)
+    radii = []
+    r = radius_mm
+    while r > floor:
+        radii.append(r / 10.0)
+        r /= 2.0
+    radii.append(floor / 10.0)
     code = (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "host = find_component({cn!r})\n"
-        "body = host.bRepBodies.item({bi})\n"
+        "BI = {bi}\n"
+        + (_NAMED_BODY.replace("{", "{{").replace("}", "}}") + (
+            "_nb = _named({bn!r})\n"
+            "BI = [b == _nb for b in host.bRepBodies].index(True)\n") if body_name else "") +
+        "body = host.bRepBodies.item(BI)\n"
         "maxz = body.boundingBox.maxPoint.z\n"
         "IDS = [int(t) for t in {ids!r}.replace(' ','').split(',') if t]\n"
+        + ((_PICK_EDGES.replace("{", "{{").replace("}", "}}") +
+            "IDS = [e.tempId for e, _t in _mcp_pick(body, {want!r})]\n"
+            "if not IDS:\n"
+            "    raise RuntimeError('no edge matches - nothing was filleted')\n") if want else "")
+        + _BY_TEMP_ID +
+        "unresolved = []\n"
+        "for tid in IDS:\n"
+        "    # only edges count: findByTempId returns faces and vertices too\n"
+        "    if not any(hasattr(x, 'startVertex') for x in _mcp_by_id(body, tid)):\n"
+        "        unresolved.append(tid)\n"
+        "if unresolved:\n"
+        "    raise RuntimeError('edge_tempids %s are not edges of %s - nothing was filleted. '\n"
+        "                       'tempIds change whenever the body does: re-run select_edges.'\n"
+        "                       % (unresolved, body.name))\n"
         "def pick_edges():\n"
         "    col = adsk.core.ObjectCollection.create()\n"
         "    L = 0.0\n"
-        "    b = host.bRepBodies.item({bi})\n"
+        "    b = host.bRepBodies.item(BI)\n"
         "    if IDS:\n"
         "        for tid in IDS:\n"
         "            try:\n"
@@ -2870,31 +4134,37 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "        except Exception:\n"
         "            pass\n"
         "    return col, L\n"
+        "# A face the fillet merely TRIMS gets a new tempId, so ids cannot tell\n"
+        "# whether it was consumed: sound fillets on small parts were rejected\n"
+        "# (seen live). Its entity token still resolves, unless it is gone.\n"
+        "def still_there(token):\n"
+        "    try:\n"
+        "        return any(x.isValid for x in design.findEntityByToken(token))\n"
+        "    except Exception:\n"
+        "        return False\n"
         "def face_map():\n"
         "    m = {{}}\n"
         "    try:\n"
-        "        b = host.bRepBodies.item({bi})\n"
+        "        b = host.bRepBodies.item(BI)\n"
         "        for f in b.faces:\n"
         "            try:\n"
-        "                m[f.tempId] = f.area * 100.0\n"
+        "                m[f.entityToken] = f.area * 100.0\n"
         "            except Exception:\n"
         "                pass\n"
         "    except Exception:\n"
         "        pass\n"
         "    return m\n"
-        "r = {R0}\n"
-        "rmin = {RMIN}\n"
+        "RADII = {radii!r}     # cm, largest first\n"
+        "log = []       # printed at the end, once it is known what came of it\n"
         "attempt = 0\n"
         "solved = None\n"
         "zero_delta_seen = 0\n"
-        "while r >= rmin and solved is None:\n"
+        "no_edges = pick_edges()[0].count == 0\n"
+        "for r in ([] if no_edges else RADII):\n"
         "    for chain in (True, False):\n"
         "        attempt += 1\n"
         "        edges, Lmm = pick_edges()\n"
-        "        if edges.count == 0:\n"
-        "            print('no edges selected (tempids=%s which=%s)' % (IDS, {w!r}))\n"
-        "            break\n"
-        "        vol_before = sum((b.volume if b.isValid else 0)\n"
+        "        vol_before = sum(volume_of(b)\n"
         "                         for b in host.bRepBodies)\n"
         "        faces_before = face_map()\n"
         "        marker = design.timeline.markerPosition\n"
@@ -2905,39 +4175,41 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "            inp.addConstantRadiusEdgeSet(\n"
         "                edges, adsk.core.ValueInput.createByReal(r), chain)\n"
         "            fil.add(inp)\n"
-        "            vol_after = sum((b.volume if b.isValid else 0)\n"
+        "            vol_after = sum(volume_of(b)\n"
         "                            for b in host.bRepBodies)\n"
         "            delta_mm3 = abs(vol_after - vol_before) * 1000.0\n"
-        "            exp_mm3 = 0.1 * ((r*10.0) ** 2) * Lmm\n"
-        "            faces_after = face_map()\n"
-        "            gone = [(tid, a) for tid, a in faces_before.items()\n"
-        "                    if tid not in faces_after]\n"
+        "            exp_mm3 = 0.215 * ((r*10.0) ** 2) * Lmm\n"
+        "            gone = [(tok, a) for tok, a in faces_before.items()\n"
+        "                    if not still_there(tok)]\n"
         "            thresh = 4.0 * (r*10.0) ** 2\n"
-        "            eaten = [(tid, a) for tid, a in gone if a < thresh]\n"
-        "            vol_sane = not (exp_mm3 > 0 and delta_mm3 > 10.0 * exp_mm3)\n"
+        "            eaten = [(tok, a) for tok, a in gone if a < thresh]\n"
+        "            vol_sane = not (exp_mm3 > 0 and delta_mm3 > 5.0 * exp_mm3)\n"
+        "            zero = delta_mm3 < 1e-6\n"
         "            topo_sane = (len(eaten) == 0)\n"
-        "            print('attempt %d: r=%.2fmm chain=%s -> SUCCESS, delta %.2f mm^3 '\n"
-        "                  '(expect <= ~%.2f), %d face(s) removed'\n"
+        "            log.append('attempt %d: r=%.2fmm chain=%s -> SUCCESS, delta %.2f mm^3 '\n"
+        "                  '(expect ~%.2f), %d face(s) removed'\n"
         "                  % (attempt, r*10, chain, delta_mm3, exp_mm3, len(gone)))\n"
         "            if not vol_sane:\n"
-        "                print('  *** VOLUME OVERSHOOT %.1fx - blend propagated '\n"
+        "                log.append('  *** VOLUME OVERSHOOT %.1fx - blend propagated '\n"
         "                      'beyond the selection ***' % (delta_mm3/exp_mm3))\n"
         "            if not topo_sane:\n"
-        "                print('  *** CONSUMED %d small face(s) (areas %s mm^2, all '\n"
+        "                log.append('  *** CONSUMED %d small face(s) (areas %s mm^2, all '\n"
         "                      '< 4r^2=%.2f) - radius too big for the feature it '\n"
         "                      'landed on; it rounded that feature AWAY even though '\n"
         "                      'the volume delta looked fine ***'\n"
         "                      % (len(eaten),\n"
         "                         ', '.join('%.3f' % a for _t, a in eaten[:6]), thresh))\n"
-        "            if delta_mm3 < 1e-6:\n"
+        "            if zero:\n"
         "                zero_delta_seen += 1\n"
-        "                print('  NOTE: ZERO volume change is a RESULT, not a '\n"
+        "                log.append('  NOTE: ZERO volume change is a RESULT, not a '\n"
         "                      'failure - these surfaces already meet tangentially '\n"
         "                      'and need no fillet.')\n"
-        "            if vol_sane and topo_sane:\n"
+        "            # a zero-delta fillet used to count as solved: RESOLVED was\n"
+        "            # printed and a feature that does nothing stayed behind\n"
+        "            if vol_sane and topo_sane and not zero:\n"
         "                solved = (r*10, chain, delta_mm3)\n"
         "                break\n"
-        "            print('  rolling back')\n"
+        "            log.append('  rolling back')\n"
         "            cur = design.timeline.markerPosition\n"
         "            for i in range(cur - 1, marker - 1, -1):\n"
         "                try:\n"
@@ -2945,88 +4217,236 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "                except Exception:\n"
         "                    pass\n"
         "        except Exception as _e:\n"
-        "            print('attempt %d: r=%.2fmm chain=%s -> FAILED: %s'\n"
+        "            log.append('attempt %d: r=%.2fmm chain=%s -> FAILED: %s'\n"
         "                  % (attempt, r*10, chain, str(_e)[:100]))\n"
-        "    if solved is None:\n"
-        "        r = r / 2.0\n"
-        "if solved:\n"
+        "    if solved:\n"
+        "        break\n"
+        "for line in log:\n"
+        "    # a radius that did not fit is no failure once a smaller one did, and a\n"
+        "    # batch stops at the first line that says so\n"
+        "    print(line.replace('*** ', '').replace(' ***', '').replace('FAILED', 'did not build')\n"
+        "          if solved else line)\n"
+        "if no_edges:\n"
+        "    print('ERROR: no edges selected (tempids=%s which=%s) - nothing was filleted'\n"
+        "          % (IDS, {w!r}))\n"
+        "elif solved:\n"
         "    print('RESOLVED: radius=%.2fmm tangent_chain=%s (volume delta %.2f mm^3)'\n"
         "          % solved)\n"
         "elif zero_delta_seen:\n"
-        "    print('ALREADY TANGENT: every attempt produced zero volume change. '\n"
+        "    print('ALREADY TANGENT: every fillet that built changed no volume. '\n"
         "          'These surfaces already meet smoothly - no fillet is needed.')\n"
         "else:\n"
-        "    print('NO WORKING CONFIGURATION down to %.2fmm.' % ({RMIN}*10))\n"
+        "    print('NO WORKING CONFIGURATION down to %.2fmm.' % (RADII[-1]*10))\n"
         "    print('Next: narrow the selection with select_edges (face_pair / z '\n"
         "          'range / min_len), run fillet_preview to spot faces smaller than '\n"
         "          '4r^2, or pass the raw error to explain_fillet_error.')\n"
-    ).format(bi=body_index, w=which, R0=R0, RMIN=RMIN, ids=edge_tempids,
+    ).format(bi=body_index, w=which, radii=radii, ids=edge_tempids, bn=body_name, want=want,
              cn=component_name)
     return _send(code)
+
+
+_SURFACES = ("plane", "cylinder", "cone", "sphere", "torus", "nurbssurface",
+             "ellipticalcylinder", "ellipticalcone")
+_PICK_RANGES = ("x_min_mm", "x_max_mm", "y_min_mm", "y_max_mm", "z_min_mm", "z_max_mm",
+                "min_len_mm", "max_len_mm")
+_PICK_KEYS = _PICK_RANGES + ("face_pair", "corner", "direction", "touching", "gap_mm",
+                             "near_mm", "expect")
+
+
+def _edge_criteria(given: dict) -> dict:
+    """Check what select_edges and fillet_edges_smart(pick_json) were asked for.
+    Raises ValueError with a message for the caller. Returns only what was set."""
+    odd = sorted(set(given) - set(_PICK_KEYS))
+    if odd:
+        raise ValueError("unknown edge criteria {}; use {}".format(odd, ", ".join(_PICK_KEYS)))
+    want = {k: v for k, v in given.items() if v is not None and v != ""}
+    for k in _PICK_RANGES + ("gap_mm",):
+        if k in want:
+            want[k] = _finite(want[k])
+    if "face_pair" in want:
+        toks = [w.strip().lower() for w in str(want["face_pair"]).split("|")]
+        for w in toks:
+            if w not in ("flat", "curved") and w.lstrip("+-") not in ("x", "y", "z") and (
+                    not w or not any(w in s for s in _SURFACES)):
+                raise ValueError(
+                    "face_pair {!r}: a face is 'flat', 'curved', a direction such as 'z' or '-z' "
+                    "(a flat face looking that way), or one of {}".format(w, ", ".join(_SURFACES)))
+        if len(toks) > 2:
+            raise ValueError("face_pair takes one or two faces, e.g. 'z|curved'")
+        want["face_pair"] = toks
+    if want.get("corner", "inside") not in ("inside", "outside", "smooth"):
+        raise ValueError("corner must be 'inside', 'outside' or 'smooth'")
+    if want.get("direction", "x") not in ("x", "y", "z"):
+        raise ValueError("direction must be 'x', 'y' or 'z'")
+    if "near_mm" in want:
+        v = want["near_mm"]
+        try:
+            want["near_mm"] = _vec([float(c) for c in v.split(",")] if isinstance(v, str) else v,
+                                   3, "near_mm")
+        except ValueError:
+            raise ValueError("near_mm must be 'x,y,z' in mm (got {!r})".format(v))
+    if "expect" in want and (isinstance(want["expect"], bool) or not isinstance(want["expect"], int)
+                             or want["expect"] < 1):
+        raise ValueError("expect must be a whole number of edges, 1 or more")
+    if "gap_mm" in want and "touching" not in want:
+        raise ValueError("gap_mm belongs to touching")
+    return want
+
+
+# _mcp_pick(body, criteria) -> [(edge, description)], longest first (or nearest
+# first). Raises when `expect` is given and another number of edges matches:
+# picking 9 edges where 6 were meant used to go unnoticed until the fillet was in.
+_PICK_EDGES = _EDGE_MID + (
+    "import math\n"
+    "def _mcp_corner(e, at):\n"
+    "    # 'outside', 'inside' or 'smooth'. Fusion's convexEdges counts smooth\n"
+    "    # edges as convex, so the angle between the faces is measured here.\n"
+    "    if e.coEdges.count != 2:\n"
+    "        return ''\n"
+    "    p = adsk.core.Point3D.create(*at)\n"
+    "    t = e.evaluator.getTangent(e.evaluator.getParameterAtPoint(p)[1])[1]\n"
+    "    a, b = e.coEdges.item(0), e.coEdges.item(1)\n"
+    "    n = a.loop.face.evaluator.getNormalAtPoint(p)[1]\n"
+    "    m = b.loop.face.evaluator.getNormalAtPoint(p)[1]\n"
+    "    if n.dotProduct(m) > math.cos(math.radians(3.0)):\n"
+    "        return 'smooth'\n"
+    "    s = n.crossProduct(t).dotProduct(m) * (-1 if a.isOpposedToEdge else 1)\n"
+    "    return 'inside' if s > 0 else 'outside'\n"
+    "def _mcp_on_curve(e):\n"
+    "    # the middle of the edge itself; _mcp_edge_mid gives a closed edge's centre\n"
+    "    ev = e.evaluator\n"
+    "    _ok, a, b = ev.getParameterExtents()\n"
+    "    return ev.getPointAtParameter((a + b) / 2.0)[1].asArray()\n"
+    "def _mcp_face_is(f, w):\n"
+    "    kind = type(f.geometry).__name__.lower()\n"
+    "    if w in ('flat', 'curved'):\n"
+    "        return (kind == 'plane') == (w == 'flat')\n"
+    "    if w[-1] in 'xyz' and w.lstrip('+-') in ('x', 'y', 'z'):\n"
+    "        if kind != 'plane':\n"
+    "            return False\n"
+    "        d = f.evaluator.getNormalAtPoint(f.pointOnFace)[1].asArray()['xyz'.index(w[-1])]\n"
+    "        return (abs(d) if len(w) == 1 else d if w[0] == '+' else -d) > 0.9999\n"
+    "    return w in kind\n"
+    "def _mcp_pick(body, C):\n"
+    "    other = None\n"
+    "    if 'touching' in C:\n"
+    "        other = [b for b in host.bRepBodies if b.name == C['touching']]\n"
+    "        if len(other) != 1 or other[0].name == body.name:\n"
+    "            raise RuntimeError('touching: %d other bodies are named %r. Bodies: %s' % (\n"
+    "                0 if len(other) == 1 else len(other), C['touching'],\n"
+    "                ', '.join(sorted(b.name for b in host.bRepBodies))))\n"
+    "        other = other[0]\n"
+    "    gap = C.get('gap_mm', 0.1) / 10.0\n"
+    "    measure = lambda p, q: app.measureManager.measureMinimumDistance(p, q)\n"
+    "    hits, kinds, skipped = [], {}, 0\n"
+    "    for e in body.edges:\n"
+    "        try:\n"
+    "            if e.faces.count < 2 or e.length * 10 < 1e-4:\n"
+    "                skipped += 1\n"
+    "                continue\n"
+    "            L, mid = e.length * 10.0, [v * 10.0 for v in _mcp_edge_mid(e)]\n"
+    "            f, g = e.faces.item(0), e.faces.item(1)\n"
+    "            pair = '|'.join(sorted(type(q.geometry).__name__ for q in (f, g)))\n"
+    "            try:\n"
+    "                corner = _mcp_corner(e, _mcp_on_curve(e))\n"
+    "            except Exception:\n"
+    "                corner = ''\n"
+    "        except Exception:\n"
+    "            skipped += 1\n"
+    "            continue\n"
+    "        kinds[(corner or 'unknown', pair)] = kinds.get((corner or 'unknown', pair), 0) + 1\n"
+    "        w = C.get('face_pair')\n"
+    "        if w and not (any(_mcp_face_is(q, w[0]) for q in (f, g)) if len(w) == 1 else\n"
+    "                      (_mcp_face_is(f, w[0]) and _mcp_face_is(g, w[1])) or\n"
+    "                      (_mcp_face_is(f, w[1]) and _mcp_face_is(g, w[0]))):\n"
+    "            continue\n"
+    "        if C.get('corner', corner) != corner:\n"
+    "            continue\n"
+    "        if any(v < C.get(k + '_min_mm', v) or v > C.get(k + '_max_mm', v)\n"
+    "               for k, v in zip('xyz', mid)):\n"
+    "            continue\n"
+    "        if L < C.get('min_len_mm', L) or L > C.get('max_len_mm', L):\n"
+    "            continue\n"
+    "        if 'direction' in C:\n"
+    "            if type(e.geometry).__name__ != 'Line3D':\n"
+    "                continue\n"
+    "            _ok, a, b = e.evaluator.getEndPoints()\n"
+    "            i = 'xyz'.index(C['direction'])\n"
+    "            if abs(a.asArray()[i] - b.asArray()[i]) * 10.0 < L * 0.9999:\n"
+    "                continue\n"
+    "        if other is not None:\n"
+    "            # along its whole length, not just where it ends\n"
+    "            ev = e.evaluator\n"
+    "            _ok, a, b = ev.getParameterExtents()\n"
+    "            if any(measure(ev.getPointAtParameter(a + (b - a) * q)[1], other).value > gap\n"
+    "                   for q in (0.5, 0.03, 0.97, 0.25, 0.75)):\n"
+    "                continue\n"
+    "        hits.append([-L, e, 'tempId=%d len=%.2fmm mid=(%.2f, %.2f, %.2f) %s  %s' % (\n"
+    "            (e.tempId, L) + tuple(mid) + (corner, pair))])\n"
+    "    n = C.get('expect')\n"
+    "    if 'near_mm' in C:\n"
+    "        p = adsk.core.Point3D.create(*[v / 10.0 for v in C['near_mm']])\n"
+    "        for h in hits:\n"
+    "            h[0] = measure(p, h[1]).value\n"
+    "            h[2] += '  %.2f mm away' % (h[0] * 10.0)\n"
+    "    hits.sort(key=lambda h: h[0])\n"
+    "    if 'near_mm' in C:\n"
+    "        hits = hits[:n or 1]\n"
+    "    for h in hits:\n"
+    "        print(h[2])\n"
+    "    print('matched %d edge(s) (%d degenerate skipped)' % (len(hits), skipped))\n"
+    "    if (n is not None and len(hits) != n) or not hits:\n"
+    "        print('the edges of %r: %s' % (body.name, '; '.join(\n"
+    "            '%d %s %s' % (c, k[0], k[1]) for k, c in sorted(kinds.items()))))\n"
+    "    if n is not None and len(hits) != n:\n"
+    "        raise RuntimeError('expected %d edge(s), found %d - nothing was changed' % (n, len(hits)))\n"
+    "    return [(h[1], h[2]) for h in hits]\n"
+)
 
 
 @mcp.tool()
 def select_edges(body_index: int = 0, face_pair: str = "", z_min_mm: float = None,
                  z_max_mm: float = None, min_len_mm: float = None,
-                 max_len_mm: float = None, component_name: str = "") -> str:
-    """Select edges by PREDICATE and return their tempIds - the selector real
-    fillets need. `which=all/vertical/top` cannot express "the edges between
-    surface type A and B, within a z range, longer than L", which is the shape
-    of essentially every real fillet.
+                 max_len_mm: float = None, component_name: str = "",
+                 body_name: str = "", corner: str = "", x_min_mm: float = None,
+                 x_max_mm: float = None, y_min_mm: float = None, y_max_mm: float = None,
+                 direction: str = "", touching: str = "", gap_mm: float = None,
+                 near_mm: str = "", expect: int = None) -> str:
+    """Pick edges by description and return their tempIds for
+    fillet_edges_smart(edge_tempids=...), with a line about each edge. An edge has
+    to meet every criterion given. fillet_edges_smart(pick_json=...) takes the same
+    criteria and does both in one call.
 
-    face_pair: substring match against the adjacent surface-type pair, e.g.
-      "Cylinder|Cone", or just "Cone" to match any edge touching a cone.
-    z_min_mm / z_max_mm: edge MIDPOINT z range.
-    min_len_mm / max_len_mm: edge length range.
-
-    Returns a comma-separated tempId list you can paste straight into
-    fillet_edges_smart(edge_tempids=...), plus a per-edge listing. Degenerate
-    edges (zero length / <2 faces) are skipped."""
-    code = (
+    corner: 'outside' (sticks out), 'inside' (a crease) or 'smooth' (the faces
+      already flow into each other - no fillet needed).
+    face_pair: the faces on both sides, in any order, e.g. 'cylinder|plane',
+      'z|curved'; or one of them, 'cone'. A face is a surface type, 'flat',
+      'curved', or a direction: 'z' = flat and looking up or down, '-z' = down.
+    x/y/z_min_mm, _max_mm: range of the edge's MIDPOINT (a closed edge's centre).
+    min_len_mm / max_len_mm: length. direction: straight and along 'x', 'y' or 'z'.
+    touching: name of another body the edge lies against for its whole length,
+      within gap_mm (default 0.1) - e.g. every edge that rests on the board.
+    near_mm: 'x,y,z': only the nearest edge, or the `expect` nearest.
+    expect: how many edges you mean. Any other number is an ERROR, with a summary
+      of the body's edges. Always give it when you know it.
+    body_name is safer than body_index, which shifts as bodies come and go."""
+    try:
+        want = _edge_criteria(dict(
+            face_pair=face_pair, corner=corner, direction=direction, touching=touching,
+            gap_mm=gap_mm, near_mm=near_mm, expect=expect, x_min_mm=x_min_mm, x_max_mm=x_max_mm,
+            y_min_mm=y_min_mm, y_max_mm=y_max_mm, z_min_mm=z_min_mm, z_max_mm=z_max_mm,
+            min_len_mm=min_len_mm, max_len_mm=max_len_mm))
+    except ValueError as e:
+        return "ERROR: {}".format(e)
+    code = ("CN = {!r}\nBN = {!r}\nBI = {!r}\nWANT = {!r}\n".format(
+        component_name, body_name, body_index, want) + (
         "design = _require_design()\n"
-        "root = design.rootComponent\n"
-        "cn = {cn!r}\n"
-        "host = find_component(cn)   # raises on a miss; never falls back to root\n"
-        "body = host.bRepBodies.item({bi})\n"
-        "want_pair = {fp!r}\n"
-        "zmin = {zmin!r}\n"
-        "zmax = {zmax!r}\n"
-        "lmin = {lmin!r}\n"
-        "lmax = {lmax!r}\n"
-        "hits = []\n"
-        "skipped = 0\n"
-        "for e in body.edges:\n"
-        "    try:\n"
-        "        if e.faces.count < 2 or e.length*10 < 1e-4:\n"
-        "            skipped += 1\n"
-        "            continue\n"
-        "        L = e.length * 10.0\n"
-        "        ok, sp, ep = e.evaluator.getEndPoints()\n"
-        "        mz = (sp.z + ep.z) / 2.0 * 10.0\n"
-        "        fa = type(e.faces.item(0).geometry).__name__\n"
-        "        fb = type(e.faces.item(1).geometry).__name__\n"
-        "        pair = '|'.join(sorted((fa, fb)))\n"
-        "        if want_pair and want_pair.lower() not in pair.lower():\n"
-        "            continue\n"
-        "        if zmin is not None and mz < zmin:\n"
-        "            continue\n"
-        "        if zmax is not None and mz > zmax:\n"
-        "            continue\n"
-        "        if lmin is not None and L < lmin:\n"
-        "            continue\n"
-        "        if lmax is not None and L > lmax:\n"
-        "            continue\n"
-        "        hits.append((e.tempId, L, mz, pair))\n"
-        "    except Exception:\n"
-        "        skipped += 1\n"
-        "hits.sort(key=lambda r: -r[1])\n"
-        "for h in hits:\n"
-        "    print('tempId=%d len=%.2fmm mid_z=%.2fmm  %s' % h)\n"
-        "print('--')\n"
-        "print('matched %d edge(s) (%d degenerate skipped)' % (len(hits), skipped))\n"
-        "print('edge_tempids=' + ','.join(str(h[0]) for h in hits))\n"
-    ).format(cn=component_name, bi=body_index, fp=face_pair,
-             zmin=z_min_mm, zmax=z_max_mm, lmin=min_len_mm, lmax=max_len_mm)
+        "host = find_component(CN)   # raises on a miss; never falls back to root\n"
+    ) + _NAMED_BODY + _PICK_EDGES + (
+        "body = _named(BN) if BN else host.bRepBodies.item(BI)\n"
+        "hits = _mcp_pick(body, WANT)\n"
+        "print('edge_tempids=' + ','.join(str(e.tempId) for e, _t in hits))\n"
+    ))
     return _send(code, compact=False)
 
 
@@ -3074,8 +4494,8 @@ def fillet_preview(radius_mm: float, edge_tempids: str, body_index: int = 0,
         "    except Exception as _e:\n"
         "        print('  tempId=%d: error %s' % (tid, str(_e)[:60]))\n"
         "print('--')\n"
-        "print('total edge length %.2f mm; expected volume change <= ~%.2f mm^3'\n"
-        "      % (total_len, 0.1 * r * r * total_len))\n"
+        "print('total edge length %.2f mm; expected volume change ~%.2f mm^3 (at 90 degrees)'\n"
+        "      % (total_len, 0.215 * r * r * total_len))\n"
         "if risky:\n"
         "    print('WARNING: %d adjacent face(s) smaller than 4r^2. Reduce the '\n"
         "          'radius or narrow the edge selection before committing.' % risky)\n"
@@ -3121,11 +4541,11 @@ def force_delete_feature(feature_name: str) -> str:
         "    try:\n"
         "        ent = tl.item(idx).entity\n"
         "        if ent is not None:\n"
-        "            ent.deleteMe()\n"
-        "            deleted = True\n"
-        "            print('deleted %r' % name)\n"
+        "            deleted = ent.deleteMe() is not False   # False = refused\n"
+        "            print(('deleted %r' if deleted else\n"
+        "                   'deleteMe refused to delete %r') % name)\n"
         "    except Exception as _e:\n"
-        "        print('delete failed even rolled back: %s' % str(_e)[:120])\n"
+        "        print('delete raised even rolled back: %s' % str(_e)[:120])\n"
         "    try:\n"
         "        tl.moveToEnd()\n"
         "        progress('rolled marker forward')\n"
@@ -3141,6 +4561,8 @@ def force_delete_feature(feature_name: str) -> str:
         "        except Exception:\n"
         "            pass\n"
         "    print('--')\n"
+        "    if not deleted:\n"
+        "        print('*** FAILED: %r is still in the timeline. ***' % name)\n"
         "    print('deleted=%s; %d feature(s) now unhealthy%s'\n"
         "          % (deleted, len(broken),\n"
         "             (': ' + ', '.join(broken[:12])) if broken else ''))\n"
@@ -3154,10 +4576,12 @@ def sweep_tube_check(path_sketch_index: int = -1, tube_radius_mm: float = 1.0,
     """Check a sweep PATH before sweeping. ASM_SELF_INTER on a circular-profile
     sweep is almost always the path, not the profile: if the path's minimum
     curvature radius is smaller than the tube radius, the swept body
-    self-intersects. Reports minimum curvature radius and where it occurs, plus
-    the path's segment count and total length (a mis-chained path silently
-    produces a short sweep)."""
+    self-intersects. Reports minimum curvature radius and where it occurs, every
+    sharp corner where two curves meet (Fusion mitres those into a hard elbow,
+    and fails if the end leg is too short for the mitre), plus the path's segment
+    count and total length (a mis-chained path silently produces a short sweep)."""
     code = (
+        "import math\n"
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "cn = {cn!r}\n"
@@ -3170,6 +4594,7 @@ def sweep_tube_check(path_sketch_index: int = -1, tube_radius_mm: float = 1.0,
         "worst = None\n"
         "total = 0.0\n"
         "_cerr = []\n"
+        "ends, legs = [], {{}}   # (point, direction into the curve, curve); straight lengths\n"
         "for ci in range(sk.sketchCurves.count):\n"
         "    try:\n"
         "        c = sk.sketchCurves.item(ci)\n"
@@ -3178,8 +4603,16 @@ def sweep_tube_check(path_sketch_index: int = -1, tube_radius_mm: float = 1.0,
         "        try:\n"
         "            okl, L = ev.getLengthAtParameter(p0, p1)\n"
         "            total += (L * 10.0) if okl else 0.0\n"
+        "            if okl and 'Line' in type(c.geometry).__name__:\n"
+        "                legs[ci] = L * 10.0\n"
         "        except Exception:\n"
         "            pass\n"
+        "        if not c.isConstruction:\n"
+        "            _ok, _a, _b = ev.getEndPoints()\n"
+        "            if _a.distanceTo(_b) > 1e-4:          # a closed curve has no ends\n"
+        "                _u, _w = ev.getTangent(p0)[1], ev.getTangent(p1)[1]\n"
+        "                ends.append((_a, (_u.x, _u.y, _u.z), ci))\n"
+        "                ends.append((_b, (-_w.x, -_w.y, -_w.z), ci))\n"
         "        for k in range(N + 1):\n"
         "            t = p0 + (p1 - p0) * k / float(N)\n"
         "            try:\n"
@@ -3199,14 +4632,57 @@ def sweep_tube_check(path_sketch_index: int = -1, tube_radius_mm: float = 1.0,
         "                    worst = (rad_mm, ci, t)\n"
         "    except Exception as _e:\n"
         "        print('  curve %d: could not evaluate (%s)' % (ci, str(_e)[:50]))\n"
+        "        _cerr.append('curve %d: %s' % (ci, str(_e)[:80]))\n"
         "print('total path length ~%.2f mm' % total)\n"
+        "# Curvature says nothing about the points where two curves meet, so a 90 deg\n"
+        "# corner next to one gentle arc used to be called comfortable.\n"
+        "joins = []\n"
+        "for e in ends:\n"
+        "    for j in joins:\n"
+        "        if j[0][0].distanceTo(e[0]) < 1e-4:\n"
+        "            j.append(e)\n"
+        "            break\n"
+        "    else:\n"
+        "        joins.append([e])\n"
+        "free = set(j[0][2] for j in joins if len(j) == 1)\n"
+        "corners, short = [], []\n"
+        "for j in joins:\n"
+        "    if len(j) > 2:\n"
+        "        print('NOTE: %d curves meet at one point - the sweep follows only one of '\n"
+        "              'them, so that point was not checked for a corner' % len(j))\n"
+        "    if len(j) != 2:\n"
+        "        continue\n"
+        "    (_p, _u, _i), (_q, _w, _k) = j\n"
+        "    _n = math.sqrt(sum(a * a for a in _u) * sum(b * b for b in _w)) or 1.0\n"
+        "    turn = 180.0 - math.degrees(math.acos(max(-1.0, min(1.0,\n"
+        "        sum(a * b for a, b in zip(_u, _w)) / _n))))\n"
+        "    if turn <= 1.0:\n"
+        "        continue\n"
+        "    corners.append((turn, _i, _k, sk.sketchToModelSpace(_p)))\n"
+        "    need = R * math.tan(math.radians(turn / 2.0))\n"
+        "    short += [(c, legs[c], turn, need) for c in (_i, _k)\n"
+        "              if c in free and c in legs and legs[c] <= need]\n"
+        "if corners:\n"
+        "    print('*** WARNING: %d sharp corner(s) in the path ***' % len(corners))\n"
+        "    for turn, _i, _k, _p in corners:\n"
+        "        print('  %.1f deg between curves %d and %d at (%.2f, %.2f, %.2f) mm'\n"
+        "              % (turn, _i, _k, _p.x*10, _p.y*10, _p.z*10))\n"
+        "    print('  Fusion mitres a corner into a hard elbow, it does not round it. For a '\n"
+        "          'smooth tube, fillet the path with a radius above the tube radius.')\n"
+        "for c, _l, turn, need in short:\n"
+        "    print('*** WILL FAIL (ASM_SWEEP_INVALID_RESULT): curve %d at the end of the path '\n"
+        "          'is %.2f mm long, but a %.2f mm tube needs more than %.2f mm to mitre its '\n"
+        "          '%.1f deg corner. ***' % (c, _l, R, need, turn))\n"
+        "if _cerr:\n"
+        "    # said even when other curves were measured: 'comfortable' below then\n"
+        "    # covers only part of the path\n"
+        "    print('*** WARNING: curvature could not be evaluated (%d error(s), first: '\n"
+        "          '%s). The path was %s. ***' % (len(_cerr), _cerr[0],\n"
+        "          'NOT checked' if worst is None else 'only PARTLY checked'))\n"
         "if worst is None and _cerr:\n"
-        "    print('*** WARNING: curvature could not be evaluated (%d sample error(s), '\n"
-        "          'first: %s). The path was NOT checked. ***' % (len(_cerr), _cerr[0]))\n"
+        "    pass\n"
         "elif worst is None:\n"
-        "    print('no curved segments - straight lines only. A sharp corner between '\n"
-        "          'segments acts as zero radius and WILL self-intersect a tube: '\n"
-        "          'fillet the corners first.')\n"
+        "    print('no curved segments - straight lines only.')\n"
         "else:\n"
         "    print('minimum curvature radius %.3f mm (curve %d, parameter %.4f)'\n"
         "          % (worst[0], worst[1], worst[2]))\n"
@@ -3220,7 +4696,8 @@ def sweep_tube_check(path_sketch_index: int = -1, tube_radius_mm: float = 1.0,
         "        print('CAUTION: curvature radius only %.2fx the tube radius - '\n"
         "              'marginal.' % (worst[0] / R))\n"
         "    else:\n"
-        "        print('path curvature is comfortable for a %.2f mm tube.' % R)\n"
+        "        print('path curvature is comfortable for a %.2f mm tube%s.'\n"
+        "              % (R, ' between the sharp corners' if corners else ''))\n"
     ).format(cn=component_name, si=path_sketch_index, R=tube_radius_mm, n=max(10, samples))
     return _send(code, compact=False)
 
@@ -3228,19 +4705,30 @@ def sweep_tube_check(path_sketch_index: int = -1, tube_radius_mm: float = 1.0,
 @mcp.tool()
 def respline(points_json: str, sketch_index: int = -1, curve_index: int = 0,
              plane: str = "xy", component_name: str = "") -> str:
-    """Rebuild a fitted spline with a NEW set of fit points (Fusion can move
-    existing fit points but not add one). points_json is a JSON list of [a,b]
-    pairs in WORLD mm, mapped onto `plane` (xy/xz/yz) using measured mappings.
+    """Give a fitted spline a NEW set of fit points, more or fewer than it has.
+    points_json is a JSON list of [a,b] pairs in WORLD mm, mapped onto `plane`
+    (xy/xz/yz) using measured mappings.
 
-    LIMITATION: recreating a curve breaks downstream references - Fusion has no
-    true in-place respline. Reports which features became unhealthy."""
-    import json as _json
+    The spline is edited IN PLACE: it stays the same curve, open or closed, so
+    features built on it follow. A fit point held by a constraint stays where it
+    is, and is reported. Only if Fusion refuses the edit is the curve replaced by
+    a new one, which breaks references to it. Reports which features became
+    unhealthy."""
     try:
         pts = _json.loads(points_json)
         assert isinstance(pts, list) and len(pts) >= 2
         pts = [(float(a), float(b)) for a, b in pts]
     except Exception as e:
         return "ERROR: points_json must be a JSON list of >=2 [a,b] pairs: {}".format(e)
+    for i, (p, q) in enumerate(zip(pts, pts[1:])):
+        if p == q:
+            # Fusion accepts it, and the features on the curve then fail
+            return "ERROR: points {} and {} are the same point {}".format(i, i + 1, list(p))
+    if plane.lower() not in ("xy", "xz", "yz"):
+        # anything else was mapped as XY without a word
+        return "ERROR: plane must be 'xy', 'xz' or 'yz' (got {!r})".format(plane)
+    if curve_index < 0:
+        return "ERROR: curve_index must be 0 or more (got {})".format(curve_index)
     code = (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
@@ -3260,44 +4748,1199 @@ def respline(points_json: str, sketch_index: int = -1, curve_index: int = 0,
         "ci = {ci}\n"
         "old_n = sk.sketchCurves.sketchFittedSplines.count\n"
         "print('sketch %r has %d fitted spline(s)' % (sk.name, old_n))\n"
-        "if ci < old_n:\n"
-        "    try:\n"
-        "        sk.sketchCurves.sketchFittedSplines.item(ci).deleteMe()\n"
-        "        print('deleted old spline index %d' % ci)\n"
-        "    except Exception as _e:\n"
-        "        print('WARN: could not delete old spline: %s' % str(_e)[:80])\n"
-        "else:\n"
+        "old = sk.sketchCurves.sketchFittedSplines.item(ci) if ci < old_n else None\n"
+        "if old is None:\n"
         "    print('NOTE: curve_index %d out of range - adding a new spline' % ci)\n"
-        "col = adsk.core.ObjectCollection.create()\n"
-        "for (a, b) in PTS:\n"
-        "    col.add(to_sketch(a, b))\n"
-        "spl = sk.sketchCurves.sketchFittedSplines.add(col)\n"
-        "print('created spline with %d fit points' % len(PTS))\n"
+        "def _unhealthy():\n"
+        "    names = []\n"
+        "    try:\n"
+        "        tl = design.timeline\n"
+        "        for i in range(tl.count):\n"
+        "            try:\n"
+        "                if tl.item(i).healthState != 0:\n"
+        "                    names.append(tl.item(i).name)\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    return names\n"
+        "def _widest_gap(c):\n"
+        "    # a new fit point goes where it is furthest from the existing ones\n"
+        "    ev = c.geometry.evaluator\n"
+        "    _ok, t0, t1 = ev.getParameterExtents()\n"
+        "    ts = sorted(set([t0, t1] + [ev.getParameterAtPoint(p.geometry)[1] for p in c.fitPoints]))\n"
+        "    return max((b - a, (a + b) / 2.0) for a, b in zip(ts, ts[1:]))[1]\n"
+        "def _reshape(c, want):\n"
+        "    while c.fitPoints.count != len(want):\n"
+        "        n = c.fitPoints.count\n"
+        "        if n > len(want):\n"
+        "            c.fitPoints.item(n // 2).deleteMe()\n"
+        "        else:\n"
+        "            c.addFitPoint(_widest_gap(c))\n"
+        "        if abs(c.fitPoints.count - len(want)) >= abs(n - len(want)):\n"
+        "            raise RuntimeError('the number of fit points stayed at %d' % n)\n"
+        "    sk.isComputeDeferred = True        # solve once, not after every point\n"
+        "    try:\n"
+        "        for p, w in zip(list(c.fitPoints), want):\n"
+        "            g = p.geometry\n"
+        "            p.move(adsk.core.Vector3D.create(w.x - g.x, w.y - g.y, w.z - g.z))\n"
+        "    finally:\n"
+        "        sk.isComputeDeferred = False\n"
+        "    return [(i, p.geometry, w) for i, (p, w) in enumerate(zip(c.fitPoints, want))\n"
+        "            if p.geometry.distanceTo(w) > 1e-4]\n"
+        "WANT = [to_sketch(a, b) for a, b in PTS]\n"
+        "sick = _unhealthy()\n"
+        "spl = None\n"
+        "if old is not None:\n"
+        "    try:\n"
+        "        n0 = old.fitPoints.count\n"
+        "        held = _reshape(old, WANT)\n"
+        "        spl = old\n"
+        "        print('edited spline %d in place: %d -> %d fit points' % (ci, n0, len(WANT)))\n"
+        "        if held:\n"
+        "            print('*** WARNING: %d fit point(s) did not move to the position asked for - '\n"
+        "                  'a constraint, a dimension or a fixed point holds them ***' % len(held))\n"
+        "            for i, g, w in held:\n"
+        "                print('  point %d is %.3f mm away from it' % (i, g.distanceTo(w) * 10.0))\n"
+        "    except Exception as _e:\n"
+        "        print('NOTE: could not edit the spline in place (%s) - replacing it with a '\n"
+        "              'new one' % str(_e)[:120])\n"
+        "if spl is None:\n"
+        "    col = adsk.core.ObjectCollection.create()\n"
+        "    for w in WANT:\n"
+        "        col.add(w)\n"
+        "    # New spline first: if Fusion rejects the points, the old one survives.\n"
+        "    spl = sk.sketchCurves.sketchFittedSplines.add(col)\n"
+        "    if spl is None:\n"
+        "        raise RuntimeError('Fusion could not fit a spline through those points')\n"
+        "    print('created spline with %d fit points' % len(WANT))\n"
+        "    if old is not None:\n"
+        "        try:\n"
+        "            if old.isClosed:\n"
+        "                spl.isClosed = True\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "        try:\n"
+        "            old.deleteMe()\n"
+        "            print('deleted old spline index %d - references to it are broken' % ci)\n"
+        "        except Exception as _e:\n"
+        "            print('*** WARNING: the old spline could not be deleted (%s) - the sketch '\n"
+        "                  'now holds both. ***' % str(_e)[:80])\n"
         "try:\n"
         "    print('  length %.3f mm' % (spl.length * 10.0))\n"
         "except Exception:\n"
         "    pass\n"
-        "broken = []\n"
-        "try:\n"
-        "    tl = design.timeline\n"
-        "    for i in range(tl.count):\n"
-        "        try:\n"
-        "            it = tl.item(i)\n"
-        "            if it.healthState != 0:\n"
-        "                broken.append(it.name)\n"
-        "        except Exception:\n"
-        "            pass\n"
-        "except Exception:\n"
-        "    pass\n"
+        "broken = [n for n in _unhealthy() if n not in sick]\n"
         "print('--')\n"
+        "if sick:\n"
+        "    print('already unhealthy before this: ' + ', '.join(sick[:12]))\n"
         "if broken:\n"
-        "    print('%d downstream feature(s) now unhealthy: %s'\n"
+        "    print('*** WARNING: %d downstream feature(s) became unhealthy: %s ***'\n"
         "          % (len(broken), ', '.join(broken[:12])))\n"
-        "    print('Recreating a curve breaks references to it. Repair these, or '\n"
-        "          'use force_delete_feature() on anything wedged.')\n"
+        "    print('Repair these, or use force_delete_feature() on anything wedged.')\n"
         "else:\n"
-        "    print('no downstream features reported unhealthy')\n"
+        "    print('no downstream feature became unhealthy')\n"
     ).format(cn=component_name, si=sketch_index, ci=curve_index, pts=pts, pl=plane)
+    return _send(code, compact=False)
+
+
+# ==========================================================================
+# ORGANIC SHAPES
+# ==========================================================================
+# Generated-code head shared by the tools below. They build several features
+# (sketches, planes, a sweep) for one result, so a failure half way has to take
+# back everything made since _mark - and nothing else.
+_ORGANIC_HEAD = (
+    "import math\n"
+    "design = _require_design()\n"
+    "if design.designType != adsk.fusion.DesignTypes.ParametricDesignType:\n"
+    "    raise RuntimeError('this tool needs a design with a timeline: turn on '\n"
+    "                       'Capture Design History first')\n"
+    "host = find_component(CN)   # raises on a miss; never falls back to root\n"
+    "_pt = adsk.core.Point3D.create\n"
+    "_real = adsk.core.ValueInput.createByReal\n"
+    "_newbody = adsk.fusion.FeatureOperations.NewBodyFeatureOperation\n"
+    "_mark = design.timeline.markerPosition\n"
+    "def _undo(to):\n"
+    "    # newest first; only what this call added\n"
+    "    for i in range(design.timeline.markerPosition - 1, to - 1, -1):\n"
+    "        try:\n"
+    "            design.timeline.item(i).entity.deleteMe()\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "    return design.timeline.markerPosition - to\n"
+    "def _why(e):\n"
+    "    return ' '.join(str(e).split())[:200]\n"
+    "def _gave_up(what, e):\n"
+    "    left = _undo(_mark)\n"
+    "    print('ERROR: %s: %s' % (what, _why(e)))\n"
+    "    print('Nothing was kept.' if left <= 0 else\n"
+    "          '*** WARNING: %d timeline item(s) of the attempt could not be removed ***' % left)\n"
+)
+
+
+def _finite(v) -> float:
+    """A number from JSON. True, NaN and Infinity all pass float(), and end up
+    as geometry Fusion rejects with a message about something else."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or abs(v) > 1e5:
+        raise ValueError("{!r} is not a usable number of mm".format(v))
+    return float(v)
+
+
+def _vec(v, n: int, what: str) -> tuple:
+    if not isinstance(v, (list, tuple)) or len(v) != n:
+        raise ValueError("{} must be {} numbers, got {!r}".format(what, n, v))
+    return tuple(_finite(a) for a in v)
+
+
+def _straight(pts) -> bool:
+    """Do the points lie on one straight line, in order? Fusion can refuse to
+    taper a spline fitted through such points (ASM_DR_ANGLE_OR), so those paths
+    are drawn as a line."""
+    a, b = pts[0], pts[-1]
+    d = [q - p for p, q in zip(a, b)]
+    n = sum(c * c for c in d) ** 0.5
+    if n < 1e-6:
+        return False
+    last = -1e-9
+    for p in pts:
+        w = [q - o for o, q in zip(a, p)]
+        along = sum(x * y for x, y in zip(w, d)) / n
+        off = max(sum(x * x for x in w) - along * along, 0.0) ** 0.5
+        if off > 1e-3 or along < last:
+            return False
+        last = along
+    return True
+
+
+@mcp.tool()
+def tapered_tube(points_json: str, start_radius_mm: float, end_radius_mm: float = None,
+                 name: str = "Tube", seam_dir: str = "", component_name: str = "") -> str:
+    """Sweep a round tube along a smooth 3D curve, tapering evenly from
+    start_radius_mm to end_radius_mm (omit for no taper) - branches, limbs,
+    handles, horns, hooks. Makes ONE new body called `name`; join it to others
+    with join_smooth, which also rounds the joints.
+
+    points_json: the centre line, a JSON list of [x,y,z] points in mm (two or
+    more, start first). The curve passes smoothly through them; points in a
+    straight line give a straight tube.
+    seam_dir: optional "x,y,z" direction. The tube's seam starts on that side.
+    Point it AWAY from where another tube will join: a seam running through a
+    joint can stop that joint from being rounded.
+
+    Reports the measured end radii and the tightest bend. On failure nothing is
+    left behind."""
+    try:
+        pts = _json.loads(points_json)
+        if not isinstance(pts, list) or len(pts) < 2:
+            raise ValueError("need two or more points")
+        pts = [_vec(p, 3, "a point") for p in pts]
+    except Exception as e:
+        return "ERROR: points_json must be a JSON list of [x,y,z] points in mm: {}".format(e)
+    for i, (p, q) in enumerate(zip(pts, pts[1:])):
+        if sum((a - b) ** 2 for a, b in zip(p, q)) ** 0.5 < 0.01:
+            return "ERROR: points {} and {} are the same point {}".format(i, i + 1, list(p))
+    r0 = start_radius_mm
+    r1 = r0 if end_radius_mm is None else end_radius_mm
+    if not (0.05 <= r0 <= 1e4 and 0.05 <= r1 <= 1e4):
+        return ("ERROR: start_radius_mm and end_radius_mm must be at least 0.05 "
+                "(got {!r} and {!r})".format(start_radius_mm, end_radius_mm))
+    seam = None
+    if seam_dir.strip():
+        try:
+            seam = _vec([float(c) for c in seam_dir.strip(" []()").split(",")], 3, "seam_dir")
+            if not any(seam):
+                raise ValueError("it has no length")
+        except Exception as e:
+            return "ERROR: seam_dir must be a direction such as '0,0,1': {}".format(e)
+    code = (
+        "CN = {!r}\nPTS = {!r}\nR0, R1 = {!r}, {!r}\nNAME = {!r}\nSEAM = {!r}\nLINE = {!r}\n"
+    ).format(component_name, pts, float(r0), float(r1), name.strip() or "Tube", seam,
+             _straight(pts)) + _ORGANIC_HEAD + (
+        "def _build():\n"
+        "    sk = host.sketches.add(host.xYConstructionPlane)\n"
+        "    sk.name = 'Path_' + NAME\n"
+        "    at = [sk.modelToSketchSpace(_pt(*[v / 10.0 for v in p])) for p in PTS]\n"
+        "    if LINE:\n"
+        "        cur = sk.sketchCurves.sketchLines.addByTwoPoints(at[0], at[-1])\n"
+        "    else:\n"
+        "        col = adsk.core.ObjectCollection.create()\n"
+        "        for p in at:\n"
+        "            col.add(p)\n"
+        "        cur = sk.sketchCurves.sketchFittedSplines.add(col)\n"
+        "    if cur is None:\n"
+        "        raise RuntimeError('Fusion could not draw a curve through those points')\n"
+        "    pin = host.constructionPlanes.createInput()\n"
+        "    pin.setByDistanceOnPath(cur, _real(0))\n"
+        "    pl = host.constructionPlanes.add(pin)\n"
+        "    pl.name = 'Start_' + NAME\n"
+        "    ps = host.sketches.add(pl)\n"
+        "    ps.name = 'Profile_' + NAME\n"
+        "    start = [v / 10.0 for v in PTS[0]]\n"
+        "    c0 = ps.modelToSketchSpace(_pt(*start))\n"
+        "    c0.z = 0\n"
+        "    r = R0 / 10.0\n"
+        "    if SEAM:\n"
+        "        # two half circles: the sweep's seam follows the first one's start\n"
+        "        e = ps.modelToSketchSpace(_pt(*[a + b for a, b in zip(start, SEAM)]))\n"
+        "        dx, dy = e.x - c0.x, e.y - c0.y\n"
+        "        n = math.hypot(dx, dy)\n"
+        "        if n < 0.05 * math.sqrt(sum(b * b for b in SEAM)):\n"
+        "            raise RuntimeError('seam_dir points along the tube; give a direction '\n"
+        "                               'square to it')\n"
+        "        dx, dy = dx / n * r, dy / n * r\n"
+        "        arcs = ps.sketchCurves.sketchArcs\n"
+        "        arcs.addByCenterStartSweep(c0, _pt(c0.x + dx, c0.y + dy, 0), math.pi)\n"
+        "        arcs.addByCenterStartSweep(c0, _pt(c0.x - dx, c0.y - dy, 0), math.pi)\n"
+        "    else:\n"
+        "        ps.sketchCurves.sketchCircles.addByCenterRadius(c0, r)\n"
+        "    sin = host.features.sweepFeatures.createInput(\n"
+        "        ps.profiles.item(0), host.features.createPath(cur, False), _newbody)\n"
+        "    sin.orientation = adsk.fusion.SweepOrientationTypes.PerpendicularOrientationType\n"
+        "    taper = math.atan((R1 - R0) / 10.0 / cur.length)\n"
+        "    if R1 != R0:\n"
+        "        sin.taperAngle = _real(taper)\n"
+        "    return sk, pl, ps, cur, taper, sin\n"
+        "def _bend(cur):\n"
+        "    # (bend radius / tube radius there, bend radius mm, tube radius mm, point)\n"
+        "    worst = None\n"
+        "    if LINE:\n"
+        "        return None\n"
+        "    try:\n"
+        "        ev = cur.worldGeometry.evaluator\n"
+        "        _ok, a, b = ev.getParameterExtents()\n"
+        "        for k in range(121):\n"
+        "            t = a + (b - a) * k / 120.0\n"
+        "            _ok, _d, curv = ev.getCurvature(t)\n"
+        "            if not _ok or abs(curv) < 1e-9:\n"
+        "                continue\n"
+        "            gone = ev.getLengthAtParameter(a, t)[1] if k else 0.0\n"
+        "            here = R0 + (R1 - R0) * gone / cur.length\n"
+        "            bend = 10.0 / abs(curv)\n"
+        "            if worst is None or bend / here < worst[0]:\n"
+        "                p = ev.getPointAtParameter(t)[1]\n"
+        "                worst = (bend / here, bend, here, (p.x * 10, p.y * 10, p.z * 10))\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    return worst\n"
+        "tube = None\n"
+        "cur = None\n"
+        "try:\n"
+        "    sk, pl, ps, cur, taper, sin = _build()\n"
+        "    tube = host.features.sweepFeatures.add(sin)\n"
+        "    if tube is None or tube.bodies.count != 1:\n"
+        "        raise RuntimeError('the sweep did not give one body')\n"
+        "except Exception as _e:\n"
+        "    tight = _bend(cur) if cur else None\n"
+        "    _gave_up('could not sweep the tube', _e)\n"
+        "    if tight and tight[0] < 1.05:\n"
+        "        print('Cause: the curve bends too tightly. Near (%.1f, %.1f, %.1f) its bend radius is '\n"
+        "              '%.2f mm, but the tube there has a radius of %.2f mm. Spread the points out, '\n"
+        "              'or make the tube thinner.' % (tight[3] + (tight[1], tight[2])))\n"
+        "if tube:\n"
+        "    if R1 != R0:\n"
+        "        # Fusion rounds the angle to the digits shown in the user's preferences\n"
+        "        # (0.1 deg) when the sweep is CREATED, whatever form it is given in: a\n"
+        "        # 10 to 5 mm tube ended at 5.06. Set afterwards as text it stays exact.\n"
+        "        try:\n"
+        "            tube.taperAngle.expression = '%.8f deg' % math.degrees(taper)\n"
+        "            if tube.healthState != 0:\n"
+        "                raise RuntimeError(tube.errorOrWarningMessage)\n"
+        "        except Exception:\n"
+        "            tube.taperAngle.value = taper     # rounded, but it builds\n"
+        "    tube.name = NAME\n"
+        "    body = tube.bodies.item(0)\n"
+        "    body.name = NAME\n"
+        "    sk.isVisible = ps.isVisible = pl.isLightBulbOn = False\n"
+        "    def _end(p):\n"
+        "        q = _pt(*[v / 10.0 for v in p])\n"
+        "        flat = [f for f in body.faces if adsk.core.Plane.cast(f.geometry)]\n"
+        "        f = min(flat, key=lambda f: f.centroid.distanceTo(q))\n"
+        "        return math.sqrt(f.area * 100.0 / math.pi)\n"
+        "    try:\n"
+        "        ends = (_end(PTS[0]), _end(PTS[-1]))\n"
+        "    except Exception:\n"
+        "        ends = None\n"
+        "    print('tube %r: %.2f mm long, %.1f mm^3' % (body.name, cur.length * 10.0,\n"
+        "                                               volume_of(body) * 1000.0))\n"
+        "    if ends is None:\n"
+        "        print('*** WARNING: the end radii could not be measured ***')\n"
+        "    elif max(abs(ends[0] - R0), abs(ends[1] - R1)) > 0.01:\n"
+        "        print('*** WARNING: end radii are %.3f and %.3f mm, asked for %.3f and %.3f ***'\n"
+        "              % (ends + (R0, R1)))\n"
+        "    else:\n"
+        "        print('end radii measured: %.3f and %.3f mm' % ends)\n"
+        "    tight = _bend(cur)\n"
+        "    if tight:\n"
+        "        print('tightest bend: radius %.1f mm where the tube radius is %.2f mm, near '\n"
+        "              '(%.1f, %.1f, %.1f)' % (tight[1:3] + tight[3]))\n"
+        "    if tube.healthState != 0 or not body.isSolid:\n"
+        "        print('*** WARNING: Fusion marks this sweep unhealthy: %s ***'\n"
+        "              % _why(tube.errorOrWarningMessage))\n"
+    )
+    return _send(code, compact=False)
+
+
+_LOFT_AXES = {          # axis: (height index, width index, depth index, base plane)
+    "x": (0, 1, 2, "yZConstructionPlane"),
+    "y": (1, 0, 2, "xZConstructionPlane"),
+    "z": (2, 0, 1, "xYConstructionPlane"),
+}
+
+
+def _loft_outline(sec: dict) -> tuple:
+    """One section spec -> (kind, points in mm around its centre, corner mm,
+    twist): twist = (which sections it can twist with, most degrees per step), or
+    None for a circle and a tip.
+
+    Measured with two-section lofts, whose volume is exactly (2 + cos twist) / 3 of
+    the untwisted one. Corners hold up to about 3/4 of half their spacing; long or
+    much rounded ones less, so loft_sections follows them on the finished body. Smooth outlines are not turned but BLENDED:
+    flutes keep about 90% of their depth halfway at a quarter of their repeat, 78%
+    at a third, and beyond half of it they turn the other way."""
+    import math as _m
+    shape = sec["shape"]
+    known = {"circle": {"r"}, "ellipse": {"w", "h"}, "rect": {"w", "h", "corner"},
+             "fluted": {"r", "flutes", "depth"}, "smooth": {"points"},
+             "polygon": {"points", "corner"}, "point": {"round"}}
+    if shape not in known:
+        raise ValueError("unknown shape {!r}; use one of {}".format(shape, ", ".join(sorted(known))))
+    extra = set(sec) - known[shape] - {"shape", "at", "rot"}
+    if extra:               # a typo would otherwise be ignored without a word
+        raise ValueError("{} does not take {}; it takes {}".format(
+            shape, ", ".join(sorted(map(repr, extra))), ", ".join(sorted(known[shape]))))
+
+    def size(key, default=None, least=0.01):
+        v = _finite(sec[key] if default is None else sec.get(key, default))
+        if v < least:
+            raise ValueError("{} must be at least {}".format(key, least))
+        return v
+    t = _m.radians(_finite(sec.get("rot", 0)))
+
+    def turned(ps):
+        return [(x * _m.cos(t) - y * _m.sin(t), x * _m.sin(t) + y * _m.cos(t)) for x, y in ps]
+    if shape == "point":
+        return "point", [], 0.0, None
+    if shape == "circle":
+        return "circle", [(size("r"), 0.0)], 0.0, None
+    if shape == "ellipse":
+        w, h = size("w"), size("h")
+        if abs(w - h) < 1e-6:
+            return "circle", [(w / 2, 0.0)], 0.0, None
+        return "ellipse", turned([(w / 2, 0), (0, h / 2)]), 0.0, ("ellipse", 45.0)
+    if shape == "rect":
+        w, h, c = size("w"), size("h"), size("corner", 0.0, 0.0)
+        if c >= min(w, h) / 2 - 1e-6:
+            raise ValueError("corner must be less than half the shorter side")
+        return ("polygon", turned([(-w / 2, -h / 2), (w / 2, -h / 2), (w / 2, h / 2), (-w / 2, h / 2)]),
+                c, ("4 corners", 135.0 / 4))
+    if shape == "fluted":
+        r, depth, n = size("r"), size("depth"), sec["flutes"]
+        if isinstance(n, bool) or not isinstance(n, int) or not 3 <= n <= 60:
+            raise ValueError("flutes must be a whole number from 3 to 60")
+        if depth >= r:
+            raise ValueError("depth must be less than r")
+        m = n * 8
+        ring = [(r - depth / 2 + depth / 2 * _m.cos(2 * _m.pi * n * j / m), 2 * _m.pi * j / m)
+                for j in range(m)]
+        return "smooth", turned([(q * _m.cos(a), q * _m.sin(a)) for q, a in ring]), 0.0, (
+            "{} flutes".format(n), 90.0 / n)
+    ps = sec["points"]
+    if not isinstance(ps, list) or not 3 <= len(ps) <= 400:
+        raise ValueError("points must be a list of 3 to 400 [a,b] pairs")
+    ps = [_vec(p, 2, "an outline point") for p in ps]
+    if ps[0] == ps[-1]:
+        ps = ps[:-1]        # closed by the tool; a doubled point breaks the curve
+    if len(ps) < 3 or any(p == q for p, q in zip(ps, ps[1:] + ps[:1])):
+        raise ValueError("points must be 3 or more different points, none repeated in a row")
+    if shape == "smooth":
+        return shape, turned(ps), 0.0, ("smooth outline", 30.0)
+    return shape, turned(ps), size("corner", 0.0, 0.0), ("{} corners".format(len(ps)), 135.0 / len(ps))
+
+
+@mcp.tool()
+def loft_sections(sections_json: str, name: str = "Loft", axis: str = "z",
+                  component_name: str = "") -> str:
+    """Loft ONE smooth solid through cross-sections stacked along an axis -
+    vases, pots, bottles, handles, bodies that change shape as they rise. Hollow
+    it with shell_body; join it to other bodies with join_smooth.
+
+    sections_json: a JSON list of 2 or more sections IN ORDER along the axis:
+      {"at":[x,y,z], "shape":..., "rot":degrees}
+    at is the section's centre in mm (centres may wander sideways). Shapes:
+      circle {"r"}    ellipse {"w","h"}    rect {"w","h","corner"}
+      fluted {"r","flutes","depth"}: wavy outline, r at the crests
+      smooth {"points":[[a,b],...]}: closed curve through points around "at"
+      polygon {"points","corner"}: straight sides
+      point {"round":true}: a rounded or (false) pointed tip; first or last only
+    w/a run along X and h/b along Y (axis x: Y and Z; axis y: X and Z).
+    Example: '[{"at":[0,0,0],"shape":"circle","r":25},
+               {"at":[0,0,40],"shape":"fluted","r":35,"flutes":8,"depth":4,"rot":20}]'
+
+    rot twists the shape, between neighbouring sections of the same shape. The most
+    per step: fluted 90/flutes degrees, ellipse 45, rect 33, polygon 135/corners,
+    smooth 30. A bigger step is refused, because Fusion would flatten the pattern
+    or twist it backwards; add sections in between instead."""
+    ax = axis.strip().lower()
+    if ax not in _LOFT_AXES:
+        return "ERROR: axis must be 'x', 'y' or 'z' (got {!r})".format(axis)
+    up, wide, deep, base = _LOFT_AXES[ax]
+    try:
+        raw = _json.loads(sections_json)
+        if not isinstance(raw, list) or not 2 <= len(raw) <= 60:
+            raise ValueError("need 2 to 60 sections")
+    except Exception as e:
+        return "ERROR: sections_json must be a JSON list of sections: {}".format(e)
+    secs, turns = [], []
+    for i, sec in enumerate(raw):
+        try:
+            if not isinstance(sec, dict):
+                raise ValueError("it is not an object")
+            at = _vec(sec["at"], 3, "at")
+            kind, ps, corner, twist = _loft_outline(sec)
+            if kind == "point" and i not in (0, len(raw) - 1):
+                raise ValueError("a point can only be the first or last section")
+            world = []
+            for a, b in ps:
+                p = list(at)
+                p[wide] += a
+                p[deep] += b
+                world.append(tuple(p))
+        except KeyError as e:
+            return "ERROR: section {} needs {}".format(i, e)
+        except Exception as e:
+            return "ERROR: section {}: {}".format(i, e)
+        secs.append((kind, at, world, corner, bool(sec.get("round", True))))
+        turns.append((twist, _finite(sec.get("rot", 0))))
+    if sum(s[0] != "point" for s in secs) < 1:
+        return "ERROR: at least one section must be an outline, not a point"
+    steps = [b[1][up] - a[1][up] for a, b in zip(secs, secs[1:])]
+    if min(map(abs, steps)) < 0.01 or (min(steps) < 0 < max(steps)):
+        # Fusion lofts them all the same, folded back or cut short, and calls
+        # the result healthy (seen live)
+        return ("ERROR: sections must be in order along {}, each at a different height "
+                "(got {})".format(ax, ", ".join("%g" % s[1][up] for s in secs)))
+    twists = []     # i: the corners of sections i and i + 1 are turned
+    for i, ((ta, ra), (tb, rb)) in enumerate(zip(turns, turns[1:])):
+        step = abs(rb - ra)
+        if ta is None or ta != tb or step < 1e-6:
+            continue
+        if step > ta[1] + 1e-6:
+            return ("ERROR: sections {} and {} are turned {:g} degrees apart, too far for this "
+                    "shape ({}): Fusion would flatten it between them or twist it backwards. "
+                    "The most per step is {:.4g} degrees, so put {} more section(s) in "
+                    "between.".format(i, i + 1, step, ta[0], ta[1], int(-(-(step - 1e-6) // ta[1])) - 1))
+        if "corners" in ta[0]:
+            twists.append(i)
+    code = (
+        "CN = {!r}\nSECS = {!r}\nNAME = {!r}\nUP = {!r}\nTWISTS = {!r}\n"
+    ).format(component_name, secs, name.strip() or "Loft", up, twists) + _ORGANIC_HEAD + (
+        "_base = host.{}\n".format(base) +
+        "def _section(i, kind, at, ps, corner):\n"
+        "    pin = host.constructionPlanes.createInput()\n"
+        "    pin.setByOffset(_base, _real(at[UP] / 10.0))\n"
+        "    pl = host.constructionPlanes.add(pin)\n"
+        "    pl.name = 'Plane_%s_%d' % (NAME, i)\n"
+        "    pl.isLightBulbOn = False\n"
+        "    sk = host.sketches.add(pl)\n"
+        "    sk.name = 'Section_%s_%d' % (NAME, i)\n"
+        "    def flat(p):\n"
+        "        q = sk.modelToSketchSpace(_pt(*[v / 10.0 for v in p]))\n"
+        "        if abs(q.z) > 1e-6:\n"
+        "            raise RuntimeError('section %d is not on its plane' % i)\n"
+        "        q.z = 0\n"
+        "        return q\n"
+        "    c, q = flat(at), [flat(p) for p in ps]\n"
+        "    cs = sk.sketchCurves\n"
+        "    if kind == 'point':\n"
+        "        return sk, sk.sketchPoints.add(c)\n"
+        "    if kind == 'circle':\n"
+        "        cs.sketchCircles.addByCenterRadius(c, c.distanceTo(q[0]))\n"
+        "    elif kind == 'ellipse':\n"
+        "        cs.sketchEllipses.add(c, q[0], q[1])\n"
+        "    elif kind == 'smooth':\n"
+        "        col = adsk.core.ObjectCollection.create()\n"
+        "        for p in q:\n"
+        "            col.add(p)\n"
+        "        cs.sketchFittedSplines.add(col).isClosed = True\n"
+        "    else:\n"
+        "        # drawing without a recalculation per line takes a quarter of the time\n"
+        "        sk.isComputeDeferred = True\n"
+        "        ln = [cs.sketchLines.addByTwoPoints(q[0], q[1])]\n"
+        "        for p in q[2:]:\n"
+        "            ln.append(cs.sketchLines.addByTwoPoints(ln[-1].endSketchPoint, p))\n"
+        "        ln.append(cs.sketchLines.addByTwoPoints(ln[-1].endSketchPoint, ln[0].startSketchPoint))\n"
+        "        ends = [l.startSketchPoint for l in ln]\n"
+        "        if corner:\n"
+        "            arcs = [cs.sketchArcs.addFillet(a, a.endSketchPoint.geometry, b,\n"
+        "                                            b.startSketchPoint.geometry, corner / 10.0)\n"
+        "                    for a, b in zip(ln, ln[1:] + ln[:1])]\n"
+        "            ends = [p for c in arcs for p in (c.startSketchPoint, c.endSketchPoint)]\n"
+        "        sk.isComputeDeferred = False\n"
+        "        marks[i] = [sk.sketchToModelSpace(p.geometry) for p in ends]\n"
+        "    if sk.profiles.count != 1:\n"
+        "        raise RuntimeError('section %d encloses %d areas instead of 1 - does its outline '\n"
+        "                           'cross itself?' % (i, sk.profiles.count))\n"
+        "    return sk, sk.profiles.item(0)\n"
+        "def _slipped(body):\n"
+        "    # Follow the side edges of the finished body. Each one has to reach, at the\n"
+        "    # next section, the corner it left; Fusion matches some to a neighbour and\n"
+        "    # calls the squashed result healthy. Returns the first section it happens at.\n"
+        "    sides, seen = [], {}\n"
+        "    for e in body.edges:\n"
+        "        ev = e.evaluator\n"
+        "        za, zb = [p.asArray()[UP] for p in ev.getEndPoints()[1:]]\n"
+        "        if abs(zb - za) > 1e-4:\n"
+        "            ta, tb = ev.getParameterExtents()[1:]\n"
+        "            sides.append((ev, za, zb, ta, tb) if za < zb else (ev, zb, za, tb, ta))\n"
+        "    def corners(i):\n"
+        "        if i not in seen:\n"
+        "            h, seen[i] = SECS[i][1][UP] / 10.0, {}\n"
+        "            for n, (ev, za, zb, a, b) in enumerate(sides):\n"
+        "                if not za - 1e-4 <= h <= zb + 1e-4:\n"
+        "                    continue\n"
+        "                for _ in range(40):\n"
+        "                    m = (a + b) / 2\n"
+        "                    p = ev.getPointAtParameter(m)[1]\n"
+        "                    if p.asArray()[UP] < h:\n"
+        "                        a = m\n"
+        "                    else:\n"
+        "                        b = m\n"
+        "                d, k = min((p.distanceTo(q), k) for k, q in enumerate(marks[i]))\n"
+        "                seen[i][n] = k if d < 0.005 else None\n"
+        "        return seen[i]\n"
+        "    for i in TWISTS:\n"
+        "        a, b = corners(i), corners(i + 1)\n"
+        "        if (set(a.values()) != set(range(len(marks[i])))\n"
+        "                or any(b.get(n) != k for n, k in a.items())):\n"
+        "            return i\n"
+        "    return None\n"
+        "loft = None\n"
+        "sks, marks = [], {}\n"
+        "try:\n"
+        "    lin = host.features.loftFeatures.createInput(_newbody)\n"
+        "    for i, (kind, at, ps, corner, rounded) in enumerate(SECS):\n"
+        "        sk, ent = _section(i, kind, at, ps, corner)\n"
+        "        sks.append(sk)\n"
+        "        sec = lin.loftSections.add(ent)\n"
+        "        if kind == 'point' and rounded:\n"
+        "            sec.setPointTangentEndCondition(_real(1.0))\n"
+        "    lin.isSolid = True\n"
+        "    if TWISTS:\n"
+        "        # merged, rounded corners become one curve and are matched wrongly:\n"
+        "        # a 40 x 20 rectangle came out misshapen from 22 degrees of twist on\n"
+        "        lin.isTangentEdgesMerged = False\n"
+        "    loft = host.features.loftFeatures.add(lin)\n"
+        "    if loft is None or loft.bodies.count != 1:\n"
+        "        raise RuntimeError('the loft did not give one body')\n"
+        "    slip = _slipped(loft.bodies.item(0)) if TWISTS else None\n"
+        "    if slip is not None:\n"
+        "        raise RuntimeError('Fusion matched the corners of sections %d and %d wrongly, which '\n"
+        "                           'squashes the shape. Twist less there: put another section '\n"
+        "                           'half way between them' % (slip, slip + 1))\n"
+        "except Exception as _e:\n"
+        "    _gave_up('could not build the loft', _e)\n"
+        "if loft:\n"
+        "    loft.name = NAME\n"
+        "    body = loft.bodies.item(0)\n"
+        "    body.name = NAME\n"
+        "    for sk in sks:\n"
+        "        sk.isVisible = False\n"
+        "    lo, hi = body.boundingBox.minPoint, body.boundingBox.maxPoint\n"
+        "    box = [(a * 10.0, b * 10.0) for a, b in ((lo.x, hi.x), (lo.y, hi.y), (lo.z, hi.z))]\n"
+        "    print('loft %r through %d sections: %.1f mm^3, %.2f x %.2f x %.2f mm'\n"
+        "          % ((body.name, len(SECS), volume_of(body) * 1000.0)\n"
+        "             + tuple(b - a for a, b in box)))\n"
+        "    print('  x %.2f..%.2f  y %.2f..%.2f  z %.2f..%.2f'\n"
+        "          % tuple(v for ab in box for v in ab))\n"
+        "    want = sorted((SECS[0][1][UP], SECS[-1][1][UP]))\n"
+        "    if abs(box[UP][0] - want[0]) > 0.05 or abs(box[UP][1] - want[1]) > 0.05:\n"
+        "        print('*** WARNING: the loft runs from %.2f to %.2f mm along the axis, but the '\n"
+        "              'sections from %.2f to %.2f - look at it before going on ***'\n"
+        "              % (box[UP] + tuple(want)))\n"
+        "    if loft.healthState != 0 or not body.isSolid:\n"
+        "        print('*** WARNING: Fusion marks this loft unhealthy: %s ***'\n"
+        "              % _why(loft.errorOrWarningMessage))\n"
+    )
+    return _send(code, compact=False)
+
+
+@mcp.tool()
+def join_smooth(target_body: str, tool_bodies: str, radius_mm: float,
+                min_radius_mm: float = 1.0, component_name: str = "") -> str:
+    """Join bodies into target_body and round every joint between them, so
+    branches flow into each other instead of meeting at a hard crease. Finds the
+    joints itself - no edge picking. Bodies are named, tool_bodies
+    comma-separated, all in the same component and overlapping or touching.
+
+    Each joint gets its own fillet, starting at radius_mm and stepping down to
+    min_radius_mm until one fits; the radius each joint took is reported. A joint
+    that takes none stays a plain join, with the reason. radius_mm=0 only joins.
+
+    To give joints different sizes, call it more than once: first the branches to
+    each other (say 5 mm), then the result to its base plate (say 10 mm). For
+    joints that take a good radius, let a branch leave its parent at 50-60
+    degrees, at most 0.78 of the parent's radius, its seam facing away from the
+    joint (tapered_tube seam_dir)."""
+    target = target_body.strip()
+    tools = [t.strip() for t in tool_bodies.split(",") if t.strip()]
+    if not target or not tools:
+        return "ERROR: name the target_body and at least one of tool_bodies"
+    if target in tools or len(set(tools)) != len(tools):
+        return "ERROR: each body can be named only once"
+    if not 0 <= radius_mm <= 1000 or not 0 < min_radius_mm <= 1000:
+        return "ERROR: radius_mm must be from 0 to 1000, and min_radius_mm more than 0"
+    radii, r = [], float(radius_mm)
+    floor = min(float(min_radius_mm), r)
+    while r > floor * 1.001:
+        radii.append(round(r, 3))
+        r *= 0.75
+    if floor > 0:
+        radii.append(round(floor, 3))
+    if len(radii) > 25:
+        return "ERROR: min_radius_mm is too small for that radius_mm; it would try {} sizes".format(len(radii))
+    code = (
+        "CN = {!r}\nTARGET = {!r}\nTOOLS = {!r}\nRADII = {!r}     # mm, largest first\n"
+    ).format(component_name, target, tools, radii) + _ORGANIC_HEAD + _NAMED_BODY + (
+        "parts = [(n, _named(n)) for n in [TARGET] + TOOLS]\n"
+        "# Copies from before the join: they tell afterwards which body each face\n"
+        "# came from, and so which edges are joints.\n"
+        "_temp = adsk.fusion.TemporaryBRepManager.get()\n"
+        "was = [(n, _temp.copy(b)) for n, b in parts]\n"
+        "_room = [(c.boundingBox.minPoint.asArray(), c.boundingBox.maxPoint.asArray())\n"
+        "         for _n, c in was]\n"
+        "_on = adsk.fusion.PointContainment.PointOnPointContainment\n"
+        "n_before = host.bRepBodies.count\n"
+        "v_parts = sum(volume_of(b) for _n, b in parts)\n"
+        "joined = False\n"
+        "try:\n"
+        "    col = adsk.core.ObjectCollection.create()\n"
+        "    for _n, b in parts[1:]:\n"
+        "        col.add(b)\n"
+        "    cin = host.features.combineFeatures.createInput(parts[0][1], col)\n"
+        "    cin.operation = adsk.fusion.FeatureOperations.JoinFeatureOperation\n"
+        "    comb = host.features.combineFeatures.add(cin)\n"
+        "    comb.name = 'Join_' + TARGET\n"
+        "    apart = host.bRepBodies.count - (n_before - len(TOOLS))\n"
+        "    if apart:\n"
+        "        # Fusion calls this healthy and keeps the pieces as separate bodies\n"
+        "        raise RuntimeError('the bodies do not all touch: joining them would leave %d '\n"
+        "                           'separate pieces' % (apart + 1))\n"
+        "    joined = True\n"
+        "except Exception as _e:\n"
+        "    _gave_up('could not join', _e)\n"
+        "def _origin(face):\n"
+        "    p = face.pointOnFace\n"
+        "    a = p.asArray()\n"
+        "    # the box first: asking a curved body costs milliseconds, and there can be\n"
+        "    # a dozen bodies and a hundred faces\n"
+        "    return frozenset(n for (n, c), (lo, hi) in zip(was, _room)\n"
+        "                     if all(l - 1e-4 <= v <= h + 1e-4 for v, l, h in zip(a, lo, hi))\n"
+        "                     and c.pointContainment(p) == _on)\n"
+        "def _joint_edges():\n"
+        "    # edges between faces of two DIFFERENT original bodies: [(edge, pair)]\n"
+        "    b = _named(TARGET)\n"
+        "    src = dict((f.tempId, _origin(f)) for f in b.faces)\n"
+        "    out = []\n"
+        "    for e in b.edges:\n"
+        "        if e.faces.count != 2 or e.length < 1e-5:\n"
+        "            continue\n"
+        "        s, t = [src[f.tempId] for f in e.faces]\n"
+        "        if s and t and not (s & t):\n"
+        "            out.append((e, ' + '.join(sorted(['/'.join(sorted(s)), '/'.join(sorted(t))]))))\n"
+        "    return out\n"
+        "def _chains(edges):\n"
+        "    # edges that share an end belong to one joint\n"
+        "    out = []\n"
+        "    for e, pair in edges:\n"
+        "        ends = set(v.tempId for v in (e.startVertex, e.endVertex) if v)\n"
+        "        hit = [g for g in out if g[1] & ends]\n"
+        "        new = ([(e, pair)], ends)\n"
+        "        for g in hit:\n"
+        "            new = (g[0] + new[0], g[1] | new[1])\n"
+        "            out.remove(g)\n"
+        "        out.append(new)\n"
+        "    return [g[0] for g in out]\n"
+        "def _label(g):\n"
+        "    return ', '.join(sorted(set(pair for _e, pair in g)))\n"
+        "def _middle(e):\n"
+        "    ev = e.evaluator\n"
+        "    _ok, a, b = ev.getParameterExtents()\n"
+        "    return ev.getPointAtParameter((a + b) / 2.0)[1]\n"
+        "def _spot(g):\n"
+        "    ms, w = [(_middle(e), e.length) for e, _p in g], sum(e.length for e, _p in g)\n"
+        "    return tuple(sum(getattr(p, k) * l for p, l in ms) / w * 10.0 for k in 'xyz')\n"
+        "failed = []     # (label, spot, why) of joints no radius fitted\n"
+        "def _is_failed(g):\n"
+        "    lab, s = _label(g), _spot(g)\n"
+        "    return any(lab == f[0] and math.dist(s, f[1]) < 0.5 for f in failed)\n"
+        "def _todo():\n"
+        "    out = []\n"
+        "    for g in _chains(_joint_edges()):\n"
+        "        pairs = sorted(set(p for _e, p in g))\n"
+        "        if _is_failed(g) and len(pairs) > 1:\n"
+        "            # three bodies meeting: what fails as one may work pair by pair\n"
+        "            for p in pairs:\n"
+        "                out += _chains([x for x in g if x[1] == p])\n"
+        "        else:\n"
+        "            out.append(g)\n"
+        "    return [g for g in out if not _is_failed(g)]\n"
+        "def _has_flat(g):\n"
+        "    # sorts joints between curved faces first: they have the least room. By\n"
+        "    # length, since a tube's end cap often clips a corner of the joint.\n"
+        "    flat = sum(e.length for e, _p in g\n"
+        "               if any(adsk.core.Plane.cast(f.geometry) for f in e.faces))\n"
+        "    return flat > 0.5 * sum(e.length for e, _p in g)\n"
+        "def _tightest(g):\n"
+        "    worst = 180.0\n"
+        "    for e, _p in g:\n"
+        "        ev = e.evaluator\n"
+        "        _ok, a, b = ev.getParameterExtents()\n"
+        "        for k in range(9):\n"
+        "            p = ev.getPointAtParameter(a + (b - a) * (k + 0.5) / 9.0)[1]\n"
+        "            n = [f.evaluator.getNormalAtPoint(p)[1] for f in e.faces]\n"
+        "            d = n[0].x * n[1].x + n[0].y * n[1].y + n[0].z * n[1].z\n"
+        "            worst = min(worst, 180.0 - math.degrees(math.acos(max(-1.0, min(1.0, d)))))\n"
+        "    return worst\n"
+        "def _still(token):\n"
+        "    try:\n"
+        "        return any(x.isValid for x in design.findEntityByToken(token))\n"
+        "    except Exception:\n"
+        "        return False\n"
+        "def _round(g, r):\n"
+        "    # -> (volume added mm^3, areas of faces it swallowed); raises if it cannot\n"
+        "    v0 = volume_of(_named(TARGET))\n"
+        "    small = [(f.entityToken, f.area * 100.0) for f in _named(TARGET).faces\n"
+        "             if f.area * 100.0 < 4.0 * r * r and _origin(f)]\n"
+        "    col = adsk.core.ObjectCollection.create()\n"
+        "    for e, _p in g:\n"
+        "        col.add(e)\n"
+        "    fin = host.features.filletFeatures.createInput()\n"
+        "    fin.isRollingBallCorner = True\n"
+        "    fin.addConstantRadiusEdgeSet(col, _real(r / 10.0), True)\n"
+        "    f = host.features.filletFeatures.add(fin)\n"
+        "    b = _named(TARGET)\n"
+        "    if f.healthState != 0 or not b.isValid or not b.isSolid:\n"
+        "        raise RuntimeError(f.errorOrWarningMessage or 'the body came out broken')\n"
+        "    if host.bRepBodies.count != n_before - len(TOOLS):\n"
+        "        raise RuntimeError('it split the body')\n"
+        "    f.name = 'Round_%s_%d' % (TARGET, len(done) + 1)\n"
+        "    return (volume_of(b) - v0) * 1000.0, [a for t, a in small if not _still(t)]\n"
+        "done = []\n"
+        "n_joints = 0\n"
+        "if joined:\n"
+        "    print('joined %s into %r' % (', '.join(TOOLS), TARGET))\n"
+        "    todo = _todo() if RADII else []\n"
+        "    n_joints = len(todo)\n"
+        "    for _turn in range(4 * n_joints + 8):\n"
+        "        if not todo:\n"
+        "            break\n"
+        "        todo.sort(key=_has_flat)\n"
+        "        g = todo[0]\n"
+        "        lab, spot, edges = _label(g), _spot(g), len(g)\n"
+        "        short = min(e.length for e, _p in g) * 10.0\n"
+        "        try:\n"
+        "            gap = _tightest(g)\n"
+        "        except Exception:\n"
+        "            gap = None\n"
+        "        err, spare, took = None, None, None\n"
+        "        for r in RADII + [None]:\n"
+        "            last = r is None        # nothing fitted cleanly: the best of the rest\n"
+        "            if last:\n"
+        "                if spare is None:\n"
+        "                    break\n"
+        "                r = spare\n"
+        "            here = design.timeline.markerPosition\n"
+        "            try:\n"
+        "                # every try changes the ids, so find this joint again\n"
+        "                g = min((x for x in _todo() if _label(x) == lab),\n"
+        "                        key=lambda x: math.dist(_spot(x), spot))\n"
+        "                added, eaten = _round(g, r)\n"
+        "                if eaten and not last:\n"
+        "                    spare = spare or r\n"
+        "                    raise RuntimeError('it swallowed a small face')\n"
+        "                took = (r, added, eaten)\n"
+        "                break\n"
+        "            except Exception as _e:\n"
+        "                # the code is what explain_fillet_error looks up\n"
+        "                code = [w for w in _why(_e).split() if w.startswith('ASM_')]\n"
+        "                err = code[0] if code else _why(_e)\n"
+        "                _undo(here)\n"
+        "        if took:\n"
+        "            done.append(took[0])\n"
+        "            print('%s: %.4g mm fillet near (%.1f, %.1f, %.1f), %+.1f mm^3%s%s' % (\n"
+        "                (lab, took[0]) + spot + (took[1],\n"
+        "                '' if took[0] == RADII[0] else ' - %.4g did not fit' % RADII[0],\n"
+        "                '; it absorbed a face of %.3g mm^2' % max(took[2]) if took[2] else '')))\n"
+        "        else:\n"
+        "            failed.append((lab, spot))\n"
+        "            if ',' not in lab:      # several pairs are tried one by one next\n"
+        "                print('*** %s: NOT ROUNDED near (%.1f, %.1f, %.1f), nothing down to %.4g mm '\n"
+        "                      'fits. Last reason: %s ***' % ((lab,) + spot + (RADII[-1], err)))\n"
+        "                if gap is not None and gap < 50:\n"
+        "                    print('  The gap between the two is only %.0f degrees at its tightest. If the '\n"
+        "                          'tube only just touches, start it a few mm INSIDE the other body; '\n"
+        "                          'otherwise let it leave at a steeper angle, 50-60 degrees.' % gap)\n"
+        "                if edges > 1 and short < 3:\n"
+        "                    print('  The joint is cut into %d edges, the shortest %.2f mm: a tube seam '\n"
+        "                          'or another face runs through it. Turn the seam away with '\n"
+        "                          'tapered_tube(seam_dir=...).' % (edges, short))\n"
+        "        todo = _todo()\n"
+        "    b = _named(TARGET)\n"
+        "    if RADII and not n_joints:\n"
+        "        print('*** WARNING: no edge between the bodies was found to round ***')\n"
+        "    elif RADII:\n"
+        "        print('rounded %d joint(s), %d left as they are' % (len(done), len(todo) + len(\n"
+        "            [f for f in failed if ',' not in f[0]])))\n"
+        "    print('%r: %.1f mm^3 (parts before: %.1f), %d faces, solid %s' % (\n"
+        "        b.name, volume_of(b) * 1000.0, v_parts * 1000.0, b.faces.count, b.isSolid))\n"
+    )
+    return _send(code, compact=False)
+
+
+# plane: (which world axes a and b are, which axis the solid grows along, name)
+_OUTLINE_PLANES = {"xy": (0, 1, 2, "xYConstructionPlane"), "xz": (0, 2, 1, "xZConstructionPlane"),
+                   "yz": (1, 2, 0, "yZConstructionPlane")}
+
+
+def _outline(spec, scale: float = 1.0) -> dict:
+    """An outline as the caller writes it -> {"circle": (centre, r)}, {"closed":
+    points} for one smooth closed curve, or {"v": corners, "s": segments}, where
+    segment i runs from corner i to the next one: ("line",), ("arc", middle) or
+    ("curve", points between, tangent at its start, tangent at its end). In mm."""
+    import math as _m
+
+    def pt(v, what="a point"):
+        return tuple(c * scale for c in _vec(v, 2, what))
+
+    def size(v, what):
+        v = _finite(v) * scale
+        if v < 0.01:
+            raise ValueError("{} must be at least 0.01 mm".format(what))
+        return v
+    if isinstance(spec, dict):
+        shape = next((k for k in ("circle", "rect", "slot", "smooth") if k in spec), None)
+        extra = {"rect": {"corner"}, "slot": {"width"}}.get(shape, set())
+        if shape is None or set(spec) - {shape} - extra:
+            raise ValueError("a whole shape is one of {{\"circle\": [a,b,r]}}, {{\"rect\": [a0,b0,a1,b1], "
+                             "\"corner\": r}}, {{\"slot\": [a0,b0,a1,b1], \"width\": w}}, "
+                             "{{\"smooth\": [[a,b],...]}} (got {})".format(sorted(spec)))
+        if shape == "circle":
+            a, b, r = _vec(spec["circle"], 3, "circle")
+            return {"circle": (pt([a, b]), size(r, "the radius"))}
+        if shape == "smooth":
+            ps = [pt(p) for p in spec["smooth"]]
+            if len(ps) > 1 and _m.dist(ps[0], ps[-1]) < 1e-6:
+                ps.pop()                        # it closes itself
+            if len(ps) < 3:
+                raise ValueError("smooth needs at least 3 points")
+            return {"closed": ps}
+        a0, b0, a1, b1 = _vec(spec[shape], 4, shape)
+        if shape == "rect":
+            r = _finite(spec.get("corner", 0))
+            return _outline([[a0, b0, r], [a1, b0, r], [a1, b1, r], [a0, b1, r]], scale)
+        w, n = _finite(spec.get("width", 0)) / 2, _m.dist((a0, b0), (a1, b1))
+        if w <= 0 or n <= 0:
+            raise ValueError("a slot needs a width and two different ends")
+        u, v = (a1 - a0) / n * w, (b1 - b0) / n * w
+        return _outline([[a0 + v, b0 - u], [a1 + v, b1 - u],
+                         {"arc": [[a1 + u, b1 + v], [a1 - v, b1 + u]]}, [a0 - v, b0 + u],
+                         {"arc": [[a0 - u, b0 - v], [a0 + v, b0 - u]]}], scale)
+    if not isinstance(spec, list) or not 2 <= len(spec) <= 2000:
+        raise ValueError("an outline is a list of 2 to 2000 steps, or a whole shape")
+    pts, radii, how = [], [], []                # how[i]: the way INTO corner i
+    for i, it in enumerate(spec):
+        what = "step {}".format(i)
+        if isinstance(it, list):
+            if len(it) not in (2, 3):
+                raise ValueError("{}: a corner is [a, b] or [a, b, radius]".format(what))
+            pts.append(pt(it[:2], what))
+            radii.append(_finite(it[2]) * scale if len(it) == 3 else 0.0)
+            how.append(("line",))
+        elif isinstance(it, dict) and set(it) == {"arc"} and i:
+            if not isinstance(it["arc"], list) or len(it["arc"]) != 2:
+                raise ValueError("{}: arc is [[a,b] on the way, [a,b] at the end]".format(what))
+            mid, end = (pt(q, what) for q in it["arc"])
+            pts.append(end)
+            radii.append(0.0)
+            how.append(("arc", mid))
+        elif isinstance(it, dict) and "curve" in it and not set(it) - {"curve", "tangent"} and i:
+            ps = [pt(q, what) for q in it["curve"]]
+            tan = it.get("tangent", "")
+            if len(ps) < 2 or tan not in ("", "start", "end", "both"):
+                raise ValueError("{}: curve needs 2 or more points, and tangent is 'start', "
+                                 "'end' or 'both'".format(what))
+            pts.append(ps[-1])
+            radii.append(0.0)
+            how.append(("curve", ps[:-1], tan in ("start", "both"), tan in ("end", "both")))
+        else:
+            raise ValueError("{}: a step is [a, b], [a, b, radius], {{\"arc\": [[a,b],[a,b]]}} or "
+                             "{{\"curve\": [[a,b],...]}}; the first one is a corner".format(what))
+    if _m.dist(pts[0], pts[-1]) < 1e-6:         # it came back by itself
+        how[0] = how.pop()
+        radii[0] = max(radii[0], radii.pop())
+        pts.pop()
+    n = len(pts)
+    if n < 2 or (n == 2 and how[0] == how[1] == ("line",)):
+        raise ValueError("the outline encloses nothing")
+    for i in range(n):
+        if _m.dist(pts[i - 1], pts[i]) < 1e-6:
+            raise ValueError("two steps in a row end at the same point ({:g}, {:g})".format(*pts[i]))
+    # round the corners: a tangent arc between two straight lines
+    cut, arcs = [0.0] * n, [None] * n
+    for i, r in enumerate(radii):
+        if r < 0 or (r and not (how[i][0] == how[(i + 1) % n][0] == "line")):
+            raise ValueError("a corner radius must be positive and between two straight lines")
+        if r:
+            p, a, b = pts[i], pts[i - 1], pts[(i + 1) % n]
+            u, v = ([(q - o) / _m.dist(p, e) for q, o in zip(e, p)] for e in (a, b))
+            half = _m.acos(max(-1.0, min(1.0, u[0] * v[0] + u[1] * v[1]))) / 2
+            if half > _m.pi / 2 - 1e-4:
+                continue                        # straight on: nothing to round
+            if half < 1e-3:
+                raise ValueError("the corner at ({:g}, {:g}) folds back on itself".format(*p))
+            cut[i] = r / _m.tan(half)
+            s = [c + d for c, d in zip(u, v)]
+            k = (r / _m.sin(half) - r) / _m.hypot(*s)
+            arcs[i] = tuple([o + d * cut[i] for o, d in zip(p, w)] for w in (u, v)) + (
+                [o + d * k for o, d in zip(p, s)],)
+    for i in range(n):
+        gap = _m.dist(pts[i - 1], pts[i]) - cut[i - 1] - cut[i]
+        if gap < -1e-6:
+            raise ValueError("the corner radii at ({:g}, {:g}) and ({:g}, {:g}) need {:.2f} mm more "
+                             "than the side between them has".format(*(pts[i - 1] + pts[i] + (-gap,))))
+    v, s = [], []
+    for i in range(n):
+        if arcs[i]:
+            v += [tuple(arcs[i][0]), tuple(arcs[i][1])]
+            s.append(("arc", tuple(arcs[i][2])))
+        else:
+            v.append(pts[i])
+        s.append(how[(i + 1) % n])
+    # radii that use up a whole side leave a line of no length: drop it
+    keep = [i for i in range(len(v)) if not (s[i] == ("line",)
+                                            and _m.dist(v[i], v[(i + 1) % len(v)]) < 1e-6)]
+    return {"v": [v[i] for i in keep], "s": [s[i] for i in keep]}
+
+
+@mcp.tool()
+def extrude_profile(outline_json: str, distance: float | str, name: str = "Part",
+                    operation: str = "new", plane: str = "xy", offset: float = 0.0,
+                    holes_json: str = "", target_body: str = "", symmetric: bool = False,
+                    units: str = "mm", component_name: str = "") -> str:
+    """Draw an outline from lines, arcs and curves and extrude it: the start of
+    most parts. The result is measured, and nothing is kept if it is not right.
+
+    outline_json: the steps around the shape, in the plane's own axes ('xy': [x,y],
+    'xz': [x,z], 'yz': [y,z]). It starts with a corner and closes itself.
+      [a, b]                     straight to this corner
+      [a, b, radius]             the same, with the corner rounded
+      {"arc": [[a,b], [a,b]]}    an arc: a point on the way, then its end
+      {"curve": [[a,b], ...]}    a smooth curve through points, up to its end; add
+                                 "tangent": "start", "end" or "both" to make it run
+                                 smoothly into the line before / after it
+    or one whole shape: {"circle": [a,b,r]}, {"rect": [a0,b0,a1,b1], "corner": r},
+    {"slot": [a0,b0,a1,b1], "width": w}, {"smooth": [[a,b],...]} (a closed curve).
+    holes_json: a list of outlines to leave open.
+
+    distance: a number, an expression such as "hook_width" or "wall * 2" (stays
+      linked to the parameter), or "all" to cut right through. It runs along the
+      third axis, + or -, starting at `offset`; symmetric=True: half to each side.
+    operation: 'new' body called `name`; or 'join', 'cut', 'intersect' with
+      target_body, which leaves every other body alone.
+    units: 'mm' or 'in', for all the numbers here."""
+    if operation not in ("new", "join", "cut", "intersect"):
+        return "ERROR: operation must be 'new', 'join', 'cut' or 'intersect'"
+    if (operation == "new") == bool(target_body):
+        return ("ERROR: a new body takes no target_body" if target_body else
+                "ERROR: {} needs target_body, the name of the body to change".format(operation))
+    if plane.lower() not in _OUTLINE_PLANES:
+        return "ERROR: plane must be 'xy', 'xz' or 'yz' (got {!r})".format(plane)
+    if units not in ("mm", "in"):
+        return "ERROR: units must be 'mm' or 'in'"
+    scale = 25.4 if units == "in" else 1.0
+    ia, ib, up, base = _OUTLINE_PLANES[plane.lower()]
+    loops = []
+    try:
+        specs = [("outline_json", _json.loads(outline_json))]
+        if holes_json:
+            holes = _json.loads(holes_json)
+            if not isinstance(holes, list) or len(holes) > 500:
+                raise ValueError("holes_json must be a list of up to 500 outlines")
+            specs += [("hole {}".format(i), h) for i, h in enumerate(holes)]
+        for what, spec in specs:
+            try:
+                loops.append(_outline(spec, scale))
+            except (ValueError, TypeError) as e:
+                raise ValueError("{}: {}".format(what, e))
+        offset = _finite(offset) * scale
+        dist = distance.strip() if isinstance(distance, str) else distance
+        try:
+            dist = float(dist)
+        except ValueError:
+            pass
+        if not isinstance(dist, str):
+            dist = _finite(dist) * scale
+            if abs(dist) < 0.001:
+                raise ValueError("distance must not be 0")
+        elif not dist:
+            raise ValueError("distance is empty")
+        if dist == "all" and operation != "cut":
+            raise ValueError("distance 'all' is for cuts")
+    except (ValueError, TypeError) as e:
+        return "ERROR: {}".format(e)
+
+    def world(q):
+        w = [0.0, 0.0, 0.0]
+        w[ia], w[ib] = q
+        return tuple(w)
+    for lp in loops:
+        if "circle" in lp:
+            lp["circle"] = (world(lp["circle"][0]), lp["circle"][1])
+        elif "closed" in lp:
+            lp["closed"] = [world(q) for q in lp["closed"]]
+        else:
+            lp["v"] = [world(q) for q in lp["v"]]
+            lp["s"] = [("arc", world(s[1])) if s[0] == "arc" else
+                       ("curve", [world(q) for q in s[1]], s[2], s[3]) if s[0] == "curve" else s
+                       for s in lp["s"]]
+    code = (
+        "CN = {!r}\nLOOPS = {!r}\nDIST = {!r}\nNAME = {!r}\nOP = {!r}\nTARGET = {!r}\n"
+        "OFFSET = {!r}\nUP = {!r}\nSYMMETRIC = {!r}\n"
+    ).format(component_name, loops, dist, name.strip() or "Part", operation, target_body.strip(),
+             offset, up, bool(symmetric)) + _ORGANIC_HEAD + _NAMED_BODY + (
+        "target = _named(TARGET) if TARGET else None\n"
+        "if isinstance(DIST, str) and DIST != 'all' and not design.unitsManager.isValidExpression(DIST, 'mm'):\n"
+        "    raise RuntimeError('distance %r is neither a number nor an expression Fusion knows. '\n"
+        "                       'Parameters: %s' % (DIST, ', '.join(\n"
+        "                       p.name for p in design.userParameters) or 'none'))\n"
+        "def _draw(sk):\n"
+        "    def flat(p):\n"
+        "        q = sk.modelToSketchSpace(_pt(*[v / 10.0 for v in p]))\n"
+        "        if abs(q.z) > 1e-6:\n"
+        "            raise RuntimeError('the outline is not on its plane')\n"
+        "        q.z = 0\n"
+        "        return q\n"
+        "    def curve(items):\n"
+        "        col = adsk.core.ObjectCollection.create()\n"
+        "        for q in items:\n"
+        "            col.add(q)\n"
+        "        return cs.sketchFittedSplines.add(col)\n"
+        "    cs, smooth, held = sk.sketchCurves, [], []\n"
+        "    sk.isComputeDeferred = True\n"
+        "    for loop in LOOPS:\n"
+        "        if 'circle' in loop:\n"
+        "            cs.sketchCircles.addByCenterRadius(flat(loop['circle'][0]), loop['circle'][1] / 10.0)\n"
+        "            continue\n"
+        "        if 'closed' in loop:\n"
+        "            curve([flat(p) for p in loop['closed']]).isClosed = True\n"
+        "            continue\n"
+        "        # shared corner points: ends that merely lie on each other can leave the\n"
+        "        # outline open\n"
+        "        at = [sk.sketchPoints.add(flat(p)) for p in loop['v']]\n"
+        "        held += at\n"
+        "        drawn = []\n"
+        "        for i, s in enumerate(loop['s']):\n"
+        "            a, b = at[i], at[(i + 1) % len(at)]\n"
+        "            if s[0] == 'line':\n"
+        "                drawn.append(cs.sketchLines.addByTwoPoints(a, b))\n"
+        "            elif s[0] == 'arc':\n"
+        "                drawn.append(cs.sketchArcs.addByThreePoints(a, flat(s[1]), b))\n"
+        "            else:\n"
+        "                c = curve([a] + [flat(p) for p in s[1]] + [b])\n"
+        "                held += list(c.fitPoints)\n"
+        "                drawn.append(c)\n"
+        "        for i, s in enumerate(loop['s']):\n"
+        "            if s[0] == 'curve':\n"
+        "                smooth += [(drawn[i], drawn[i - 1])] if s[2] else []\n"
+        "                smooth += [(drawn[i], drawn[(i + 1) % len(drawn)])] if s[3] else []\n"
+        "    sk.isComputeDeferred = False\n"
+        "    # hold every point, so that nothing moves when the ends are made tangent\n"
+        "    for p in held:\n"
+        "        p.isFixed = True\n"
+        "    for c, d in smooth:\n"
+        "        sk.geometricConstraints.addTangent(c, d)\n"
+        "    n = len(LOOPS)\n"
+        "    full = [p for p in sk.profiles if p.profileLoops.count == n]\n"
+        "    if sk.profiles.count != n or len(full) != 1:\n"
+        "        raise RuntimeError('the outline encloses %d areas instead of %d - does it cross '\n"
+        "                           'itself%s?' % (sk.profiles.count, n, ', or does a hole reach over '\n"
+        "                           'its edge or another hole' if n > 1 else ''))\n"
+        "    return full[0]\n"
+        "ext = None\n"
+        "try:\n"
+        "    n0 = host.bRepBodies.count\n"
+        "    names0 = [b.name for b in host.bRepBodies]\n"
+        "    v0 = volume_of(target) if target else 0.0\n"
+        "    sk = host.sketches.add(host." + base + ")\n"
+        "    sk.name = 'Outline_' + NAME\n"
+        "    prof = _draw(sk)\n"
+        "    area = prof.areaProperties().area\n"
+        "    ops = adsk.fusion.FeatureOperations\n"
+        "    ein = host.features.extrudeFeatures.createInput(prof, {\n"
+        "        'new': ops.NewBodyFeatureOperation, 'join': ops.JoinFeatureOperation,\n"
+        "        'cut': ops.CutFeatureOperation, 'intersect': ops.IntersectFeatureOperation}[OP])\n"
+        "    if OFFSET:\n"
+        "        ein.startExtent = adsk.fusion.OffsetStartDefinition.create(_real(OFFSET / 10.0))\n"
+        "    if DIST == 'all':\n"
+        "        # setAllExtent(Symmetric) cuts one side of the plane only, and is healthy\n"
+        "        every = adsk.fusion.ThroughAllExtentDefinition.create\n"
+        "        ein.setTwoSidesExtent(every(), every())\n"
+        "    else:\n"
+        "        far = (adsk.core.ValueInput.createByString(DIST) if isinstance(DIST, str)\n"
+        "               else _real(DIST / 10.0))\n"
+        "        if SYMMETRIC:\n"
+        "            ein.setSymmetricExtent(far, True)\n"
+        "        else:\n"
+        "            ein.setDistanceExtent(False, far)\n"
+        "    if target:\n"
+        "        ein.participantBodies = [target]\n"
+        "    ext = host.features.extrudeFeatures.add(ein)\n"
+        "    ext.name = NAME\n"
+        "    more = host.bRepBodies.count - n0\n"
+        "    if OP == 'new':\n"
+        "        if ext.healthState != 0 or more != 1:\n"
+        "            raise RuntimeError(_why(ext.errorOrWarningMessage) or 'no single body came out')\n"
+        "        body = ext.bodies.item(0)\n"
+        "        body.name = NAME\n"
+        "        tall = (abs(DIST) / 10.0 if not isinstance(DIST, str) else\n"
+        "                abs(design.unitsManager.evaluateExpression(DIST, 'mm')))\n"
+        "        if abs(volume_of(body) - area * tall) > 1e-3 * area * tall:\n"
+        "            raise RuntimeError('the body has %.1f mm^3 where the outline gives %.1f'\n"
+        "                               % (volume_of(body) * 1000, area * tall * 1000))\n"
+        "    else:\n"
+        "        body = _named(TARGET)\n"
+        "        # a cut can leave several pieces; what is gone is what none of them has\n"
+        "        mine = [b for b in host.bRepBodies if b.name == TARGET or b.name not in names0]\n"
+        "        change = sum(volume_of(b) for b in mine) - v0\n"
+        "        if OP == 'join' and (more or body.lumps.count != 1):\n"
+        "            # healthy to Fusion, which leaves the new part as a loose body\n"
+        "            raise RuntimeError('the outline does not touch %r, so there is nothing to '\n"
+        "                               'join it to' % TARGET)\n"
+        "        if OP != 'join' and not more and abs(change) < 1e-9:\n"
+        "            raise RuntimeError('the outline does not reach into %r: nothing would be cut' % TARGET)\n"
+        "        if ext.healthState != 0:\n"
+        "            raise RuntimeError(_why(ext.errorOrWarningMessage))\n"
+        "except Exception as _e:\n"
+        "    _gave_up('could not extrude %r' % NAME, _e)\n"
+        "    ext = None\n"
+        "if ext:\n"
+        "    sk.isVisible = False\n"
+        "    lo, hi = [q.asArray() for q in (body.boundingBox.minPoint, body.boundingBox.maxPoint)]\n"
+        "    if OP == 'new':\n"
+        "        print('new body %r: %.1f mm^3' % (body.name, volume_of(body) * 1000))\n"
+        "    else:\n"
+        "        print('%s %r: %r changed by %+.1f mm^3, now %.1f mm^3'\n"
+        "              % (OP, NAME, body.name, change * 1000, volume_of(body) * 1000))\n"
+        "        if OP == 'join' and abs(change) < 1e-9:\n"
+        "            print('*** WARNING: %r lies completely inside %r - joining it changed nothing ***'\n"
+        "                  % (NAME, TARGET))\n"
+        "        if more > 0:\n"
+        "            print('NOTE: this split %r into %d bodies: %s' % (TARGET, more + 1, ', '.join(\n"
+        "                  '%r %.1f mm^3' % (b.name, volume_of(b) * 1000) for b in mine)))\n"
+        "    print('  x %.2f..%.2f  y %.2f..%.2f  z %.2f..%.2f, %d faces' % (tuple(\n"
+        "          v * 10 for ab in zip(lo, hi) for v in ab) + (body.faces.count,)))\n"
+    )
     return _send(code, compact=False)
 
 
@@ -3324,7 +5967,6 @@ def run_batch(operations_json: str, stop_on_error: bool = True) -> str:
 
     Use for any sequence of 3+ known operations. Not for steps whose arguments
     depend on the result of an earlier step - those genuinely need round trips."""
-    import json as _json
     try:
         ops = _json.loads(operations_json)
         if not isinstance(ops, list) or not ops:
@@ -3341,6 +5983,9 @@ def run_batch(operations_json: str, stop_on_error: bool = True) -> str:
     # Validate EVERYTHING before entering collection mode, so an invalid batch
     # cannot cause any side effect at all.
     for i, op in enumerate(ops):
+        if not isinstance(op, dict) or not isinstance(op.get("args") or {}, dict):
+            return ('ERROR: op {}: each operation must be {{"tool": name, "args": '
+                    '{{...}}}} (got {!r})'.format(i, op))
         nm = op.get("tool")
         if nm not in registry:
             return "ERROR: op {}: unknown tool {!r}".format(i, nm)
@@ -3352,30 +5997,27 @@ def run_batch(operations_json: str, stop_on_error: bool = True) -> str:
                     "and safety checks are not swallowed.".format(i, nm))
 
     fragments = []
-    _batch_lock.acquire()
-    _batch_buf.clear()
-    _batch_mode[0] = True
+    buf = _batch.buf = []
     try:
         for i, op in enumerate(ops):
             name = op.get("tool")
             args = op.get("args") or {}
             fn = registry.get(name)
-            before = len(_batch_buf)
+            before = len(buf)
             try:
                 res = fn(**args)
             except TypeError as e:
                 return "ERROR: op {} ({}): bad arguments - {}".format(i, name, e)
             except Exception as e:
                 return "ERROR: op {} ({}): {}".format(i, name, e)
-            if len(_batch_buf) == before:
+            if len(buf) == before:
                 # the tool validated its arguments and refused before
                 # generating any code - pass its own message through
                 return ("ERROR: op {} ({}) was rejected before anything ran: {}"
                         .format(i, name, res))
-            fragments.append((i, name, _batch_buf[before]))
+            fragments.append((i, name, buf[before]))
     finally:
-        _batch_mode[0] = False
-        _batch_lock.release()
+        _batch.buf = None
 
     # Each op runs as its own compiled string. It used to be re-indented into
     # a try: block, which rewrote multi-line string literals inside
@@ -3404,7 +6046,7 @@ def run_batch(operations_json: str, stop_on_error: bool = True) -> str:
         "        with _mcp_cl.redirect_stdout(_mcp_t):\n"
         "            exec(compile(_mcp_src, '<batch op %d: %s>' % (_mcp_i, _mcp_name),\n"
         "                         'exec'), globals())\n"
-        "    except Exception as _mcp_be:\n"
+        "    except (Exception, SystemExit) as _mcp_be:\n"
         "        print('*** op %d (%s) FAILED: %s' % (_mcp_i, _mcp_name, str(_mcp_be)[:150]))\n"
         "        print(_mcp_tb.format_exc()[-400:])\n"
         "        if _MCP_STOP:\n"
@@ -3431,14 +6073,15 @@ def run_batch(operations_json: str, stop_on_error: bool = True) -> str:
 @mcp.tool()
 def fusion_help(topic: str = "topics") -> str:
     """On-demand reference, so the detail does not sit in every tool schema on
-    every request. Topics: 'helpers', 'planes', 'traps', 'workflow', 'topics'."""
+    every request. Topics: 'helpers', 'planes', 'parts', 'organic', 'traps',
+    'workflow', 'topics'."""
     T = {
-"topics": "Topics: helpers | planes | traps | workflow",
+"topics": "Topics: helpers | planes | parts | organic | traps | workflow",
 "helpers": """Injected into run_fusion_code / run_fusion_code_safe (no import):
 UNITS      mm(x) cm(x) to_mm(x) to_mm2(a) to_mm3(v)
 POINTS     P_xy(x,y) P_xz(x,z) P_yz(y,z)   <- world mm in, sketch point out
 CHECKS     assert_scale(max_mm=2000)  verify_plane_mapping(sketch)
-VOLUME     total_volume()  body_count()  capture_state(target_body)
+VOLUME     volume_of(body)  total_volume()  body_count()  capture_state(target_body)
            report_volume_delta(before, label, target_body)
            fillet_volume_sanity(r_mm, edge_len_mm, delta_cm3)
 FACES      smallest_faces(body, n=5)  sliver_face_count(body, min_area_mm2=0.05)
@@ -3446,7 +6089,8 @@ EDGES      edge_ok(e)  safe_edges(body)  edge_face_pair(e)
 SKETCH     log_sketch_areas(sketch)  path_report(path)
 EDIT       delete_face(face)  retire_body(body)  refresh_geometry()
 TEMP BREP  tbm()  commit_tool_body(tool_temp, target_body)
-MISC       progress(msg)   _require_design()""",
+LOOKUP     find_component(name)  find_occurrence(name)   (raise on a miss)
+MISC       progress(msg)   _require_design()   math (already imported)""",
 "planes": """Measured sketch-plane mappings on this build:
   XY   sketch(u,v) -> world(u,  v,  0)      helper P_xy(x,y)
   XZ   sketch(u,v) -> world(u,  0, -v)      helper P_xz(x,z)
@@ -3455,10 +6099,72 @@ The YZ row is sketch X -> world -Z, NOT world Y. A wrong mapping produces a body
 with a correct bounding box and correct profile area, so it stays invisible for
 several operations. On an offset/tangent plane call verify_plane_mapping(sketch)
 or sketch_axis_map() - local axes rarely match world.""",
+"parts": """Parts, from tools that check themselves:
+1. extrude_profile for anything with an outline: corners [a,b], rounded corners
+   [a,b,radius], arcs, smooth curves, or one circle / rect / slot. The numbers are
+   world coordinates ('xz' takes [x,z]), so there is no sketch mapping to get wrong.
+   distance may be an expression ("wall * 2") or "all" for a cut right through.
+2. fillet_edges_smart(3, body_name="Hook", pick_json='{"corner": "outside",
+   "touching": "Board", "expect": 2}'). Always say how many edges you expect: another
+   number is an error with a list of the edges, and nothing is filleted.
+   select_edges takes the same criteria and only looks.
+3. print_check() before exporting: walls, slots, overhangs, bed size, gaps between
+   parts, and which side up prints best. It changes nothing.
+4. export_3mf, or export_stl(tolerance_mm=0.02).""",
+"organic": """Organic shapes, from tools that check themselves:
+1. tapered_tube per branch, each its own named body. loft_sections for vases,
+   handles and bodies that change shape. Batch them with run_batch.
+2. join_smooth(trunk, "limb1,limb2,...", 5) joins the branches and rounds every
+   fork; then join_smooth(plate, trunk, 10) for the landing. Joints between tubes
+   take 3-6 mm, landings on a flat face 8-12 mm.
+3. A joint that stays NOT ROUNDED: melt_join(trunk, "limb1,limb2", 5) melts the
+   bodies into one mesh with every joint rounded, at any angle. A mesh cannot be
+   edited, so it comes last; the bodies stay, hidden, and a second call with the same
+   name replaces the mesh. Holes through a joint go in as cut_bodies.
+4. shell_body to hollow (before melting); print_check; export_3mf or
+   export_stl(tolerance_mm=0.02) to print.
+What decides whether a fork can be rounded:
+- the branch leaves its parent at 50-60 degrees; at 15-35 little or nothing fits
+- its start radius is at most 0.78 of the parent's radius there
+- it starts ON the parent's centre line, and a landing starts a few mm INSIDE the
+  plate: a tube that only just touches leaves a gap no fillet can fill
+- no tube seam runs through the joint (tapered_tube seam_dir)
+- it does not run closer than ~9 mm under a face it lands on
+Tubes: the centre line may bend no tighter than the tube's own radius.
+Lofts: sections in order; twist in steps of at most a quarter of the pattern's
+repeat (8 flutes repeat every 45 degrees: 11.25), or flutes fade between sections.
+Overlapping struts look best evenly tapered; bulges along them read as lumps.""",
 "traps": """API traps on this build:
+- Fusion pins the first component to its parent (isGroundToParent). Setting its
+  transform2 is then ignored without a word: clear the flag first, read back after.
+- An extrude's positive direction is +z on XY, +y on XZ, +x on YZ.
+- An extrude that cuts nothing is only a warning (healthState 1), and a cut can
+  leave one body in two pieces: compare volumes and count the bodies.
+- BRepBody.convexEdges also lists smooth edges, where nothing sticks out. Compare the two face normals at the edge.
+- A temporary body reports its centre of mass as 0,0,0.
+- A sweep's taperAngle is rounded to the digits of the user's angle preference
+  (0.1 deg) when the sweep is created, in any form, and when .value is set. Set
+  sweep.taperAngle.expression afterwards to get the exact angle.
+- ExportManager.execute() returns True without exporting: a mesh body gives no
+  file, a hidden solid none or an empty 3MF. STL ignores meshRefinement and
+  surfaceDeviation, and a visible mesh body joins the file of a single solid.
+  Use export_stl / export_3mf, or body.meshManager.createMeshCalculator(), whose
+  maxNormalDeviation is in DEGREES.
+- A Join of bodies that do not touch is healthy and leaves them apart: count the
+  bodies. A loft through sections out of order is healthy and cut short.
+- A tapered sweep along a spline through points in a straight line can fail with
+  ASM_DR_ANGLE_OR. Use a line.
 - TimelineObject has no deleteMe; use tl.item(i).entity.deleteMe().
-- Bodies from BaseFeature go STALE after finishEdit -> re-fetch by name, or you
-  get ALL_TOOL_BODY_REFERENCE_LOST.
+- bRepBodies.add(temp, baseFeature) returns a body that is only good until
+  finishEdit; after it, take baseFeature.bodies.item(0). Not by name: the
+  finished body is named differently, so the old name can match ANOTHER body.
+- findByTempId RAISES ('invalid argument tempId') for an id that is gone.
+- fireCustomEvent returns False even when the event is queued and delivered.
+- Sketch.projectToSurface refuses curves of the SAME sketch: project into a new
+  one. It returns an empty list even when it worked - count sketchCurves.
+- camera.viewOrientation turns the view an event cycle LATER; set isFitView =
+  True on the same camera to turn at once. Change cameraType in an assignment of
+  its own, or the extents / eye distance set with it are lost.
 - Sketch entity properties return FRESH wrappers: `is` comparison is ALWAYS
   False. Compare .geometry coords. Print path.count after Path.create.
 - addByCenterStartSweep normalizes start/end with a negative sweep angle.
@@ -3467,7 +6173,38 @@ or sketch_axis_map() - local axes rarely match world.""",
   edge_ok(e).
 - app.data can be dead all session: open_document/list_recent_designs cannot be
   worked around; save_document falls back to doc.save().
-- computeAll() does not guarantee fresh body.volume - use refresh_geometry().""",
+- computeAll() does not guarantee fresh body.volume - use refresh_geometry().
+- body.volume is measured again on every read and can take SECONDS on lofted or
+  shelled spline bodies. Use the volume_of(body) helper: same figure, ~0 ms.
+- Viewport.fit() animates for ~0.55 s. Setting isFitView = True on the camera you
+  assign fits it at once.
+- setAllExtent(SymmetricExtentDirection) cuts ONE side of the sketch plane only,
+  and reports healthy. For a cut right through use setTwoSidesExtent(
+  ThroughAllExtentDefinition.create(), ThroughAllExtentDefinition.create()).
+- ExtrudeFeatureInput.setSymmetricExtent(dist, True): dist is the TOTAL
+  length, split half each side - not the distance per side.
+- Toggling body visibility (isLightBulbOn) marks the document modified, and
+  restoring it does not clear the flag.
+- app.data.activeProject can raise InternalValidationError for a whole session
+  while app.data.activeHub.dataProjects still works - save_document and
+  list_recent_designs fall back to the hub's projects.
+- Right after a save-as, doc.dataFile raises InternalValidationError for a few
+  seconds. Poll; do not conclude the document is unsaved.
+- A save-as on a document that was itself just save-as'd can return True and
+  create NO cloud file ("Failed to get temporary file"; a following STL export
+  raises InternalValidationError). Recover: export_f3d, upload the .f3d in the
+  UI (or folder.uploadFile), open it, close the stuck copy with close(False).
+- Version numbers lag a save by seconds: confirm against the cloud folder
+  (dataFiles[...].latestVersionNumber, polled), not doc.isModified.
+- Fusion moves joint geometry ONE onto geometry TWO: the grounded base must be
+  the second. A part can be 'grounded to parent' (isGroundToParent) with
+  isGrounded False and still be fixed.
+- ConstructionPoints from a raw Point3D raise 'Environment is not supported' in
+  parametric designs - use a sketch point (or a vertex).
+- A Part design holds ONE component; components and joints need an Assembly.
+- Y-up designs: ViewCube views follow the design's up axis, but model-space
+  tools (create_box extrudes +Z, drill_hole cuts from max Z, 'top' faces)
+  use the model's Z regardless.""",
 "workflow": """Efficient session shape:
 1. document_report() once - confirm which document you are in.
 2. Batch known sequences with run_batch (N round trips -> 1).

@@ -166,6 +166,26 @@ def test_rejected_joint_leaves_no_helper_sketches(srv, captured):
     assert a.component.sketches.items == [] and b.component.sketches.items == []
 
 
+def test_a_rejected_joint_input_leaves_no_helper_sketches_either(srv, captured):
+    ns, a, b, root = env("solve")
+
+    def refuse(ga, gb):
+        raise RuntimeError("bad geometry")
+    root.joints.createInput = refuse
+    with pytest.raises(RuntimeError, match="bad geometry"):
+        run(at_point(srv, captured), ns)
+    assert a.component.sketches.items == [] and b.component.sketches.items == []
+
+
+def test_list_joints_includes_nested_and_as_built(srv, captured):
+    def j(name, t):
+        return SimpleNamespace(name=name, jointMotion=SimpleNamespace(jointType=t))
+    root = SimpleNamespace(joints=[], allJoints=[j("Hinge", 1)], allAsBuiltJoints=[j("Weld", 0)])
+    srv.list_joints()
+    out = run(captured[0], {"_require_design": lambda: SimpleNamespace(rootComponent=root)})
+    assert "Hinge: revolute" in out and "Weld: rigid (as-built)" in out
+
+
 def test_grounded_component_a_is_refused_before_anything_is_built(srv, captured):
     ns, a, b, root = env("solve", a_grounded=True)
     with pytest.raises(RuntimeError, match="A:1 is grounded"):

@@ -1,93 +1,221 @@
-# v1.9.1 — Fixes found by a live Fusion run
+# v1.12.0 — From an outline to a checked print
 
-1.9.0's test suite runs without Fusion, against simulated API objects. Running
-the tools in a real Fusion session found six bugs those simulations couldn't
-catch. Each came from code written against the wrong API behaviour, or from a
-success check that trusted the wrong signal, and all predate 1.9.0. All six are
-fixed and re-verified in Fusion.
+Four additions, all for parts that end up on a 3D printer:
+
+- **`extrude_profile`** draws an outline from lines, rounded corners, arcs and smooth
+  curves, and extrudes it in one call: a new body, a join or a cut.
+- **Fillets land on the edges you mean.** Describe them ("outside corners that touch
+  the board") and say how many you expect. If the number is different, nothing is
+  rounded, and you see what was found.
+- **`print_check`** looks for thin walls, slots that print shut, overhangs, parts in
+  mid-air, parts too big for the bed, and parts too close together. It gives the place
+  of each problem, and says when another side up would print better.
+- **`melt_join`** rounds the joints Fusion can't, such as forks at narrow angles. It
+  melts the parts into one watertight mesh. Your solids are kept, hidden. A mesh can't
+  be edited like a solid, so do this last.
+
+**One fix to know about:** `move_component` reported success for the first component of
+a design while it stayed where it was. If you built an assembly with an earlier
+version, check where its first part is.
+
+**This version needs one more file and one more library.** See Upgrading below.
+
+Limits: `print_check` samples the surface, so "nothing found" is no proof; still look at
+the slicer's preview. A `melt_join` of several branches can take most of a minute.
+
+# What 1.11 brought
+
+Organic shapes without hand-written code.
+
+Branches, handles and vases used to need long scripts of raw Fusion code. Three
+new tools build them and check their own work:
+
+- **`tapered_tube`** sweeps a tapering tube along a smooth curve, and ends at
+  exactly the radius you asked for.
+- **`loft_sections`** builds a solid through stacked cross-sections: circles,
+  ellipses, rectangles, fluted rings, free outlines, rounded tips.
+- **`join_smooth`** joins the parts and rounds every joint with the largest radius
+  that fits. The 13 branches of a real shelf bracket went together in one call,
+  with all 12 forks rounded.
+
+**`export_3mf`** is new too: units and body names included, one body or the whole
+design.
+
+**If you print from STL, read this.** Fusion's own exporter, which `export_stl`
+used until now, gives the same file at every quality setting, and adds a visible
+mesh body to the file of a solid. If you exported a solid while a mesh body was
+visible, check that STL in your slicer. Now you choose the tolerance
+(`tolerance_mm`), only the body you name is in the file, and the file is read back
+before the tool says it was exported. Mesh bodies and hidden bodies export as well.
+
+**Changed behaviour to know about:** `quality` now has an effect, so an STL may
+have more or fewer triangles than before.
+
+1.11.1 is 1.11.0 plus one fix: exporting the same STL or 3MF twice in quick
+succession no longer reports a failure that did not happen.
+
+# What 1.10.2 brought
+
+1.10.2 removes the waiting that built up in long modelling sessions, and fixes
+three tools that gave wrong answers on lofts, vases and swept tubes.
+
+| | 1.10.1 | 1.10.2 |
+|---|---|---|
+| Any small call | 116 ms | 30 ms |
+| Five screenshots | 2.8 s | 0.5 s |
+| `cut_prisms` next to a shelled, fluted loft | 2.2 s | 0.1 s |
+| `ping_fusion` during a 4 s job | 3.6 s | 0.02 s |
+
+- **`sweep_tube_check` finds sharp corners**, and says what Fusion does with them:
+  a hard mitred elbow, or a failure if the end leg is too short.
+- **`construction_plane_tangent` uses the wall, not a small hole in it**, and the
+  plane lies on lofted and conical walls instead of beside them.
+- **`respline` reshapes the curve in place**, with more or fewer points, so the
+  features built on it survive.
+
+The volume and small-call speed-ups are in the add-in, so update **both** files.
+
+**Changed behaviour to know about:** `construction_plane_tangent` may choose
+another face than before on a body whose largest curved face is not a cylinder;
+it prints the one it used. `respline` keeps the curve unless Fusion refuses.
+
+# What 1.10.1 brought
+
+1.10.1 is 1.10.0 plus the fixes from a line-by-line review of both files and a
+live run in Fusion. Those fixes come first; everything after them is what 1.10.0 added.
+
+A real project — an organic French-cleat hook, designed over two days — ran
+on 1.9.1 and fell back to raw Fusion code 76 times. Reading back through it
+turned up five bugs, one safety gap, and a set of workarounds it kept
+re-writing by hand. This release fixes the bugs, closes the gap, and turns
+the workarounds into tools.
 
 ## Upgrading
 
-Update both files, as with every release (the versions move in lockstep):
+Update every file in the table (the versions of the server and the add-in move in
+lockstep):
 
 | File | Goes to |
 |---|---|
 | `fusion_mcp_server.py` | your project folder (whatever `claude_desktop_config.json` points at) → restart Claude Desktop |
+| `fusion_mesh.py` (new in 1.12.0) | the same folder as `fusion_mcp_server.py` |
 | `MCPListener.py` | `%appdata%\Autodesk\Autodesk Fusion 360\API\AddIns\MCPListener\` → Shift+S → MCPListener → **Stop → Run** |
 
-- **From 1.9.0:** nothing else changes — same protocol (3), same auth token.
+- **From any earlier version:** run `python -m pip install -r requirements.txt` once,
+  with the Python that Claude Desktop starts. It adds `numpy`, which `print_check` and
+  `melt_join` need. All other tools work without it.
+- **From 1.9.x or later:** same protocol (3), same auth token.
 - **From 1.8.x or earlier:** 1.9.0 changed the wire protocol and added an auth
-  token; see the v1.9.0 release notes. A new server and an old add-in refuse
-  to work together until both are current.
+  token; see the v1.9.0 release notes.
 
 Then run the preflight (`launch.bat` / `./launch.sh`) or ask Claude to
-**"Ping Fusion."** Expect `server v1.9.1 | listener v1.9.1`.
+**"Ping Fusion."** Expect `server v1.12.0 | listener v1.12.0`.
 
-## Fixes — each verified in a live Fusion session
+## Fixes from the review and the live run (1.10.1)
 
-- **Holes are cut from the body's top.** `drill_hole` and `tapped_hole`
-  sketched at z = 0 and cut toward −Z, so they missed every body built upward
-  from XY, including everything `create_box` makes. Their own "no effect"
-  warning fired, so nothing was damaged, but the holes never landed. They now
-  start at the target body's top. Verified:
-  - a 5 mm hole removes exactly the expected 35.3 mm³;
-  - a 15 mm hole into the upper of two stacked bodies removes 70.69 mm³ from
-    it, while the body below keeps its exact volume and stays solid at the
-    hole position.
-- **Modeled threads work.** `tapped_hole(tap_drill_only=False)` called thread
-  lookup methods that don't exist (`getAllSizes` and friends), so a modeled
-  thread never applied. It now uses the real API and Fusion's actual size
-  naming. Verified: `M3x0.5 6H` and `1/4-20 UNC 2B`.
-- **`sweep_tube_check` measures curvature.** It read Fusion's curvature result
-  as two values when Fusion returns three, so every path reported "could not
-  measure curvature". Verified on a path with a 10 mm arc: it reports
-  10.000 mm, and warns that a 12 mm tube won't fit. Evaluation errors now print
-  a WARNING instead of being swallowed.
-- **`joint_at_point` works.** Fusion refuses construction points built from
-  raw coordinates in parametric designs ("Environment is not supported"). It
-  now places a hidden sketch point in each component. Verified end to end in an
-  Assembly design: the joint solves, and the two points coincide.
-- **Joints no longer claim success when they didn't solve.** Fusion will add a
-  joint it can't solve and only flag its health, so "the joint count went up"
-  proved nothing. CONFIRMED now requires the joint to be healthy **and** its two
-  points to coincide; otherwise it says NOT SOLVED or UNCONFIRMED.
-  - Fusion moves `component_a` onto `component_b`. An explicitly grounded
-    `component_a` is now refused up front with that explanation, instead of
-    failing inside Fusion.
-  - A rejected joint no longer leaves helper geometry behind.
-- **`ground_component(grounded=False)` really frees the part.** Fusion has a
-  second flag, "ground to parent", and a part can carry it with `isGrounded`
-  off and still be fixed. The tool cleared only `isGrounded` and printed
-  `grounded=False` anyway. It now clears both, reads them back, and says
-  CONFIRMED or NOT APPLIED. The joint tools free a `component_a` that is only
-  grounded to its parent, and say so.
+- **`cut_prisms` and `project_to_surface` work.** Neither had ever succeeded in a
+  real Fusion session: the first looked up its tool body by a name Fusion
+  changes, the second projected a sketch into itself, which Fusion refuses. The
+  projected curves now land in a new sketch.
+- **Screenshots show the view you asked for.** A view could be captured before
+  Fusion had turned the camera, so "front" could be a picture of the last angle.
+  Zooms and `extent_mm` now frame exactly the size given, in both projections.
+- **A failed `run_fusion_code_safe` can't delete existing features.** Fusion may
+  give the same feature a different token later, which made old features look
+  new to the rollback.
+- **Wrong targets are refused, not guessed.** A stale face id made `wrap_cut` cut
+  another face, and `activate_document("Box")` could pick "Box lid".
+- **The old version goes last.** `import_mesh` and `respline` deleted the old
+  mesh or curve before the new one had loaded.
+- **`fillet_edges_smart` does what it says.** A minimum radius of 0 hung Fusion,
+  a fillet that changed nothing was reported as resolved, and sound fillets on
+  small parts were rejected as having consumed a face.
+- **Holes in components no longer warn "no effect"**, tangent planes follow the
+  cylinder's own axis, and arcs and hole rims report their true midpoint.
+- **The add-in recovers from more.** `sys.exit()` in a script no longer blocks it,
+  a second Fusion window can't take over the port, and bad requests get an
+  answer instead of a dropped connection.
 
-## Also
+`CHANGELOG.md` has the full list.
 
-- **Assembly tools need an Assembly design.** Fusion's Part designs hold a
-  single component; `create_component` fails there with "Part Design documents
-  can only contain one component". Now documented in TOOLS, INSTALL and the
-  project instructions.
-- **`list_components` shows grounding** for each part: `grounded`,
-  `grounded to parent` or `free`.
-- **Docs corrected:** `rigid_joint` moves component_a's origin onto
-  component_b's. It was documented as locking the parts "at their current
-  relative position", which it never did.
-- **Drilling planes are shared.** Each is a hidden construction plane named
-  `mcp_hole_plane_z<height>mm`, reused by every hole at that height.
-- **Tests: 204** (up from 178). The new ones reproduce the API behaviour Fusion
-  actually showed, and fail against 1.9.0.
+**Changed behaviour to know about:** several calls that used to guess now return
+an error: stale or ambiguous ids and names, zero sizes, and arguments that would
+have been ignored.
+
+## Fixes in 1.10.0
+
+- **Saving a new design no longer depends on Fusion's "active project".**
+  That lookup threw an internal error for the whole session, so
+  `save_document` said NOTHING WAS SAVED, even though the hub's list of
+  projects still worked. Saves and `list_recent_designs` now try
+  `project_name`, then the active project, then the hub project with the most
+  designs, and say which one they used.
+- **Saves are confirmed by the cloud, not by Fusion's flags.** Every version
+  save printed CONFIRMED with the version number unchanged, and the session
+  ended up checking the cloud by hand each time. One save-as even returned
+  success with no cloud file at all. Now CONFIRMED means the cloud folder
+  shows the new version or the new design (waiting up to ~20 s, because
+  uploads lag the save); otherwise UNCONFIRMED, with recovery steps.
+- **Failures always print in full.** Terse mode was hiding lines of a job that
+  had failed.
+- **Views follow the design's up axis.** The named views were fixed Z-up camera
+  directions, so in a Y-up design "front" showed the part from underneath. They
+  now use Fusion's ViewCube, and every screenshot reports the direction it
+  actually looked.
+- **The rollback can't be fooled by delete-then-rebuild.**
+  `run_fusion_code_safe` counted timeline items, so "deleted one feature,
+  created three" looked like "+2". It removed two of the three, left one, and
+  printed ROLLED BACK. It now tracks each feature's identity, removes exactly
+  what the call created, and names any existing features the call deleted,
+  which can't be restored.
+
+## New: a warning when two clients share one Fusion
+
+Two chats once edited the same document at the same time and deleted each
+other's work; the only clue was a skipped job number. Every response now
+carries a `*** WARNING` when another MCP client has run jobs in the same Fusion
+session since your last call. `ping_fusion`, `get_state` and `heartbeat` also
+report any other client seen in the last 10 minutes.
+
+## New tools and options
+
+- **`import_mesh`** — bring in an STL/OBJ/3MF generated outside Fusion as a
+  mesh body. Re-running it replaces the earlier import and keeps its
+  visibility; the session did this by hand 12 times.
+- **`capture_views`** — several screenshots in one call: ViewCube views or
+  explicit camera positions in mm, orthographic or perspective, chosen bodies
+  shown or hidden, then camera and visibility put back. `view_model` gained
+  `projection`, `show` and `hide`.
+- **`export_f3d`** — a complete local `.f3d` backup, also the way to recover
+  from a save-as that never reached the cloud.
+- **`export_stl(body_name=...)`** — export a body by name, solid or mesh, from
+  any component, as binary STL.
+- **`run_fusion_code_safe(probe=True)`** — a dry run: the code runs, then
+  everything it created is rolled back.
+- `math` is available to raw code without an import, and `fusion_help('traps')`
+  lists ten more Fusion API traps found in practice.
+
+## Live verification
+
+1.10.1 was run in Fusion build 2705.1.30, in scratch documents: every tool except
+the ones below, plus the rollback, job ordering and the add-in's error replies.
+The unit tests (330) use simulated objects.
+
+Not run live: `save_document` (it would have created a cloud file; only its cloud
+lookup was checked, read-only), `open_document` and `list_versions` with a real
+design, two Fusion windows at once (a second listener was refused the port), and a
+face id shared by two bodies.
 
 ## Known limitations
 
-- **`open_document` / `list_recent_designs` / `list_versions` require
-  `app.data`.** When it's broken for a session there is no workaround — open the
-  design in the Fusion UI.
+- **Model-space tools still mean +Z by "top".** `create_box` extrudes along +Z,
+  `drill_hole` cuts from the highest Z and `sketch_on_face('top')` picks max Z,
+  even in a Y-up design. Views follow the design; geometry tools don't yet.
+- **`open_document` / `list_versions` need `app.data` file lookups.** When
+  those are broken for a session, open the design in the Fusion UI.
 - **`defineAsFreeMove` and `defineAsOffset` are refused** by the listener; the
   former hard-crashes the Fusion host.
-- **The tests use simulated `adsk` objects.** This release is the case for
-  still doing live runs: treat the first run of any release as a shakedown and
-  keep your work saved.
+- **The tests use simulated `adsk` objects.** Treat the first run of any
+  release as a shakedown and keep your work saved.
 
-Full per-version history: `CHANGELOG.md`. The v1.9.0 notes (the security fix
-and the protocol change) remain on the v1.9.0 GitHub release.
+Full per-version history: `CHANGELOG.md`.

@@ -43,7 +43,7 @@ def execute(code):
     with contextlib.redirect_stdout(out):
         try:
             exec(compile(code, "<batch>", "exec"), ns)
-        except Exception as e:
+        except (Exception, SystemExit) as e:
             err = e
     return out.getvalue(), err
 
@@ -101,3 +101,15 @@ def test_ops_are_not_reindented(srv, fused):
     srv.run_batch(ops('s = """line1\nline2"""\nprint(repr(s))'))
     out, _ = execute(fused[0])
     assert repr("line1\nline2") in out
+
+
+def test_a_malformed_op_is_an_error_message(srv, fused):
+    for bad in ('["create_box"]', '[{"tool":"create_box","args":[1]}]'):
+        assert srv.run_batch(bad).startswith("ERROR: op 0: each operation must be")
+    assert fused == []
+
+
+def test_continue_mode_survives_sys_exit(srv, fused):
+    srv.run_batch(ops("import sys; sys.exit()", "print('last')"), stop_on_error=False)
+    out, err = execute(fused[0])
+    assert err is None and "last" in out and "op(s) [0] FAILED" in out

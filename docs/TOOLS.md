@@ -61,6 +61,9 @@ no import needed):
 - `mm(x)` / `cm(x)` — mm→cm for values you pass to the API.
 - `to_mm(x)` / `to_mm2(a)` / `to_mm3(v)` — cm→mm for reporting.
 - `assert_scale(max_mm=2000)` — raise if any body is 10×-too-big (units slip).
+- `volume_of(body)` — one body's volume in cm³. Use it instead of `body.volume`,
+  which is measured again on **every read** and takes seconds on lofted or shelled
+  spline bodies; this gives the same figure in under 1 ms.
 - `total_volume()` — summed cm³ of all bodies; capture **before** a boolean.
 - `report_volume_delta(before, label)` — print the change and **scream if ~0**
   (silent no-op boolean).
@@ -93,15 +96,21 @@ report_volume_delta(_b, 'mycut'); assert_scale()
 (hard-crashes the host) and `defineAsOffset` (missing on this build). Use
 parametric edits / `offsetFeatures` / shell instead.
 
-### `run_fusion_code_safe(code)`
-Transactional `run_fusion_code`: records the timeline position and, on error,
-deletes every feature the call created, then **verifies** the timeline is back
-where it started. Prints `ROLLED BACK` only when it is; otherwise
-`ROLLBACK INCOMPLETE` with what's left. Features that were already past a
-rolled-back marker are left alone. A direct-modelling document (no timeline)
-says `NO ROLLBACK`. Your code runs as-is — it isn't re-indented, so multi-line
-strings are untouched and traceback line numbers are yours. Same injected
-helpers.
+### `run_fusion_code_safe(code, probe=False)`
+Transactional `run_fusion_code`. It snapshots the timeline first; on error it
+deletes **exactly the features the call created** — identified as entities, not by count,
+so a call that deletes old features and then builds new ones is undone
+correctly — and re-checks. `ROLLED BACK` only when none of the new features
+remain; otherwise `ROLLBACK INCOMPLETE` with their names. Pre-existing features
+the call **deleted** can't be restored, and are listed by name — so build the
+replacement first and delete the old one last. A direct-modelling document says
+`NO ROLLBACK`. Your code runs as-is (not re-indented), so multi-line strings and
+traceback line numbers are untouched. Same injected helpers.
+
+**`probe=True` is a dry run:** the code runs and its output comes back, then
+everything it created is rolled back even on success. Use it to test an
+operation — does this fillet fit, what would this cut remove — instead of
+raising an error on purpose to force a rollback.
 
 ### `clear_document()`
 Delete all bodies, sketches, and timeline features. Returns design to empty.
@@ -169,6 +178,43 @@ Tapped hole at (x, y), cut straight down from the **top of body
 
 ---
 
+## Outlines
+
+### `extrude_profile(outline_json, distance, name="Part", operation="new", plane="xy", offset=0, holes_json="", target_body="", symmetric=False, units="mm", component_name="")`
+Draws an outline from lines, arcs and curves and extrudes it. The numbers are world
+coordinates in the plane's own axes (`xy`: `[x,y]`, `xz`: `[x,z]`, `yz`: `[y,z]`), so
+there is no sketch mapping to get wrong. The outline closes itself.
+
+| Step | Meaning |
+|---|---|
+| `[a, b]` | straight to this corner |
+| `[a, b, radius]` | the same, with the corner rounded |
+| `{"arc": [[a,b], [a,b]]}` | an arc: a point on the way, then its end |
+| `{"curve": [[a,b], ...], "tangent": "both"}` | a smooth curve through points. `tangent` (`start`, `end`, `both`) makes it run smoothly into the line before / after it |
+
+Or one whole shape: `{"circle": [a,b,r]}`, `{"rect": [a0,b0,a1,b1], "corner": r}`,
+`{"slot": [a0,b0,a1,b1], "width": w}`, `{"smooth": [[a,b], ...]}` (a closed curve).
+`holes_json` is a list of outlines to leave open.
+
+```
+extrude_profile('[[0,0],[60,0,5],[60,40,5],[0,40]]', 8, name="Plate",
+                holes_json='[{"circle": [30,20,4]}]')
+extrude_profile('{"slot": [10,20,50,20], "width": 6}', "all",
+                operation="cut", target_body="Plate")
+```
+
+- `distance` — a number, an expression such as `"wall * 2"` (stays linked to the
+  parameter), or `"all"` to cut right through. It runs along the third axis, + or -,
+  from `offset`; `symmetric=True` puts half on each side.
+- `operation` — `new`, or `join` / `cut` / `intersect` with `target_body`, which leaves
+  every other body alone.
+- `units` — `mm` or `in`, for all the numbers in the call.
+
+An outline that crosses itself, a join that doesn't touch and a cut that misses are
+refused, and nothing is left behind.
+
+---
+
 ## Face-referenced features
 
 ### `sketch_on_face(component_name="", which="top", body_index=0)`
@@ -177,7 +223,8 @@ Call `hole_on_face` immediately after (single-slot; don't interleave).
 
 ### `hole_on_face(diameter_mm, u_mm, v_mm, depth_mm, through=False)`
 Drill into the stashed face. `(u, v)` are mm offsets from the face centroid
-along the face's own axes. `through=True` cuts all the way.
+along the face's own axes. `through=True` cuts all the way. If the face no longer
+exists, because an edit replaced it, this is an ERROR: run `sketch_on_face` again.
 
 ---
 
@@ -200,16 +247,17 @@ The best non-visual diagnostic for trapped voids, missed cuts, and wall
 thickness. Holds the two non-span axes at their mid-value (or at `at_mm` along
 `axis`) and sweeps `span_axis` across the bbox. **Pin the held axes explicitly**
 with `at_a_mm` / `at_b_mm` to scan through a specific feature — e.g. a vent tube
-at x=3.8: `cross_section(span_axis='y', at_a_mm=3.8)`.
+at x=3.8: `cross_section(span_axis='y', at_a_mm=3.8)`. `at_mm` needs `axis` and
+`span_axis` to differ; otherwise it would be ignored, so it is refused.
 Example: `cross_section(axis="z", at_mm=10, span_axis="x")` → reads off wall
 positions along X at Z=10 mm.
 
 
-### `fillet_edges_smart(radius_mm, body_index=0, which="all", min_radius_mm=0.2, edge_tempids="", component_name="")`
+### `fillet_edges_smart(radius_mm, body_index=0, which="all", min_radius_mm=0.2, edge_tempids="", component_name="", body_name="", pick_json="")`
 Fillet that **searches** for a working configuration: for each radius (halving
 down to `min_radius_mm`) it tries tangent-chain on then off, verifies the volume
-delta against `~0.1*r^2*L`, rolls back an overshoot, and reports which
-combination worked. Exists because a blend that fails at every constant radius,
+delta against `0.215*r^2*L` (a 90° edge), rolls back an overshoot, and reports
+which combination worked. Exists because a blend that fails at every constant radius,
 every variable radius, and as a chamfer can succeed on the *first* radius once
 tangent chaining gives it a run-out.
 
@@ -224,21 +272,40 @@ first. The tempId lets you re-select the same face later via
 `body.findByTempId(tempId)` in raw code — essential for multi-step face work.
 
 ### `list_edges(body_index=0, max_edges=40)`
-Edges with a stable **tempId**, length (mm), midpoint (mm), longest first. Use
+Edges with a stable **tempId**, length (mm), midpoint on the curve (mm; the centre
+for a closed edge such as a hole's rim), longest first. Use
 the tempId to target specific edges for fillets/chamfers in raw code.
 
 ---
 
 ## Visual feedback
 
-### `view_model(orientation="iso", zoom_x_mm=None, zoom_y_mm=None, zoom_z_mm=None, zoom_radius_mm=None)`
-Orient (iso/top/**bottom**/front/back/right/left), fit, screenshot, and
-**return the image**. An unrecognised orientation is an **ERROR**, not a silent
-fallback to iso. Pass `zoom_*_mm` + `zoom_radius_mm` to frame a small detail —
-inspecting a 4 mm feature on a 76 mm part is impossible with a whole-model fit.
+Named views (iso/top/bottom/front/back/left/right) are **Fusion's own
+ViewCube views**, so they follow the design's up axis — Y-up or Z-up. Before
+1.10.0 they were fixed Z-up camera vectors, and in a Y-up design "front" looked
+at the part from underneath. Every capture prints the direction the camera
+actually looked.
+
+### `view_model(orientation="iso", zoom_x_mm=None, zoom_y_mm=None, zoom_z_mm=None, zoom_radius_mm=None, width=800, height=600, projection="perspective", show="", hide="")`
+Orient, fit, screenshot, and **return the image**. An unrecognised orientation
+is an **ERROR**. Pass `zoom_*_mm` + `zoom_radius_mm` to frame a small detail.
+- `projection="ortho"` for true side views with no foreshortening.
+- `show` / `hide`: comma-separated body names. `show` isolates those bodies;
+  `hide` hides them. Visibility is restored afterwards — but Fusion still marks
+  the document modified.
+
+### `capture_views(views_json, width=800, height=600, projection="ortho", show="", hide="")`
+**Several screenshots in one call**, each returned as an image; the camera is
+put back as it was. `views_json` is a JSON list; each entry is either
+`{"orientation": "front"}` (fitted) or `{"eye": [x,y,z], "target": [x,y,z]}` in
+mm, with optional `"up"` (defaults to the design's up axis), `"extent_mm"`
+(visible width at the target; in perspective the eye moves along its line of sight
+to give it) and `"label"`. `show` / `hide` work as in `view_model`.
+Example — a side view plus a close-up:
+`'[{"orientation":"front","label":"side"},{"eye":[80,40,200],"target":[80,40,0],"extent_mm":60,"label":"arm"}]'`
 
 ### `set_view(orientation="iso")`
-Reposition the camera without returning an image.
+Reposition the camera (ViewCube view) without returning an image.
 
 ---
 
@@ -275,7 +342,8 @@ required.
 
 ### `move_component(component_name, x_mm, y_mm, z_mm)`
 Translate one occurrence's origin, **keeping its rotation**. Position BEFORE
-jointing.
+jointing. Fusion pins the first component of a design to its parent, and a pinned
+part ignores its new position; it is released first. The position is read back.
 
 ### `copy_component(component_name, count, dx_mm=0, dy_mm=0, dz_mm=0)`
 Place `count` more occurrences of one definition in a linear pattern, with the
@@ -319,7 +387,8 @@ used construction points before 1.9.1, which Fusion refuses in parametric
 designs ("Environment is not supported").
 
 ### `list_joints()`
-All joints and their motion type.
+All joints and their motion type, including as-built joints and joints inside
+sub-components.
 
 ---
 
@@ -328,12 +397,73 @@ All joints and their motion type.
 ### `export_step(filepath)`
 STEP of the whole design. Absolute path, `.step`.
 
-### `export_stl(filepath, body_index=0, quality="medium")`
-STL of one body for 3D printing. `quality`: low/medium/high.
+### `export_stl(filepath, body_index=0, quality="medium", body_name="", binary=True, tolerance_mm=None)`
+STL of **one** body for 3D printing, visible or not. `body_name` picks the body
+by name in any component — a solid **or a mesh body** — and is safer than
+`body_index`, which shifts as bodies come and go. `binary=True` writes binary STL.
+
+`quality` keeps the flat facets within 0.1 / 0.03 / 0.01 mm of the true surface
+(low / medium / high); `tolerance_mm` sets that distance yourself. A mesh body
+keeps its own triangles. The file is read back before anything is CONFIRMED, and
+a body that is not watertight is reported.
+
+The tool writes the file itself, from Fusion's own triangles. Fusion's STL
+exporter gave the same file at every quality, put a visible mesh body into the
+file of the solid that was asked for, and wrote nothing for mesh bodies and
+hidden ones, each time returning success.
+
+### `export_3mf(filepath, body_name="", quality="high", tolerance_mm=None)`
+3MF for a slicer: it carries the units and the body names, and is much smaller
+than STL. With `body_name`, one body, as above. Without it, every **visible** body
+of the design in one file, each as its own object, where it stands in the design.
+Same `quality` and `tolerance_mm` as `export_stl`.
+
+### `export_f3d(filepath)`
+The whole design as a Fusion archive (`.f3d`): a complete local backup,
+independent of the cloud — and the recovery route when a save-as leaves a
+design with no cloud file (export, then upload the `.f3d` in the Fusion UI).
 
 ### `export_dxf(filepath, sketch_index=0, component_name="")`
 DXF of a sketch profile for laser/waterjet/flat stock. Selects sketch by index
 in root (or a named component).
+
+---
+
+## Meshes
+
+### `import_mesh(filepath, name, units="mm", replace=True, visible=None, component_name="")`
+Import an STL / OBJ / 3MF as a mesh body named `name` — e.g. a shape generated
+outside Fusion. `units` is the file's: mm / cm / m / in / ft. In a parametric
+design the mesh lands in a base feature named `<name> (mesh)`, and Fusion's
+auto-created mesh feature is named `<name> mesh`. `replace=True` (default)
+removes those two timeline items from an earlier import under the same name in
+the same component, and keeps that mesh's visibility unless `visible` is given.
+The old mesh goes only after the new one has loaded, so an unreadable file
+changes nothing. Direct-modelling designs work too. A same-named
+mesh that wasn't imported this way is left in place and reported. Prints the
+triangle count and bounding box in mm.
+
+---
+
+## Print check
+
+### `print_check(body_names="", up="z", bed_mm="220x220x250", max_overhang_deg=45, min_wall_mm=0.8, min_gap_mm=0.2)`
+Will it print? For a filament printer, before anything is exported, and with the
+position of every problem:
+- walls thinner than `min_wall_mm`, and slots that would print shut;
+- overhangs beyond `max_overhang_deg` from upright, with how far they reach out from
+  what carries them, and parts that start in mid-air;
+- too little contact with the bed, or a part that tips over;
+- bodies too big for the bed, also when turned on it;
+- loose pieces and open meshes;
+- bodies that overlap, touch, or are closer than `min_gap_mm` to each other.
+
+If another side up prints better, it says which. Empty `body_names` checks every
+visible body, solids and meshes alike. Each is judged on its own, set down on the bed
+with `up` upwards; gaps are measured where the bodies are now. Changes nothing.
+
+It samples the surface, so it finds problems, but it can't prove there are none. It is
+no replacement for a look at the slicer's preview.
 
 ---
 
@@ -359,12 +489,13 @@ unreadable, and treating that as "unsaved" is precisely what causes a duplicate
 document to be created.
 
 ### `activate_document(name_or_index)`
-Make a specific open document active, by name substring or by the index shown in
-`document_report`. Use it to **bind to the user's document** rather than assuming
+Make a specific open document active, by name or by the index shown in
+`document_report`. An exact name wins; otherwise the text must match only **one**
+open document, or it is an ERROR listing the candidates. Use it to **bind to the user's document** rather than assuming
 the active one is right.
 
-### `save_document(name="", create_new=False, force_new_lineage=False)`
-Saves and then **verifies**. Never branches on a single flag:
+### `save_document(name="", create_new=False, force_new_lineage=False, project_name="")`
+Saves and then **verifies against the cloud**. Never branches on a single flag:
 
 | Situation | Action |
 |---|---|
@@ -373,19 +504,28 @@ Saves and then **verifies**. Never branches on a single flag:
 | Lineage **unreadable** | try `doc.save()` **first** (non-destructive; needs no `app.data`). If it fails, **stop** — no silent `saveAs` |
 | `create_new=True` | always `saveAs` — explicit new lineage |
 
-Reports version before/after and prints **CONFIRMED** only when an independent
-signal agrees (version bumped, modified cleared, or a lineage appeared).
-Otherwise it prints **UNCONFIRMED** and says not to report the document as
-saved. `force_new_lineage=True` overrides the guard deliberately.
+**CONFIRMED only when the cloud shows it**: the design's folder lists a higher
+version number, or a design with the new name appears. It waits up to ~20 s,
+because uploads lag the save call. Fusion's own flags are not proof: a save-as
+once returned True and cleared them without creating any cloud file. Otherwise
+it prints **UNCONFIRMED** and says not to report the document as saved — for a
+missing save-as file, with the recovery steps.
+
+New designs go to `project_name`, else the active project, else — when Fusion's
+active-project lookup fails, as it can for a whole session — the hub project
+with the most designs (the output names it and lists the others). A name that
+already exists in that folder is refused. `force_new_lineage=True` overrides the
+duplicate guard deliberately.
 
 ### `get_state()`
 Cheap cached state, now including **every open document** and its own
 **snapshot age**. If `fresh=False`, the user may have switched documents since —
 use `document_report()` before acting.
 
-### `list_recent_designs(limit=15)` / `open_document(design_id)` / `list_versions(design_id="")`
-All require `app.data`. When it is broken these **cannot be worked around** —
-ask the user to open or save the design in the Fusion UI rather than retrying.
+### `list_recent_designs(limit=15, project_name="")` / `open_document(design_id)` / `list_versions(design_id="")`
+`list_recent_designs` uses the same project fallback as `save_document`.
+`open_document` and `list_versions` need `app.data` file lookups; when those
+are broken, ask the user to open the design in the Fusion UI.
 
 
 ---
@@ -396,6 +536,9 @@ ask the user to open or save the design in the Fusion UI rather than retrying.
 features (`fillet_edges`, `shell_body`, `tapped_hole`, `sketch_on_face` +
 `hole_on_face`) → `view_model` → `get_model_state` / `measure_distance` →
 `export_stl` / `export_dxf`.
+
+**Printed part with an outline:** `extrude_profile` (new, then cuts and joins) →
+`fillet_edges_smart(pick_json=...)` → `print_check` → `export_3mf`.
 
 **Assembly:** `create_component` per part → `box_in_component` (or build
 geometry) → `ground_component` base → `move_component` others →
@@ -413,22 +556,28 @@ geometry) → `ground_component` base → `move_component` others →
 > closed splines on curved faces, `createRuledSurface`, loft between non-planar
 > closed splines, and `BRepBodyDefinition` all fail. Use these tools instead.
 
-### `wrap_cut(sketch_index=-1, depth_mm=1.0, face_tempids="", protrude=False, component_name="")`
+### `wrap_cut(sketch_index=-1, depth_mm=1.0, face_tempids="", protrude=False, component_name="", body_index=-1)`
 Wrap a flat sketch onto a **non-planar** face and cut to depth (`protrude=True`
 embosses outward). The primitive for Voronoi / text / texture on curved and
 revolved bodies.
 - `sketch_index=-1` uses the most recent sketch.
 - **Omit `face_tempids`** to auto-target the largest curved face — recommended,
-  because tempIds die the moment an operation splits faces.
+  because tempIds die the moment an operation splits faces. An id that no longer
+  resolves is an ERROR and nothing is cut. An id found on several bodies (they
+  are unique only within a body) needs `body_index`.
 - Cuts **per-profile with an individual volume check**, reporting
-  `ok / no-op / failed` counts. Read them.
+  `ok / no-op / failed` counts, with a `*** WARNING` if any profile did not cut.
 - A **no-op profile almost always fell outside the face's angular sector**: one
   flat sketch only wraps onto roughly a 70–100° sector. Split large patterns
   into sectors (0/90/180/270°) using `construction_plane_tangent`.
 
-### `project_to_surface(sketch_index=-1, face_tempid=0, component_name="")`
+### `project_to_surface(sketch_index=-1, face_tempid=0, component_name="", body_index=-1)`
 Project sketch curves onto a face without cutting — use it to see where a
-pattern will actually land before committing to `wrap_cut`.
+pattern will actually land before committing to `wrap_cut`. The curves land in a
+**new sketch**, `<sketch> projected` (Fusion refuses to project a sketch into
+itself), so afterwards pass `wrap_cut` the pattern's own `sketch_index`, which the
+output gives, instead of `-1`. Faces are chosen as in `wrap_cut`, and curves that
+could not be projected are reported.
 
 ### `construction_plane_offset(offset_mm, base="xy", component_name="")`
 Offset construction plane from a principal plane. Use this **instead of raw
@@ -439,7 +588,14 @@ the plane 10× too far and makes subsequent embosses silently no-op.
 
 ### `construction_plane_tangent(angle_deg=0.0, body_index=0, component_name="")`
 Plane tangent to the largest curved face at an angle around its axis. The
-reliable way to place sketches for **multi-sector wraps** on revolved bodies.
+reliable way to place sketches for **multi-sector wraps** on revolved and lofted
+bodies. Angle 0 is +X (+Y for a cylinder lying along X), counter-clockwise about
+the cylinder's own axis, wherever that axis is in the body.
+The face can be of any kind — cylinder, cone, loft — and the tool prints which one
+it used, with its area. (Before 1.10.2 any cylinder won, even a 1 mm hole in a
+large vase.) On other shapes than a cylinder the axis is vertical, through the
+middle of the wall, and the plane touches the wall at half its height; if there is
+no wall at that angle you get an error and nothing is created.
 Echoes world position/normal. The plane is built from a sketch point, so each
 call leaves one **hidden reference sketch** named `mcp_tangent_ref_<angle>deg`;
 the plane depends on it, so don't delete it.
@@ -465,8 +621,8 @@ is re-selected, so it survives face-splitting.
 ```json
 [{"x":0,"y":0,"z":5,"w":4,"d":4,"h":20}]
 ```
-Reports volume delta and warns on a no-op. Hundreds of cutters complete as a
-single operation.
+Reports volume delta and warns on a no-op, and on any cutter that could not be
+built. Sizes must be > 0. Hundreds of cutters complete as a single operation.
 
 ### Rolling your own with `tbm()`
 Two helpers are injected into every raw-code namespace:
@@ -499,16 +655,25 @@ one timeline feature instead of N.
 `which=all/vertical/top` cannot express what real fillets need — *"the edges
 between surface type A and B, within a z range, longer than L."* These tools do.
 
-### `select_edges(body_index=0, face_pair="", z_min_mm=None, z_max_mm=None, min_len_mm=None, max_len_mm=None, component_name="")`
-Select edges by predicate; returns a comma-separated **tempId list** ready to
-paste into `fillet_edges_smart(edge_tempids=...)`.
-- `face_pair` — substring match on the adjacent surface-type pair, e.g.
-  `"Cylinder|Cone"`, or just `"Cone"` for any edge touching a cone.
-- `z_min_mm` / `z_max_mm` — edge **midpoint** z range.
-- `min_len_mm` / `max_len_mm` — length range.
+### `select_edges(body_index=0, face_pair="", z_min_mm=None, z_max_mm=None, min_len_mm=None, max_len_mm=None, component_name="", body_name="", corner="", x_min_mm=None, x_max_mm=None, y_min_mm=None, y_max_mm=None, direction="", touching="", gap_mm=None, near_mm="", expect=None)`
+Picks edges by description and returns a comma-separated **tempId list** for
+`fillet_edges_smart(edge_tempids=...)`, with a line about each edge. An edge has to
+meet every criterion you give.
+- `corner` — `"outside"` (sticks out), `"inside"` (a crease) or `"smooth"` (the faces
+  already flow into each other, so there is nothing to fillet).
+- `face_pair` — the faces on both sides, in any order, e.g. `"cylinder|plane"` or
+  `"z|curved"`; or one of them, `"cone"`. A face is a surface type, `flat`, `curved`,
+  or a direction: `z` is flat and looks up or down, `-z` looks down.
+- `x_min_mm` … `z_max_mm` — range of the edge's **midpoint** (the centre, for a closed
+  edge such as a hole's rim).
+- `min_len_mm` / `max_len_mm` — length. `direction` — straight and along `x`, `y`, `z`.
+- `touching` — name of another body the edge lies against for its whole length, within
+  `gap_mm` (default 0.1): "every edge that rests on the board".
+- `near_mm` — `"x,y,z"`: only the nearest edge, or the `expect` nearest.
+- `expect` — how many edges you mean. Any other number is an **ERROR** with a summary
+  of the body's edges. Give it whenever you know it.
 
-`list_edges` now reports the same **surface-type pair** per edge, so you don't
-have to re-implement the classifier.
+`body_name` is safer than `body_index`, which shifts as bodies come and go.
 
 ### `fillet_preview(radius_mm, edge_tempids, body_index=0, component_name="")`
 What a fillet *would* touch, before committing: selected edges, adjacent faces,
@@ -516,10 +681,15 @@ and any face smaller than **~4r²** — the signature of a radius too large for 
 feature it lands on, which is how a fillet silently **consumes** a narrow
 feature (a 1.3 mm rim annulus, say) while the volume delta still looks fine.
 
-### `fillet_edges_smart(radius_mm, body_index=0, which="all", min_radius_mm=0.2, edge_tempids="", component_name="")`
-Pass the same `component_name` you gave `select_edges`, or its tempIds won't
-resolve. Searches radius × tangent-chain and verifies **two** ways:
-- **Volume** — delta vs `~0.1·r²·L`, catching a blend that propagated and *added*
+### `fillet_edges_smart(radius_mm, body_index=0, which="all", min_radius_mm=0.2, edge_tempids="", component_name="", body_name="", pick_json="")`
+`pick_json` takes the criteria of `select_edges` as an object and does both steps in
+one call:
+`fillet_edges_smart(3, body_name="Hook", pick_json='{"corner": "outside", "touching": "Board", "expect": 2}')`.
+If another number of edges matches, nothing is filleted.
+
+With `edge_tempids`, pass the same `component_name` you gave `select_edges`, or its
+tempIds won't resolve. Searches radius × tangent-chain and verifies **two** ways:
+- **Volume** — delta vs `0.215·r²·L` (a 90° edge), catching a blend that propagated and *added*
   geometry far away.
 - **Topology** — which faces *disappeared*, warning when a face smaller than
   `4r²` was consumed. This is the opposite failure and volume checks miss it
@@ -527,7 +697,9 @@ resolve. Searches radius × tangent-chain and verifies **two** ways:
 
 Overshoots are rolled back and the search continues. **A zero delta at every
 radius is reported as a RESULT, not a failure** — it means the surfaces already
-meet tangentially and need no fillet, which is real design information.
+meet tangentially and need no fillet, which is real design information. Nothing
+is left in the timeline. An `edge_tempids` entry that no longer resolves is an
+ERROR, and nothing is filleted.
 
 ### `force_delete_feature(feature_name)`
 Escape hatch for a **mutual-reference deadlock** — two features each reporting
@@ -538,6 +710,99 @@ became unhealthy.
 
 ---
 
+## Organic shapes
+
+Branches, handles, vases. Build each part as its own named body, then let
+`join_smooth` join them and round the joints, or `melt_join` where Fusion can't. All of
+them need a design with a timeline, and leave nothing behind when they fail. `fusion_help('organic')` has
+the short version of the advice below.
+
+### `tapered_tube(points_json, start_radius_mm, end_radius_mm=None, name="Tube", seam_dir="", component_name="")`
+A round tube along a smooth curve through `[[x,y,z],...]` (mm, start first),
+tapering evenly. Points in a straight line give a straight tube. It prints the
+length, the volume, the **measured** end radii and the tightest bend. If the curve
+bends tighter than the tube is thick, it says where.
+
+`seam_dir` ("x,y,z") puts the tube's seam on that side at its start. Point it away
+from where another tube will join: a seam through a joint can stop the fillet.
+
+### `loft_sections(sections_json, name="Loft", axis="z", component_name="")`
+One smooth solid through cross-sections stacked along an axis. Each section is
+`{"at":[x,y,z], "shape":..., "rot":degrees}` plus the shape's own sizes:
+
+| Shape | Sizes |
+|---|---|
+| `circle` | `r` |
+| `ellipse` | `w`, `h` |
+| `rect` | `w`, `h`, `corner` |
+| `fluted` | `r` (at the crests), `flutes`, `depth` |
+| `smooth` | `points`: closed curve through `[a,b]` pairs around `at` |
+| `polygon` | `points`, `corner` |
+| `point` | `round` (true: rounded tip); first or last section only |
+
+`w`/`a` run along X and `h`/`b` along Y; for `axis="x"` along Y and Z, for
+`axis="y"` along X and Z.
+
+Refused, because Fusion builds something else and calls it healthy:
+- sections that are not in order along the axis;
+- too much twist in one step. Fusion does not turn a smooth outline, it blends one
+  section into the next, so flutes get shallower in between and finally turn the
+  other way. The most per step:
+
+| Shape | Degrees per step |
+|---|---|
+| `fluted` | 90 / flutes (halfway, about 90% of the depth is left) |
+| `ellipse` | 45 |
+| `smooth` | 30 |
+| `rect`, `polygon` | 135 / corners: 33 for a rectangle, 45 for a triangle |
+
+Smaller steps keep a pattern crisper. The error says how many sections to add.
+Rectangles and polygons are also checked on the finished body, corner by corner: if
+Fusion matched one to its neighbour, nothing is kept and you are told where to add a
+section. This happens near the limit with long shapes or large corner radii.
+`rot` is only dependable between neighbouring sections of the same shape.
+
+### `join_smooth(target_body, tool_bodies, radius_mm, min_radius_mm=1.0, component_name="")`
+Joins the bodies and rounds every joint between them. It finds the joints itself,
+gives each its own fillet, and steps down from `radius_mm` until one fits. The
+result lists the radius each joint took. A joint that takes none stays a plain
+join, with the reason. `radius_mm=0` only joins.
+
+For different sizes, call it more than once: the branches to each other first,
+then the result to its plate. As a test, the 13 branches of a real shelf bracket
+joined in one call, with all 12 forks rounded (2 to 6 mm).
+
+What decides whether a fork can be rounded:
+- the branch leaves its parent at 50-60 degrees (at 15-35 little or nothing fits);
+- its start radius is at most 0.78 of the parent's;
+- it starts on the parent's centre line, and a landing starts a few mm inside the
+  plate;
+- no tube seam runs through the joint.
+
+Each try costs Fusion about half a second, so a dozen forks can take half a minute.
+
+### `melt_join(target_body, tool_bodies, blend_mm, name="Melted", detail_mm=0, cut_bodies="", hide_originals=True, component_name="")`
+Melts bodies into **one mesh body** whose joints are rounded with radius `blend_mm`.
+For what `join_smooth` leaves as a hard crease: forks at narrow angles, many branches
+meeting in one place, surfaces that only just touch. Try `join_smooth` first, because
+it keeps an editable solid; a mesh is for printing.
+
+- Away from the joints every surface stays where it is. Faces that lie flush, such as
+  undersides, stay flat. A body's own corners and holes are not filled.
+- `cut_bodies` are cut out after the melting and keep sharp edges. Use them for holes
+  that run through a joint.
+- `detail_mm` is the size of the mesh cells; 0 picks one. Finer takes longer: from a
+  few seconds to a minute. Parts thinner than a cell can go missing, and you get a
+  warning with the place.
+- The originals are kept and hidden. Change them and call this again with the same
+  `name` to replace the mesh.
+- Solids and meshes can be melted, also the result of an earlier `melt_join`.
+
+Bodies that don't all touch are refused. The mesh is checked for holes before it is
+imported.
+
+---
+
 ## Sweeps and splines
 
 ### `sweep_tube_check(path_sketch_index=-1, tube_radius_mm=1.0, samples=60, component_name="")`
@@ -545,17 +810,24 @@ Check a sweep **path** before sweeping. `ASM_SELF_INTER` on a circular-profile
 sweep blames the profile or taper angle, but the cause is almost always the
 path: if its minimum curvature radius is below the tube radius, the swept body
 self-intersects. Reports minimum curvature radius, where it occurs, and total
-path length. A path of straight segments only is reported as such, with a
-reminder that sharp corners act as zero radius. (Before 1.9.1 it misread
-Fusion's curvature result and reported "could not measure" for every path.)
+path length.
+It also lists every **sharp corner** where two curves meet, with its angle and
+world position. Fusion does not round a corner: it mitres the tube into a hard
+elbow, so fillet the path if you want it smooth. The sweep only *fails* if the
+first or last straight leg is no longer than `r · tan(angle / 2)` — the length the
+mitre needs — and the tool says `WILL FAIL` when that is so. Where three or more
+curves meet, that point is named but not checked.
 
 ### `respline(points_json, sketch_index=-1, curve_index=0, plane="xy", component_name="")`
-Rebuild a fitted spline with a **new** set of fit points — Fusion lets you move
-existing fit points but not add one. Points are given in **world mm** and mapped
-onto the chosen plane using the measured mappings.
-**Limitation, stated honestly:** recreating a curve *breaks* downstream
-references; Fusion has no true in-place respline. The tool reports every
-feature that became unhealthy so you can see the repair surface.
+Give a fitted spline a **new** set of fit points, more or fewer than it has now.
+Points are given in **world mm** and mapped onto the chosen plane using the
+measured mappings.
+The spline is edited **in place**: it stays the same curve, open or closed, so
+the features built on it follow. A fit point held by a constraint, a dimension or
+Fix stays where it is, and the tool tells you which one and how far off it is.
+Only if Fusion refuses the edit is the curve replaced by a new one, which *breaks*
+references to it; the old curve is deleted only once the new points are accepted.
+Either way the tool reports every feature that became unhealthy.
 
 ---
 
@@ -569,8 +841,9 @@ called directly so their results and safety checks are not swallowed. An invalid
 batch — including one whose tool rejects its own arguments — is rejected before
 anything executes, with that tool's message.
 
-`stop_on_error=True` stops at the first op that **raises or reports a
-failure** in its output (`ERROR`, `WARNING`, `***`, `FAILED`, `NOT CREATED`,
+`import_mesh`, `export_f3d`, `export_3mf` and the organic-shape tools are
+batchable too, except `melt_join`. `stop_on_error=True` stops at
+the first op that **raises or reports a failure** in its output (`ERROR`, `WARNING`, `***`, `FAILED`, `NOT CREATED`,
 `REFUSED`, `MISMATCH`, `UNCONFIRMED`) — most tools report failure by printing,
 not raising. `False` runs every op and lists the ones that failed or were
 flagged. Each op runs as its own compiled string, so `run_fusion_code` ops are
@@ -585,13 +858,21 @@ These are now checked rather than assumed:
 | Operation | What is verified |
 |---|---|
 | Any geometry tool | The active product **is a Design**. In a Drawing/CAM/Render workspace you get a clear error naming the workspace and document, not an obscure `.rootComponent` failure. |
-| `save_document` | Version bump / modified-flag cleared / lineage appeared → **CONFIRMED**, else **UNCONFIRMED**. |
-| `export_step` / `export_stl` / `export_dxf` | The export call's return value, **and** the file was written by *this* call (its modification time changed) with non-zero size → **CONFIRMED**. A file left at the path by an earlier export no longer passes. |
+| `export_stl` / `export_3mf` | The file is **read back** and holds every triangle → **CONFIRMED**. Warns if a body is not watertight. |
+| `tapered_tube` | Both end radii are **measured** on the finished tube. |
+| `loft_sections` | The loft spans exactly from the first section to the last. |
+| `extrude_profile` | A new body's volume matches outline × distance. A join touched, a cut removed something; otherwise nothing is kept. |
+| `melt_join` | The mesh is watertight and in one piece. Corners too thin for its cells are reported. |
+| `move_component` | The new position is **read back**, else **NOT APPLIED**. |
+| `join_smooth` | The bodies became **one** (Fusion calls a join healthy when they did not), every fillet is healthy, and no small face was swallowed unnoticed. |
+| `export_step` / `export_dxf` | The export call's return value, **and** the file was written by *this* call (its modification time changed) with non-zero size → **CONFIRMED**. A file left at the path by an earlier export no longer passes. |
 | `set_parameter` | The stored expression is **read back** and compared. Fusion silently rejects or clamps expressions it dislikes. |
 | `rigid_joint` / `revolute_joint` / `joint_at_point` | The joint is **healthy** and its two points **coincide** in world space → **CONFIRMED**; otherwise **NOT SOLVED** / **UNCONFIRMED**. |
 | `ground_component` | Both grounding flags read back and match the request → **CONFIRMED**, else **NOT APPLIED**. |
 | `drill_hole` / `hole_on_face` / `tapped_hole` / `shell_body` | Volume delta, with a no-op warning. Holes cut only the target body. `tapped_hole` refuses a size it can't look up rather than guessing a drill. |
-| `run_fusion_code_safe` | After a failure, the timeline count is back where it started → **ROLLED BACK**, else **ROLLBACK INCOMPLETE**. |
+| `run_fusion_code_safe` | After a failure, none of the features the call created remain → **ROLLED BACK**, else **ROLLBACK INCOMPLETE**; deleted pre-existing features are named. |
+| `save_document` | The cloud folder shows the new version or the new design → **CONFIRMED**, else **UNCONFIRMED**. |
+| Every response | Another MCP client ran jobs in this Fusion session since your last call → a `*** WARNING` naming it. |
 | Component / occurrence names | Resolved or refused — never a silent fallback to the root component or to the first of several copies. |
 | `fillet_edges` / `fillet_edges_smart` | Volume delta **and** face topology (consumed faces). |
 | `cut_prisms` | Volume delta. |
@@ -658,14 +939,15 @@ Use `tl.item(i).entity.deleteMe()`. The TimelineObject exposes only
 ```python
 bf = root.features.baseFeatures.add()
 bf.startEdit()
-body = root.bRepBodies.add(tempBody, bf)
-name = body.name
+root.bRepBodies.add(tempBody, bf)      # returns the SOURCE body: edit mode only
 bf.finishEdit()
-# `body` is now unusable -> RuntimeError: ALL_TOOL_BODY_REFERENCE_LOST
-body = next(b for b in root.bRepBodies if b.name == name)   # re-fetch
+body = bf.bodies.item(0)               # the finished body
 ```
-Renaming through the stale handle also silently doesn't stick. `cut_prisms` and
-`commit_tool_body()` handle this internally.
+Using the source body afterwards raises `ALL_TOOL_BODY_REFERENCE_LOST`, and
+renaming through it silently doesn't stick. **Don't look it up by name either**
+(this page said to before 1.10.1): the finished copy gets a different name, so
+`Body1` found the cut's own target, and could have found an unrelated body.
+`cut_prisms` and `commit_tool_body()` handle this internally.
 
 ### Sketch entity properties return fresh wrappers — `is` is a trap
 ```python
@@ -699,7 +981,8 @@ lineage can't be created. Create the new document in the Fusion UI first.
 A tangent-chained fillet can propagate down a tangent-continuous surface and
 fill in a relief tens of mm away, reverting a bore radius, while reporting
 success with a valid body and no slivers. `fillet_edges` now checks the volume
-delta against `~0.1*r^2*L` and warns on an order-of-magnitude overshoot; the
+delta against `0.215*r^2*L` (a 90° edge) and warns on a 5× overshoot. An edge
+sharper than about 48° exceeds that legitimately, so check those by eye. The
 same check is available as `fillet_volume_sanity()` in raw code. `isTangentChain`
 is genuinely double-edged — it also *rescues* blends that have no run-out — so
 **verify, don't just try**: that's what `fillet_edges_smart` does.

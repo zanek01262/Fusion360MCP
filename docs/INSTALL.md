@@ -66,7 +66,8 @@ and scripts are registered differently.
    python --version      # or: python3 --version
    ```
 2. Put this package folder somewhere stable, e.g.
-   `C:\Users\<you>\fusion-mcp\` or `~/fusion-mcp/`.
+   `C:\Users\<you>\fusion-mcp\` or `~/fusion-mcp/`. If you copy single files
+   instead, `fusion_mcp_server.py` and `fusion_mesh.py` belong side by side.
 3. Install dependencies **into the interpreter you'll point Claude at**. The
    safest way is the `-m pip` form so it can't land in the wrong Python:
    ```bash
@@ -78,6 +79,9 @@ and scripts are registered differently.
 > into a different one than the launcher/Claude uses, and you'll get
 > "No module named 'requests'" or "No module named 'mcp'" even though pip said
 > success. `python -m pip` installs into *that* python, every time.
+
+> **Upgrading to 1.12.0 or later: run step 3 again.** `print_check` and `melt_join`
+> need `numpy` and the new file `fusion_mesh.py`. All other tools work without them.
 
 ---
 
@@ -193,6 +197,10 @@ Add-Ins → MCPListener) so it writes a fresh token. If it keeps happening, Fusi
 and Claude Desktop are running as different OS users — they need to be the same
 user, because the token file lives in your home folder.
 
+**"port 8765 is in use" when the add-in starts.**
+Another Fusion window is already running MCPListener, and only one can. Stop it
+there, or close that window, then Run it here.
+
 **"Connection error" when a tool runs, but the server is fine.**
 That's the *listener* — Fusion isn't open, or the add-in isn't running. Shift+S
 → Add-Ins → MCPListener → Run. Then "Ping Fusion" again.
@@ -220,6 +228,11 @@ component."**
 Fusion now has separate Part and Assembly designs, and a Part design holds a
 single component. Components, copies and joints need an **Assembly** design —
 create one in Fusion (or add the part to an assembly) and work there.
+
+**"another MCP client is driving this Fusion session".**
+Two Claude chats (or a chat and a script) are both talking to Fusion. Pick one
+and stop the other before continuing — two clients editing one document
+overwrite each other's work.
 
 **Save / open / list-designs tools error.**
 Those need you signed into Fusion with an **active project** selected in the

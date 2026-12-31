@@ -9,3 +9,5 @@
 # change there, and an unpinned upgrade would break the server silently.
 mcp[cli]>=1.2.0,<2
 requests>=2.31.0
+# print_check and melt_join only; every other tool works without it.
+numpy>=2.0,<3

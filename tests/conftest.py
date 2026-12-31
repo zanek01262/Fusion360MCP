@@ -19,6 +19,12 @@ if "adsk" not in sys.modules:
     _adsk = types.ModuleType("adsk")
     _adsk.core = mock.MagicMock(name="adsk.core")
     _adsk.fusion = mock.MagicMock(name="adsk.fusion")
+    # a real class: ExecHandler subclasses it, and subclassing a mock gives a
+    # mock that can only be instantiated once
+    _adsk.core.CustomEventHandler = type("CustomEventHandler", (), {})
+    # a plain object: undoing a monkeypatch on a mock deletes the attribute for
+    # good since pytest 9.2, and every later test then failed on Application.get
+    _adsk.core.Application = types.SimpleNamespace(get=mock.MagicMock(name="Application.get"))
     sys.modules["adsk"] = _adsk
     sys.modules["adsk.core"] = _adsk.core
     sys.modules["adsk.fusion"] = _adsk.fusion
@@ -48,3 +54,11 @@ def captured(srv, monkeypatch):
     monkeypatch.setattr(srv, "_send", fake_send)
     monkeypatch.setattr(srv, "_send_async", lambda code: (sent.append(code), "QUEUED")[1])
     return sent
+
+
+def volume_of(body):
+    """The listener's own helper, as it is injected into every job."""
+    import MCPListener
+    ns = {"adsk": sys.modules["adsk"], "app": None}
+    exec(compile(MCPListener._HELPER_SOURCE, "<helpers>", "exec"), ns)
+    return ns["volume_of"](body)
