@@ -40,7 +40,8 @@ class Model:
         self.works, self.tried, self.volume, self.isValid = works, [], 100.0, True
         self.name, self.faces = "Body1", []
         self.edges = [Edge(t) for t in edges]
-        self.boundingBox = SimpleNamespace(maxPoint=SimpleNamespace(z=1))
+        self.boundingBox = SimpleNamespace(minPoint=SimpleNamespace(x=0, y=0, z=0),
+                                           maxPoint=SimpleNamespace(x=5, y=5, z=1))
         self.features = []
 
     def findEntityByToken(self, token):

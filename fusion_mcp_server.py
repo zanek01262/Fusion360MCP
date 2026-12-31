@@ -79,7 +79,7 @@ def _compact(text: str) -> str:
 # The one version number. MCPListener.LISTENER_VERSION must match (the
 # listener lives in a separate folder, so it cannot import this);
 # tests/test_versions.py fails the build if any copy drifts.
-SERVER_VERSION = "1.12.0"
+SERVER_VERSION = "1.13.0"
 EXPECTED_PROTOCOL = 3
 
 # Auth token the listener writes at startup (see MCPListener.py). Read fresh on
@@ -262,7 +262,7 @@ BATCHABLE = {
     "export_step", "export_stl", "export_dxf", "export_f3d", "import_mesh",
     "tapered_tube", "loft_sections", "join_smooth", "export_3mf",
     "extrude_profile", "fillet_edges_smart",
-    "set_view", "run_fusion_code",
+    "set_view", "set_up_axis", "run_fusion_code",
 }
 
 
@@ -454,9 +454,9 @@ def document_report() -> str:
 
     Reports, for the active document AND every other open one: name, isSaved and
     isModified read independently, lineage, version, and whether app.data was
-    reachable. Ends with a verdict that distinguishes 'never saved' from 'cannot
+    reachable, and which way is up in the active design. Ends with a verdict that distinguishes 'never saved' from 'cannot
     tell' - conflating those is what creates duplicate documents."""
-    code = (
+    code = _UP_AXIS + (
         "app_ = app\n"
         "def ident(d):\n"
         "    o = {}\n"
@@ -517,6 +517,18 @@ def document_report() -> str:
         "elif str(ai.get('name','')).lower().startswith('untitled'):\n"
         "    verdict = 'PROBABLY NEVER SAVED (named Untitled)'\n"
         "print('  VERDICT      : ' + verdict)\n"
+        "_d = adsk.fusion.Design.cast(app_.activeProduct)\n"
+        "if _d:\n"
+        "    _f = _mcp_plan()\n"
+        "    _n = _mcp_letter(_f[2])\n"
+        "    print('  up           : ' + _n.upper())\n"
+        "    if _n != 'z':\n"
+        "        print('  >> ' + _n.upper() + ' is up here, not Z. create_box, create_cylinder, drill_hole,')\n"
+        "        print('     extrude_profile and loft_sections count [right, back, up] = model '\n"
+        "              + ', '.join(_mcp_letter(v) for v in _f) + '.')\n"
+        "        print('     Everything else, and your own code, takes model x, y, z.')\n"
+        "        if not _d.rootComponent.bRepBodies.count and not _d.rootComponent.occurrences.count:\n"
+        "            print('     Nothing is built yet: set_up_axis(\"z\") now makes the two the same.')\n"
         "print('--')\n"
         "try:\n"
         "    n = app_.documents.count\n"
@@ -662,7 +674,7 @@ def job_status(job_id: str) -> str:
 @mcp.tool()
 def run_fusion_code(code: str) -> str:
     """Execute arbitrary Python inside the running Fusion 360 session.
-    [server v1.12.0 - if this looks old, Claude Desktop is showing a CACHED tool
+    [server v1.13.0 - if this looks old, Claude Desktop is showing a CACHED tool
      schema; fully restart it.]
 
     `adsk`, `app`, `ui` are in scope, plus ~30 injected helpers. Fusion's API is
@@ -952,68 +964,192 @@ def list_parameters() -> str:
 
 
 # ==========================================================================
-# PRIMITIVES (built on the root component's XY plane)
+# WHICH WAY IS UP
 # ==========================================================================
+# Fusion designs are Z-up or Y-up, and the ViewCube can be turned to anything else.
+# Until 1.13.0 only the views knew that: the tools took Z for up, so in a Y-up design
+# parts were built lying on their side and 'top' was the front. Two rules now:
+#   - words (top, front, vertical, height, ground) mean what the ViewCube shows;
+#   - x, y, z and the planes xy, xz, yz are always the model's own.
+# Tools that build from the ground up count [right, back, up]. That frame is
+# right-handed for every up axis, so an outline never comes out mirrored; it is x, y, z
+# in a Z-up design and x, -z, y in a Y-up one.
+UP_AXES = ("z", "-z", "x", "-x", "y", "-y")
+
+# Generated-code fragment (no braces: it also goes through str.format). Directions are
+# tuples such as (0, -1, 0); a frame is the three directions (right, back, up).
+_UP_AXIS = (
+    "def _mcp_cross(a, b):\n"
+    "    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])\n"
+    "def _mcp_sides():\n"
+    "    # the frame the ViewCube shows, each direction the nearest model axis\n"
+    "    def near(v):\n"
+    "        i = max(range(3), key=lambda k: abs(v[k]))\n"
+    "        return tuple((1 if v[i] > 0 else -1) if k == i else 0 for k in range(3))\n"
+    "    try:\n"
+    "        back = near(app.activeViewport.frontEyeDirection.asArray())\n"
+    "        up = near(app.activeViewport.frontUpDirection.asArray())\n"
+    "        if any(_mcp_cross(back, up)):\n"
+    "            return _mcp_cross(back, up), back, up\n"
+    "    except Exception:\n"
+    "        pass            # a Fusion build that does not tell: Z is up, as before\n"
+    "    return (1, 0, 0), (0, 1, 0), (0, 0, 1)\n"
+    "def _mcp_side(which):\n"
+    "    r, b, u = _mcp_sides()\n"
+    "    v = dict(top=u, bottom=u, back=b, front=b, right=r, left=r)[which]\n"
+    "    return v if which in ('top', 'back', 'right') else tuple(-c for c in v)\n"
+    "def _mcp_plan(up=''):\n"
+    "    # the frame to build or print in: `up`, or the design's own up axis\n"
+    "    u = (tuple((-1 if up[0] == '-' else 1) if k == up[-1] else 0 for k in 'xyz') if up\n"
+    "         else _mcp_sides()[2])\n"
+    "    r = (0, 1, 0) if u[0] else (1, 0, 0)\n"
+    "    return r, _mcp_cross(u, r), u\n"
+    "def _mcp_dot(p, v):\n"
+    "    return p.x * v[0] + p.y * v[1] + p.z * v[2]\n"
+    "def _mcp_axis(v):\n"
+    "    return [abs(c) for c in v].index(1)\n"
+    "def _mcp_letter(v):\n"
+    "    return ('-' if sum(v) < 0 else '') + 'xyz'[_mcp_axis(v)]\n"
+    "def _mcp_xyz(f, p):\n"
+    "    # [right, back, up] -> model x, y, z, in the same unit\n"
+    "    return tuple(p[0] * a + p[1] * b + p[2] * c for a, b, c in zip(*f))\n"
+    "def _mcp_plane(comp, v):\n"
+    "    # the principal plane across v; extrudes run along the + axis on all three\n"
+    "    return (comp.yZConstructionPlane if v[0] else comp.xZConstructionPlane if v[1]\n"
+    "            else comp.xYConstructionPlane)\n"
+    "def _mcp_told(f):\n"
+    "    if f[2] != (0, 0, 1):\n"
+    "        print('NOTE: %s is up in this design: [right, back, up] = model %s, %s, %s'\n"
+    "              % ((_mcp_letter(f[2]).upper(),) + tuple(_mcp_letter(v) for v in f)))\n"
+    "def _mcp_spans(body):\n"
+    "    lo, hi = body.boundingBox.minPoint.asArray(), body.boundingBox.maxPoint.asArray()\n"
+    "    return '  '.join('%s %.2f..%.2f' % (k, a * 10, b * 10) for k, a, b in zip('xyz', lo, hi))\n"
+)
+
+
+@mcp.tool()
+def set_up_axis(up: str = "z") -> str:
+    """Make z, y or x the up direction of the active design: turns the ViewCube, the
+    named views and the home view. Nothing in the model moves. Fusion saves it with
+    the design.
+
+    Best called on a NEW, empty design that document_report() shows as Y-up, before
+    anything is built: with Z up, model coordinates, heights, views and exports all
+    agree. In a design that has parts, use it when they were built for another up
+    axis than the ViewCube shows and so lie on their side."""
+    up = up.strip().lower()
+    if up not in UP_AXES:
+        return "ERROR: up must be one of {} (got {!r})".format(", ".join(UP_AXES), up)
+    return _send("UP = {!r}\n".format(up) + _UP_AXIS + (
+        "design = _require_design()\n"
+        "vp = app.activeViewport\n"
+        "was = _mcp_letter(_mcp_sides()[2])\n"
+        "r, b, u = _mcp_plan(UP)\n"
+        "if was != UP:\n"
+        "    kind = vp.camera.cameraType\n"
+        "    def _look(**new):\n"
+        "        cam = vp.camera\n"
+        "        cam.isSmoothTransition = False\n"
+        "        for k, v in new.items():\n"
+        "            setattr(cam, k, v)\n"
+        "        vp.camera = cam\n"
+        "        adsk.doEvents()\n"
+        "    # a camera type set together with a new eye loses the eye (measured)\n"
+        "    _look(cameraType=adsk.core.CameraTypes.OrthographicCameraType)\n"
+        "    _look(target=adsk.core.Point3D.create(0, 0, 0),\n"
+        "          eye=adsk.core.Point3D.create(*[-50.0 * c for c in b]),\n"
+        "          upVector=adsk.core.Vector3D.create(*u))\n"
+        "    vp.setCurrentAsFront()\n"
+        "    adsk.doEvents()\n"
+        "    _look(cameraType=kind)\n"
+        "    _look(viewOrientation=adsk.core.ViewOrientations.IsoTopRightViewOrientation, isFitView=True)\n"
+        "    vp.setCurrentAsHome(True)\n"
+        "now = _mcp_letter(_mcp_sides()[2])\n"
+        "if now != UP:\n"
+        "    print('*** NOT APPLIED: %s is still up. In Fusion, right-click the ViewCube and use '\n"
+        "          'Set current view as > Top. ***' % now.upper())\n"
+        "elif was == UP:\n"
+        "    print('%s was up already - nothing changed' % UP.upper())\n"
+        "else:\n"
+        "    print('%s is up now (it was %s). Nothing in the model moved.' % (UP.upper(), was.upper()))\n"
+    ))
+
+
+# ==========================================================================
+# PRIMITIVES (they stand on the ground of the design and grow upwards)
+# ==========================================================================
+# Generated-code fragments for a body standing on the ground: _at(right, back) is a
+# point in the sketch; _GROW extrudes what was drawn by H upwards.
+_GROUND_SKETCH = _UP_AXIS + (
+    "design = _require_design()\n"
+    "root = design.rootComponent\n"
+    "_f = _mcp_plan()\n"
+    "sk = root.sketches.add(_mcp_plane(root, _f[2]))\n"
+    "def _at(a, b):\n"
+    "    return sk.modelToSketchSpace(adsk.core.Point3D.create(*_mcp_xyz(_f, (a, b, 0))))\n"
+)
+_GROW = (
+    "feat = root.features.extrudeFeatures.addSimple(\n"
+    "    sk.profiles.item(0), adsk.core.ValueInput.createByReal(H * sum(_f[2])),\n"
+    "    adsk.fusion.FeatureOperations.NewBodyFeatureOperation)\n"
+    "_new = feat.bodies.item(0)\n"
+    "print('created body: %s | %s' % (_new.name, _mcp_spans(_new)))\n"
+    "_mcp_told(_f)\n"
+)
+
+
 @mcp.tool()
 def create_box(length_mm: float, width_mm: float, height_mm: float,
                origin_x_mm: float = 0, origin_y_mm: float = 0) -> str:
-    """Create a rectangular box: sketches an L x W rectangle on XY at the given
-    origin and extrudes upward by height. Returns the new body name."""
-    L, W, H = length_mm / 10.0, width_mm / 10.0, height_mm / 10.0
-    ox, oy = origin_x_mm / 10.0, origin_y_mm / 10.0
-    code = (
-        "design = _require_design()\n"
-        "root = design.rootComponent\n"
-        "sk = root.sketches.add(root.xYConstructionPlane)\n"
-        "p0 = adsk.core.Point3D.create({ox}, {oy}, 0)\n"
-        "p1 = adsk.core.Point3D.create({x1}, {y1}, 0)\n"
-        "sk.sketchCurves.sketchLines.addTwoPointRectangle(p0, p1)\n"
-        "prof = sk.profiles.item(0)\n"
-        "ext = root.features.extrudeFeatures\n"
-        "dist = adsk.core.ValueInput.createByReal({H})\n"
-        "feat = ext.addSimple(prof, dist, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)\n"
-        "print('created body: ' + feat.bodies.item(0).name)\n"
-    ).format(ox=ox, oy=oy, x1=ox + L, y1=oy + W, H=H)
+    """Create a rectangular box standing on the ground: length to the right, width
+    to the back, height up, as the design's ViewCube shows them. origin_x_mm and
+    origin_y_mm: how far right and back its front left corner is. In a Z-up design
+    those are X, Y and Z. Returns the new body's name and where it is."""
+    code = "L, W, H, OX, OY = {!r}, {!r}, {!r}, {!r}, {!r}\n".format(
+        length_mm / 10.0, width_mm / 10.0, height_mm / 10.0, origin_x_mm / 10.0,
+        origin_y_mm / 10.0) + _GROUND_SKETCH + (
+        "sk.sketchCurves.sketchLines.addTwoPointRectangle(_at(OX, OY), _at(OX + L, OY + W))\n"
+    ) + _GROW
     return _send(code)
 
 
 @mcp.tool()
 def create_cylinder(diameter_mm: float, height_mm: float,
                     origin_x_mm: float = 0, origin_y_mm: float = 0) -> str:
-    """Create a cylinder: sketches a circle on XY and extrudes upward."""
-    R, H = diameter_mm / 20.0, height_mm / 10.0
-    ox, oy = origin_x_mm / 10.0, origin_y_mm / 10.0
-    code = (
-        "design = _require_design()\n"
-        "root = design.rootComponent\n"
-        "sk = root.sketches.add(root.xYConstructionPlane)\n"
-        "ctr = adsk.core.Point3D.create({ox}, {oy}, 0)\n"
-        "sk.sketchCurves.sketchCircles.addByCenterRadius(ctr, {R})\n"
-        "prof = sk.profiles.item(0)\n"
-        "ext = root.features.extrudeFeatures\n"
-        "dist = adsk.core.ValueInput.createByReal({H})\n"
-        "feat = ext.addSimple(prof, dist, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)\n"
-        "print('created body: ' + feat.bodies.item(0).name)\n"
-    ).format(ox=ox, oy=oy, R=R, H=H)
+    """Create a cylinder standing on the ground and growing upwards, as the design's
+    ViewCube shows it. origin_x_mm and origin_y_mm: how far right and back its centre
+    is (X and Y in a Z-up design)."""
+    code = "R, H, OX, OY = {!r}, {!r}, {!r}, {!r}\n".format(
+        diameter_mm / 20.0, height_mm / 10.0, origin_x_mm / 10.0, origin_y_mm / 10.0
+    ) + _GROUND_SKETCH + (
+        "sk.sketchCurves.sketchCircles.addByCenterRadius(_at(OX, OY), R)\n"
+    ) + _GROW
     return _send(code)
 
 
-# Generated-code fragment shared by the XY hole tools. Expects `root` and
-# `body`; leaves `sk` (a sketch on a plane at the body's top) and `_top` (cm).
-_TOP_DOWN_SKETCH = (
+# Generated-code fragment shared by the hole tools. Expects `root` and `body`; leaves
+# `sk` (a sketch on a plane at the body's top), `_top` (its height, cm), `_where` ('z=20.00 mm'),
+# `_at(right, back)` for points in the sketch and `_down`, which way an extrude goes down.
+_TOP_DOWN_SKETCH = _UP_AXIS + (
     "# Sketch at the TARGET body's top and cut DOWN from there. These tools\n"
     "# used to sketch at z=0 and cut toward -Z, which missed every body built\n"
     "# upward from XY - e.g. by create_box (verified live against 1.9.0).\n"
-    "_top = body.boundingBox.maxPoint.z\n"
-    "_pname = 'mcp_hole_plane_z%gmm' % round(_top * 10, 4)\n"
+    "_f = _mcp_plan()\n"
+    "_u, _down = _f[2], -sum(_f[2])\n"
+    "_top = max(_mcp_dot(body.boundingBox.minPoint, _u), _mcp_dot(body.boundingBox.maxPoint, _u))\n"
+    "_level = -_top * _down      # the same height as a coordinate on that axis\n"
+    "_where = '%s=%.2f mm' % ('xyz'[_mcp_axis(_u)], _level * 10)\n"
+    "_pname = 'mcp_hole_plane_%s%gmm' % ('xyz'[_mcp_axis(_u)], round(_level * 10, 4))\n"
     "_pl = root.constructionPlanes.itemByName(_pname)\n"
     "if _pl is None:\n"
     "    _ci = root.constructionPlanes.createInput()\n"
-    "    _ci.setByOffset(root.xYConstructionPlane, adsk.core.ValueInput.createByReal(_top))\n"
+    "    _ci.setByOffset(_mcp_plane(root, _u), adsk.core.ValueInput.createByReal(_level))\n"
     "    _pl = root.constructionPlanes.add(_ci)\n"
     "    _pl.name = _pname\n"
     "    _pl.isLightBulbOn = False   # a drilling reference, not geometry\n"
-    "sk = root.sketches.add(_pl)   # measured: sketch +X/+Y = world +X/+Y\n"
+    "sk = root.sketches.add(_pl)\n"
+    "def _at(a, b):\n"
+    "    return sk.modelToSketchSpace(adsk.core.Point3D.create(*_mcp_xyz(_f, (a, b, _top))))\n"
 )
 
 
@@ -1021,7 +1157,9 @@ _TOP_DOWN_SKETCH = (
 def drill_hole(diameter_mm: float, x_mm: float, y_mm: float,
                depth_mm: float, body_index: int = 0) -> str:
     """Cut a circular hole straight down at (x, y), depth_mm deep measured from
-    the TOP of body `body_index` (its highest point). Only that body is cut -
+    the TOP of body `body_index` (its highest point). Down is down in the design's
+    ViewCube; x_mm and y_mm count right and back from the origin, which is model X
+    and Y in a Z-up design and X and -Z in a Y-up one. Only that body is cut -
     other bodies the hole passes through are left alone. The drilling plane is
     a hidden construction plane named mcp_hole_plane_z<height>mm, reused by
     later holes at the same height. For holes on other faces use
@@ -1034,20 +1172,20 @@ def drill_hole(diameter_mm: float, x_mm: float, y_mm: float,
         "body = root.bRepBodies.item({bi})\n"
         "_before = sum(volume_of(b) for b in root.bRepBodies)\n"
         + _TOP_DOWN_SKETCH +
-        "ctr = adsk.core.Point3D.create({x}, {y}, 0)\n"
-        "sk.sketchCurves.sketchCircles.addByCenterRadius(ctr, {R})\n"
+        "sk.sketchCurves.sketchCircles.addByCenterRadius(_at({x}, {y}), {R})\n"
         "prof = sk.profiles.item(0)\n"
         "ext = root.features.extrudeFeatures\n"
         "inp = ext.createInput(prof, adsk.fusion.FeatureOperations.CutFeatureOperation)\n"
-        "inp.setDistanceExtent(False, adsk.core.ValueInput.createByReal(-{D}))\n"
+        "inp.setDistanceExtent(False, adsk.core.ValueInput.createByReal(_down * {D}))\n"
         "# Without this Fusion cuts EVERY body the hole crosses (lid and\n"
         "# enclosure together), and body_index was silently ignored.\n"
         "inp.participantBodies = [body]\n"
         "ext.add(inp)\n"
         "_after = sum(volume_of(b) for b in root.bRepBodies)\n"
         "_delta = _after - _before\n"
-        "print('hole cut at ({xm}, {ym}) mm, {dpm} mm deep from the top of %s (z=%.2f mm) | volume delta: %+.4f cm^3'\n"
-        "      % (body.name, _top * 10, _delta))\n"
+        "print('hole cut at ({xm}, {ym}) mm, {dpm} mm deep from the top of %s (%s) | volume delta: %+.4f cm^3'\n"
+        "      % (body.name, _where, _delta))\n"
+        "_mcp_told(_f)\n"
         "if abs(_delta) < 1e-7:\n"
         "    print('WARNING: volume delta ~ZERO - the cut had NO effect (missed the body or wrong depth/location).')\n"
     ).format(x=x, y=y, R=R, D=D, xm=x_mm, ym=y_mm, bi=body_index, dpm=depth_mm)
@@ -1057,7 +1195,8 @@ def drill_hole(diameter_mm: float, x_mm: float, y_mm: float,
 @mcp.tool()
 def fillet_edges(radius_mm: float, body_index: int = 0, which: str = "all") -> str:
     """Round edges of a body. which='all' fillets every edge; 'vertical' only
-    edges with vertical run; 'top' only edges lying on the top face plane."""
+    edges with vertical run; 'top' only edges lying on the top face plane - up and
+    down as the design's ViewCube shows them."""
     if which not in ("all", "vertical", "top"):
         return "ERROR: which must be 'all', 'vertical' or 'top' (got {!r})".format(which)
     R = radius_mm / 10.0
@@ -1065,13 +1204,15 @@ def fillet_edges(radius_mm: float, body_index: int = 0, which: str = "all") -> s
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "body = root.bRepBodies.item({bi})\n"
-        "maxz = body.boundingBox.maxPoint.z\n"
+        + _UP_AXIS +
+        "_u = _mcp_sides()[2]\n"
+        "_high = max(_mcp_dot(body.boundingBox.minPoint, _u), _mcp_dot(body.boundingBox.maxPoint, _u))\n"
         "edges = adsk.core.ObjectCollection.create()\n"
         "for e in body.edges:\n"
-        "    sp = e.startVertex.geometry\n"
-        "    ep = e.endVertex.geometry\n"
-        "    is_vertical = abs(sp.z - ep.z) > 1e-6\n"
-        "    on_top = (abs(sp.z - maxz) < 1e-6) and (abs(ep.z - maxz) < 1e-6)\n"
+        "    sp = _mcp_dot(e.startVertex.geometry, _u)\n"
+        "    ep = _mcp_dot(e.endVertex.geometry, _u)\n"
+        "    is_vertical = abs(sp - ep) > 1e-6\n"
+        "    on_top = (abs(sp - _high) < 1e-6) and (abs(ep - _high) < 1e-6)\n"
         "    if {w!r} == 'all':\n"
         "        edges.add(e)\n"
         "    elif {w!r} == 'vertical' and is_vertical:\n"
@@ -1117,9 +1258,9 @@ def fillet_edges(radius_mm: float, body_index: int = 0, which: str = "all") -> s
 @mcp.tool()
 def shell_body(thickness_mm: float, body_index: int = 0, open_top: bool = True) -> str:
     """Hollow a body to a wall thickness. open_top=True removes the top face to
-    make an open enclosure; False makes a fully closed hollow body."""
+    make an open enclosure (top as the ViewCube shows it); False makes a fully closed hollow body."""
     T = thickness_mm / 10.0
-    code = (
+    code = (_UP_AXIS +
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "body = root.bRepBodies.item({bi})\n"
@@ -1127,11 +1268,8 @@ def shell_body(thickness_mm: float, body_index: int = 0, open_top: bool = True) 
         "shells = root.features.shellFeatures\n"
         "faces = adsk.core.ObjectCollection.create()\n"
         "if {ot}:\n"
-        "    top = None\n"
-        "    for f in body.faces:\n"
-        "        if top is None or f.centroid.z > top.centroid.z:\n"
-        "            top = f\n"
-        "    faces.add(top)\n"
+        "    _u = _mcp_sides()[2]\n"
+        "    faces.add(max(body.faces, key=lambda f: _mcp_dot(f.centroid, _u)))\n"
         "else:\n"
         "    faces.add(body)\n"
         "inp = shells.createInput(faces)\n"
@@ -1228,7 +1366,8 @@ def tapped_hole(thread_size: str, x_mm: float, y_mm: float, depth_mm: float,
                 body_index: int = 0, tap_drill_only: bool = True,
                 tap_drill_mm: float = None) -> str:
     """Create a tapped hole at (x, y), cutting straight down from the TOP of
-    body `body_index` (its highest point); only that body is cut.
+    body `body_index` (its highest point); only that body is cut. x_mm and y_mm
+    count right and back from the origin, as in drill_hole.
 
     thread_size: e.g. 'M3', 'M4x0.7', 'M8x1' (fine pitch), '#6-32', '10-32',
     '1/4-20' - case-insensitive. Metric drills are major minus pitch, so any
@@ -1260,18 +1399,18 @@ def tapped_hole(thread_size: str, x_mm: float, y_mm: float, depth_mm: float,
         "_ts = {ts!r}\n"
         "_before = sum(volume_of(b) for b in root.bRepBodies)\n"
         + _TOP_DOWN_SKETCH +
-        "ctr = adsk.core.Point3D.create({x}, {y}, 0)\n"
-        "sk.sketchCurves.sketchCircles.addByCenterRadius(ctr, {R})\n"
+        "sk.sketchCurves.sketchCircles.addByCenterRadius(_at({x}, {y}), {R})\n"
         "prof = sk.profiles.item(0)\n"
         "ext = root.features.extrudeFeatures\n"
         "inp = ext.createInput(prof, adsk.fusion.FeatureOperations.CutFeatureOperation)\n"
-        "inp.setDistanceExtent(False, adsk.core.ValueInput.createByReal(-{D}))\n"
+        "inp.setDistanceExtent(False, adsk.core.ValueInput.createByReal(_down * {D}))\n"
         "inp.participantBodies = [body]   # only the chosen body\n"
         "hole = ext.add(inp)\n"
         "_after = sum(volume_of(b) for b in root.bRepBodies)\n"
         "_delta = _after - _before\n"
-        "print('tap-drill hole (%s, dia {dmm}mm) cut at ({xm},{ym})mm, {dpm}mm deep from the top of %s (z=%.2fmm) | volume delta: %+.4f cm^3'\n"
-        "      % (_ts, body.name, _top * 10, _delta))\n"
+        "print('tap-drill hole (%s, dia {dmm}mm) cut at ({xm},{ym})mm, {dpm}mm deep from the top of %s (%s) | volume delta: %+.4f cm^3'\n"
+        "      % (_ts, body.name, _where, _delta))\n"
+        "_mcp_told(_f)\n"
         "if abs(_delta) < 1e-7:\n"
         "    print('WARNING: volume delta ~ZERO - tap-drill cut had NO effect (missed body / wrong location / depth).')\n"
     ).format(bi=body_index, x=x, y=y, R=drill, D=D, ts=canon, dmm=drill_mm,
@@ -1371,29 +1510,27 @@ def _modeled_thread_code(canon, kind, size, pitch) -> str:
 # ==========================================================================
 # FACE-REFERENCED FEATURES
 # ==========================================================================
+_SIDES = ("top", "bottom", "front", "back", "left", "right")
+
+
 @mcp.tool()
 def sketch_on_face(component_name: str = "", which: str = "top",
                    body_index: int = 0) -> str:
     """Select an existing face (by orientation) and stash it for the next
-    face-referenced operation. which: top/bottom (max/min Z), front/back
-    (min/max Y), right/left (max/min X). Leave component_name empty for the
-    root component. Call hole_on_face immediately after (single-slot selection;
+    face-referenced operation. which: top/bottom/front/back/left/right, as the
+    design's ViewCube shows them: the face whose centre lies furthest that way.
+    Leave component_name empty for the root component. Call hole_on_face immediately after (single-slot selection;
     don't interleave other operations). Verify with view_model on complex parts."""
-    code = (
+    if which not in _SIDES:
+        return "ERROR: which must be one of {} (got {!r})".format(", ".join(_SIDES), which)
+    code = (_UP_AXIS +
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "cn = {cn!r}\n"
         "host = find_component(cn)   # raises on a miss; never falls back to root\n"
         "body = host.bRepBodies.item({bi})\n"
-        "sel = {{'top':('z','max'),'bottom':('z','min'),'front':('y','min'),"
-        "'back':('y','max'),'right':('x','max'),'left':('x','min')}}[{w!r}]\n"
-        "axis, mode = sel\n"
-        "best = None\n"
-        "bestv = None\n"
-        "for f in body.faces:\n"
-        "    v = getattr(f.centroid, axis)\n"
-        "    if best is None or (mode=='max' and v>bestv) or (mode=='min' and v<bestv):\n"
-        "        best, bestv = f, v\n"
+        "_v = _mcp_side({w!r})\n"
+        "best = max(body.faces, key=lambda f: _mcp_dot(f.centroid, _v))\n"
         "import __main__ as _m\n"
         "_m._mcp_face = best\n"
         "c = best.centroid\n"
@@ -1460,9 +1597,9 @@ def get_model_state() -> str:
     and makes crash recovery a single query. ALWAYS leads with the active
     DOCUMENT identity (name + lineage id + saved/unsaved) so you know which
     document you're about to clear/save/overwrite. Then per body: name, validity,
-    volume (cm^3), bbox (mm), face/edge counts, and sub-threshold ("sliver") face
+    volume (cm^3), bbox (mm, along x, y and z), face/edge counts, and sub-threshold ("sliver") face
     count. Plus sketch count and timeline feature names."""
-    code = (
+    code = _UP_AXIS + (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "lines = []\n"
@@ -1485,6 +1622,7 @@ def get_model_state() -> str:
         "    lines.append('ACTIVE DOCUMENT: ' + dname + '  [' + saved + ']  lineage=' + str(lineage))\n"
         "except Exception:\n"
         "    lines.append('ACTIVE DOCUMENT: (could not read)')\n"
+        "lines.append('up axis: ' + _mcp_letter(_mcp_sides()[2]).upper())\n"
         "lines.append('--')\n"
         "for b in root.bRepBodies:\n"
         "    bb = b.boundingBox\n"
@@ -1528,23 +1666,19 @@ def get_model_state() -> str:
 @mcp.tool()
 def measure_distance(which_a: str, which_b: str, body_index: int = 0) -> str:
     """Measure true distance (mm) between two reference faces of a body, each
-    selected by orientation: top/bottom/front/back/left/right. Centroid to
-    centroid. More trustworthy than the bounding box for verifying features."""
-    code = (
+    selected by orientation: top/bottom/front/back/left/right, as the ViewCube
+    shows them. Centroid to centroid. More trustworthy than the bounding box for verifying features."""
+    for w in (which_a, which_b):
+        if w not in _SIDES:
+            return "ERROR: {!r} is not one of {}".format(w, ", ".join(_SIDES))
+    code = (_UP_AXIS +
         "import math\n"
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "body = root.bRepBodies.item({bi})\n"
         "def pick(which):\n"
-        "    sel = {{'top':('z','max'),'bottom':('z','min'),'front':('y','min'),"
-        "'back':('y','max'),'right':('x','max'),'left':('x','min')}}[which]\n"
-        "    axis, mode = sel\n"
-        "    best=None; bv=None\n"
-        "    for f in body.faces:\n"
-        "        v=getattr(f.centroid,axis)\n"
-        "        if best is None or (mode=='max' and v>bv) or (mode=='min' and v<bv):\n"
-        "            best,bv=f,v\n"
-        "    return best\n"
+        "    v = _mcp_side(which)\n"
+        "    return max(body.faces, key=lambda f: _mcp_dot(f.centroid, v))\n"
         "fa=pick({a!r}); fb=pick({b!r})\n"
         "ca,cb=fa.centroid,fb.centroid\n"
         "d=math.sqrt((ca.x-cb.x)**2+(ca.y-cb.y)**2+(ca.z-cb.z)**2)*10\n"
@@ -2147,28 +2281,31 @@ def list_components() -> str:
 def box_in_component(component_name: str, length_mm: float, width_mm: float,
                      height_mm: float, ox_mm: float = 0, oy_mm: float = 0,
                      oz_mm: float = 0) -> str:
-    """Create a box INSIDE a named component (on its own XY plane at the given
-    local origin). This is how an assembly part gets its geometry.
+    """Create a box INSIDE a named component. This is how an assembly part gets its
+    geometry. ox/oy/oz_mm: its front, left, bottom corner, in the component's own
+    coordinates; from there length runs to the right, width to the back and height
+    up, as the ViewCube shows them (X, Y and Z in a Z-up design).
     component_name: the component, or any occurrence of it ('Screw:3')."""
     if not component_name:
         return "ERROR: component_name is required (use create_box for the root component)"
-    L, W, H = length_mm / 10.0, width_mm / 10.0, height_mm / 10.0
-    ox, oy, oz = ox_mm / 10.0, oy_mm / 10.0, oz_mm / 10.0
-    code = (
+    code = "CN = {!r}\nL, W, H = {!r}, {!r}, {!r}\nCORNER = {!r}\n".format(
+        component_name, length_mm / 10.0, width_mm / 10.0, height_mm / 10.0,
+        (ox_mm / 10.0, oy_mm / 10.0, oz_mm / 10.0)) + _UP_AXIS + (
         "design = _require_design()\n"
-        "root = design.rootComponent\n"
-        "comp = find_component({cn!r})   # raises, listing what exists\n"
-        "if comp is not None:\n"
-        "    sk = comp.sketches.add(comp.xYConstructionPlane)\n"
-        "    p0 = adsk.core.Point3D.create({ox}, {oy}, {oz})\n"
-        "    p1 = adsk.core.Point3D.create({x1}, {y1}, {oz})\n"
-        "    sk.sketchCurves.sketchLines.addTwoPointRectangle(p0, p1)\n"
-        "    prof = sk.profiles.item(0)\n"
-        "    ext = comp.features.extrudeFeatures\n"
-        "    dist = adsk.core.ValueInput.createByReal({H})\n"
-        "    feat = ext.addSimple(prof, dist, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)\n"
-        "    print('added box to ' + str({cn!r}) + ': ' + feat.bodies.item(0).name)\n"
-    ).format(cn=component_name, ox=ox, oy=oy, oz=oz, x1=ox + L, y1=oy + W, H=H)
+        "comp = find_component(CN)   # raises, listing what exists\n"
+        "_f = _mcp_plan()\n"
+        "sk = comp.sketches.add(_mcp_plane(comp, _f[2]))\n"
+        "def _at(a, b):\n"
+        "    return sk.modelToSketchSpace(adsk.core.Point3D.create(\n"
+        "        *[c + d for c, d in zip(CORNER, _mcp_xyz(_f, (a, b, 0)))]))\n"
+        "sk.sketchCurves.sketchLines.addTwoPointRectangle(_at(0, 0), _at(L, W))\n"
+        "feat = comp.features.extrudeFeatures.addSimple(\n"
+        "    sk.profiles.item(0), adsk.core.ValueInput.createByReal(H * sum(_f[2])),\n"
+        "    adsk.fusion.FeatureOperations.NewBodyFeatureOperation)\n"
+        "_new = feat.bodies.item(0)\n"
+        "print('added box to %s: %s | %s' % (CN, _new.name, _mcp_spans(_new)))\n"
+        "_mcp_told(_f)\n"
+    )
     return _send(code)
 
 
@@ -2511,6 +2648,7 @@ _EXPORT_HEAD = (
 @mcp.tool()
 def export_step(filepath: str) -> str:
     """Export the active design to a STEP file at an absolute path (.step).
+    It keeps the model's own axes: other CAD programs show a Y-up design lying down.
     CONFIRMED only if the export succeeded AND wrote the file."""
     code = (_EXPORT_HEAD + (
         "design = _require_design()\n"
@@ -2528,7 +2666,7 @@ def export_step(filepath: str) -> str:
 #   - put a visible mesh body into the file of the solid that was asked for,
 #   - wrote no file for a mesh body, and an empty or no file for a hidden solid.
 # The mesh calculator keeps to its tolerance and needs nothing to be visible.
-_MESH_EXPORT_HEAD = (
+_MESH_EXPORT_HEAD = _UP_AXIS + (
     "import os as _os\n"
     "import struct as _struct\n"
     "import zipfile as _zipfile\n"
@@ -2577,6 +2715,18 @@ _MESH_EXPORT_HEAD = (
     "        same.append(number.setdefault(q, len(number)))\n"
     "    tri = [(same[i], same[j], same[l]) for i, j, l in tri]\n"
     "    return list(number), [f for f in tri if f[0] != f[1] and f[1] != f[2] and f[2] != f[0]]\n"
+    "# slicers and printers have Z up: write the parts standing, with `UP` or the\n"
+    "# design's own up axis as Z\n"
+    "_f = _mcp_plan(UP)\n"
+    "def _stood(pts):\n"
+    "    if _f[2] == (0, 0, 1):\n"
+    "        return pts\n"
+    "    (i, a), (j, b), (k, c) = [(_mcp_axis(v), sum(v)) for v in _f]\n"
+    "    return [(p[i] * a + 0.0, p[j] * b + 0.0, p[k] * c + 0.0) for p in pts]\n"
+    "def _tell_up():\n"
+    "    if _f[2] != (0, 0, 1):\n"
+    "        print('standing: %s%s is Z (up) in the file. up=\"z\" keeps the model\\'s own axes.'\n"
+    "              % (_mcp_letter(_f[2]).upper(), '' if UP else ', up in this design,'))\n"
     "def _holes(tri):\n"
     "    # edges without exactly one neighbour running the other way\n"
     "    if len(tri) > 600000:\n"
@@ -2616,8 +2766,10 @@ _MESH_EXPORT_HEAD = (
 _REFINEMENTS = {"low": (0.1, 30.0), "medium": (0.03, 15.0), "high": (0.01, 10.0)}
 
 
-def _mesh_settings(filepath: str, ext: str, quality: str, tolerance_mm):
-    """(error text, generated-code lines setting TOL and ANGLE)"""
+def _mesh_settings(filepath: str, ext: str, quality: str, tolerance_mm, up: str):
+    """(error text, generated-code lines setting TOL, ANGLE and UP)"""
+    if up and up not in UP_AXES:
+        return "ERROR: up must be one of {}, or empty (got {!r})".format(", ".join(UP_AXES), up), ""
     if not filepath.lower().endswith(ext):
         return "ERROR: filepath must end in {} (got {!r})".format(ext, filepath), ""
     if quality not in _REFINEMENTS:
@@ -2627,14 +2779,14 @@ def _mesh_settings(filepath: str, ext: str, quality: str, tolerance_mm):
         if not 0.001 <= tolerance_mm <= 5:
             return "ERROR: tolerance_mm must be from 0.001 to 5 (got {!r})".format(tolerance_mm), ""
         tol, angle = float(tolerance_mm), 15.0
-    return "", "TOL, ANGLE = {!r}, {!r}\n".format(tol, angle)
+    return "", "TOL, ANGLE, UP = {!r}, {!r}, {!r}\n".format(tol, angle, up)
 
 
 @mcp.tool()
 def export_stl(filepath: str, body_index: int = 0, quality: str = "medium",
                body_name: str = "", binary: bool = True,
-               tolerance_mm: float = None) -> str:
-    """Export ONE body to STL for 3D printing, visible or not, in its component's
+               tolerance_mm: float = None, up: str = "") -> str:
+    """Export ONE body to STL for 3D printing, visible or not, from its component's
     own coordinates. body_name picks the body by name in any component - a solid
     or a mesh body - and is safer than body_index, which shifts as bodies come
     and go.
@@ -2643,8 +2795,13 @@ def export_stl(filepath: str, body_index: int = 0, quality: str = "medium",
     of the true surface; tolerance_mm sets that distance yourself. A mesh body
     keeps its own triangles. binary=True writes binary STL (smaller). CONFIRMED
     only if this call wrote the file and every triangle is in it; warns when the
-    body is not watertight. 3MF (export_3mf) also carries units and names."""
-    bad, settings = _mesh_settings(filepath, ".stl", quality, tolerance_mm)
+    body is not watertight. 3MF (export_3mf) also carries units and names.
+
+    up: slicers have Z up, so the design's own up axis becomes Z in the file and the
+    part stands there as it does on screen. Give the side to print upwards instead,
+    e.g. '-z', if print_check says it prints better; 'z' keeps the model's own axes,
+    which a file for import_mesh or a script should have."""
+    bad, settings = _mesh_settings(filepath, ".stl", quality, tolerance_mm, up)
     if bad:
         return bad
     code = "_p = {!r}\nNAME = {!r}\nBI = {!r}\nBINARY = {!r}\n".format(
@@ -2654,6 +2811,8 @@ def export_stl(filepath: str, body_index: int = 0, quality: str = "medium",
         "    raise RuntimeError('the root component has no body %d' % BI)\n"
         "pts, tri = _facets(body)\n"
         "_tell(body, tri)\n"
+        "_tell_up()\n"
+        "pts = _stood(pts)\n"
         "def _normal(f):\n"
         "    (ax, ay, az), (bx, by, bz), (cx, cy, cz) = [pts[i] for i in f]\n"
         "    ux, uy, uz, vx, vy, vz = bx - ax, by - ay, bz - az, cx - ax, cy - ay, cz - az\n"
@@ -2681,49 +2840,56 @@ def export_stl(filepath: str, body_index: int = 0, quality: str = "medium",
 
 @mcp.tool()
 def export_3mf(filepath: str, body_name: str = "", quality: str = "high",
-               tolerance_mm: float = None) -> str:
+               tolerance_mm: float = None, up: str = "") -> str:
     """Export to 3MF for a slicer. Unlike STL it carries the units and the body
     names, and the file is much smaller. body_name exports one body from any
-    component - solid or mesh, visible or not, in its component's own coordinates.
+    component - solid or mesh, visible or not, from its component's own coordinates.
     Without it every VISIBLE body of the design goes into the file, each as an
-    object of its own, where it stands in the design.
+    object of its own, where it stands in the design. Bodies that share a name get
+    their component's in front.
 
     quality: low / medium / high keep the flat facets within 0.1 / 0.03 / 0.01 mm
     of the true surface; tolerance_mm sets that distance yourself. A mesh body
     keeps its own triangles. CONFIRMED only if this call wrote the file and every
-    triangle is in it; warns when a body is not watertight."""
-    bad, settings = _mesh_settings(filepath, ".3mf", quality, tolerance_mm)
+    triangle is in it; warns when a body is not watertight.
+
+    up: as in export_stl - by default the parts stand in the file as they do on
+    screen; or name the side to print upwards; 'z' keeps the model's own axes."""
+    bad, settings = _mesh_settings(filepath, ".3mf", quality, tolerance_mm, up)
     if bad:
         return bad
     code = "_p = {!r}\nNAME = {!r}\n".format(filepath, body_name) + settings + _MESH_EXPORT_HEAD + (
         "from xml.sax.saxutils import quoteattr as _quoted\n"
         "def _visible():\n"
-        "    # (body, placement in the design or None for the root component)\n"
+        "    # (body, placement in the design or None for the root component, its component)\n"
         "    root = design.rootComponent\n"
-        "    out = [(b, None) for b in list(root.bRepBodies) + list(root.meshBodies) if b.isVisible]\n"
+        "    out = [(b, None, '') for b in list(root.bRepBodies) + list(root.meshBodies) if b.isVisible]\n"
         "    for occ in root.allOccurrences:\n"
         "        if occ.isVisible:\n"
         "            for b in list(occ.component.bRepBodies) + list(occ.component.meshBodies):\n"
         "                if b.createForAssemblyContext(occ).isVisible:\n"
-        "                    out.append((b, occ.transform2.asArray()))\n"
+        "                    out.append((b, occ.transform2.asArray(), occ.name))\n"
         "    return out\n"
         "def _placed(pts, m):\n"
         "    # m: 4x4, row by row, its shift in cm\n"
         "    return [tuple(m[r] * x + m[r + 1] * y + m[r + 2] * z + m[r + 3] * 10.0\n"
         "                  for r in (0, 4, 8)) for x, y, z in pts]\n"
-        "every = [(_body_called(NAME), None)] if NAME else _visible()\n"
+        "every = [(_body_called(NAME), None, '')] if NAME else _visible()\n"
         "if not every:\n"
         "    raise RuntimeError('no body of the design is visible - nothing to export')\n"
         "parts, items, total = [], [], 0\n"
-        "for i, (body, m) in enumerate(every, 1):\n"
+        "names = [b.name for b, _m, _c in every]\n"
+        "for i, (body, m, comp) in enumerate(every, 1):\n"
         "    pts, tri = _facets(body)\n"
         "    _tell(body, tri)\n"
         "    if not tri:\n"
         "        continue\n"
         "    total += len(tri)\n"
-        "    parts += ['<object id=\"%d\" type=\"model\" name=%s><mesh><vertices>\\n' % (i, _quoted(body.name)),\n"
+        "    # every part starts as 'Body1': say which component a shared name is from\n"
+        "    label = comp + ' ' + body.name if comp and names.count(body.name) > 1 else body.name\n"
+        "    parts += ['<object id=\"%d\" type=\"model\" name=%s><mesh><vertices>\\n' % (i, _quoted(label)),\n"
         "              ''.join('<vertex x=\"%.6f\" y=\"%.6f\" z=\"%.6f\"/>\\n' % q\n"
-        "                      for q in (_placed(pts, m) if m else pts)),\n"
+        "                      for q in _stood(_placed(pts, m) if m else pts)),\n"
         "              '</vertices><triangles>\\n',\n"
         "              ''.join('<triangle v1=\"%d\" v2=\"%d\" v3=\"%d\"/>\\n' % f for f in tri),\n"
         "              '</triangles></mesh></object>\\n']\n"
@@ -2743,6 +2909,7 @@ def export_3mf(filepath: str, body_name: str = "", quality: str = "high",
         "        [_xml, '<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"%score/2015/02\">'\n"
         "         '<resources>\\n' % _ms] + parts + ['</resources><build>'] + items\n"
         "        + ['</build></model>']).encode('utf-8'))\n"
+        "_tell_up()\n"
         "if not NAME:\n"
         "    print('%d object(s), %d triangles' % (len(items), total))\n"
         "_ok = _finish(total)\n"
@@ -2975,7 +3142,7 @@ def _fetch_meshes(code: str, path: str):
 
 
 @mcp.tool()
-def print_check(body_names: str = "", up: str = "z", bed_mm: str = "220x220x250",
+def print_check(body_names: str = "", up: str = "", bed_mm: str = "220x220x250",
                 max_overhang_deg: float = 45.0, min_wall_mm: float = 0.8,
                 min_gap_mm: float = 0.2) -> str:
     """Will it print? Checks bodies for a filament printer before anything is
@@ -2988,7 +3155,8 @@ def print_check(body_names: str = "", up: str = "z", bed_mm: str = "220x220x250"
     prints better, it says which. Changes nothing.
 
     body_names: comma-separated; empty = every visible body. Each is judged on its
-    own, set down on the bed with `up` upwards ('z', '-z', 'x', '-x', 'y', '-y');
+    own, set down on the bed as it stands in the design, which is how export_stl and
+    export_3mf write it, or with `up` upwards ('z', '-z', 'x', '-x', 'y', '-y');
     gaps are measured where the bodies are now. Solids and meshes both work."""
     try:
         bed = [_finite(float(v)) for v in bed_mm.lower().replace(" ", "").split("x")]
@@ -2996,8 +3164,8 @@ def print_check(body_names: str = "", up: str = "z", bed_mm: str = "220x220x250"
             raise ValueError
     except ValueError:
         return "ERROR: bed_mm must be 'width x depth x height' in mm, e.g. '220x220x250'"
-    if up not in ("z", "-z", "x", "-x", "y", "-y"):
-        return "ERROR: up must be 'z', '-z', 'x', '-x', 'y' or '-y'"
+    if up and up not in UP_AXES:
+        return "ERROR: up must be 'z', '-z', 'x', '-x', 'y' or '-y', or empty"
     if not 0 < max_overhang_deg < 90 or not 0 <= min_wall_mm <= 20 or not 0 <= min_gap_mm <= 20:
         return ("ERROR: max_overhang_deg must be between 0 and 90, and min_wall_mm and min_gap_mm "
                 "from 0 to 20")
@@ -3005,7 +3173,7 @@ def print_check(body_names: str = "", up: str = "z", bed_mm: str = "220x220x250"
     path = os.path.join(tempfile.gettempdir(), "fusion_mcp_{}.bin".format(uuid.uuid4().hex))
     code = "PATH = {!r}\nNAMES = {!r}\nGAP = {!r}\n".format(path, names, float(min_gap_mm)) + (
         "design = _require_design()\n"
-    ) + _DUMP_MESHES + (
+    ) + _DUMP_MESHES + _UP_AXIS + (
         "root = design.rootComponent\n"
         "found = [(b.name, b) for b in list(root.bRepBodies) + list(root.meshBodies)]\n"
         "for occ in root.allOccurrences:\n"
@@ -3051,7 +3219,7 @@ def print_check(body_names: str = "", up: str = "z", bed_mm: str = "220x220x250"
         "                shared = 0.0        # they touch; how much they overlap is not known\n"
         "        pairs.append({'a': n, 'b': m, 'gap': r.value * 10, 'at': at,\n"
         "                      'overlap': shared if shared > 0.001 else 0.0})\n"
-        "_mcp_dump(PATH, pick, {'pairs': pairs})\n"
+        "_mcp_dump(PATH, pick, {'pairs': pairs, 'up': _mcp_letter(_mcp_sides()[2])})\n"
         "print('%d body/ies read' % len(pick))\n"
     )
     try:
@@ -3059,7 +3227,7 @@ def print_check(body_names: str = "", up: str = "z", bed_mm: str = "220x220x250"
         error, dump = _fetch_meshes(code, path)
         if error:
             return error
-        return "STATUS: OK\n" + mm.print_check(dump, bed, up, float(max_overhang_deg),
+        return "STATUS: OK\n" + mm.print_check(dump, bed, up or dump["up"], float(max_overhang_deg),
                                                float(min_wall_mm), float(min_gap_mm))
     except (RuntimeError, ArithmeticError, ValueError) as e:
         return "ERROR: {}".format(e)
@@ -3703,11 +3871,12 @@ def construction_plane_tangent(angle_deg: float = 0.0, body_index: int = 0,
     the face it used. This is the reliable way to place sketches for
     multi-sector wraps (0/90/180/270 deg) on revolved and lofted bodies.
     Angle 0 is +X (+Y for a cylinder lying along X), counter-clockwise about
-    the axis. Echoes world position so unit/orientation slips surface immediately.
+    the axis; other shapes are taken to stand upright, as the ViewCube shows them.
+    Echoes world position so unit/orientation slips surface immediately.
     The plane is built from a sketch point, so each call leaves one hidden
     reference sketch named mcp_tangent_ref_<angle>deg - the plane depends on
     it, so do not delete it."""
-    code = (
+    code = (_UP_AXIS +
         "import math\n"
         "design = _require_design()\n"
         "root = design.rootComponent\n"
@@ -3756,12 +3925,14 @@ def construction_plane_tangent(angle_deg: float = 0.0, body_index: int = 0,
         "        # a plane that is tilted and at another angle.\n"
         "        def _mid(b):\n"
         "            return [(getattr(b.minPoint, q) + getattr(b.maxPoint, q)) / 2.0 for q in 'xyz']\n"
+        "        _f = _mcp_plan()\n"
+        "        _up = _mcp_axis(_f[2])\n"
         "        def _wall(c, a):\n"
-        "            pts = adsk.core.ObjectCollection.create()\n"
+        "            pts, c0 = adsk.core.ObjectCollection.create(), adsk.core.Point3D.create(*c)\n"
         "            hit = host.findBRepUsingRay(\n"
-        "                adsk.core.Point3D.create(*c), adsk.core.Vector3D.create(math.cos(a), math.sin(a), 0),\n"
+        "                c0, adsk.core.Vector3D.create(*_mcp_xyz(_f, (math.cos(a), math.sin(a), 0))),\n"
         "                adsk.fusion.BRepEntityTypes.BRepFaceEntityType, -1.0, False, pts)\n"
-        "            return [(math.hypot(pts.item(i).x - c[0], pts.item(i).y - c[1]), hit.item(i), pts.item(i))\n"
+        "            return [(math.dist(pts.item(i).asArray(), c), hit.item(i), pts.item(i))\n"
         "                    for i in range(hit.count) if hit.item(i).body == body\n"
         "                    and 'Plane' not in type(hit.item(i).geometry).__name__]\n"
         "        def _own(c, a):\n"
@@ -3770,12 +3941,12 @@ def construction_plane_tangent(angle_deg: float = 0.0, body_index: int = 0,
         "        if not all(_own(c, th + k * math.pi / 2.0) for k in range(4)):\n"
         "            # the face goes only part of the way round, so its own middle is\n"
         "            # not the axis - use the body's\n"
-        "            c = _mid(body.boundingBox)[:2] + c[2:]\n"
+        "            c = [c[k] if k == _up else v for k, v in enumerate(_mid(body.boundingBox))]\n"
         "        hits = _own(c, th) or _wall(c, th)      # a wall may be several faces\n"
         "        if not hits:\n"
-        "            raise RuntimeError('no curved face at %.1f deg around (%.2f, %.2f) mm, at '\n"
-        "                               'z = %.2f mm - nothing was created'\n"
-        "                               % ({ang}, c[0]*10, c[1]*10, c[2]*10))\n"
+        "            raise RuntimeError('no curved face at %.1f deg around the %s axis through '\n"
+        "                               '(%.2f, %.2f, %.2f) mm - nothing was created'\n"
+        "                               % ({ang}, 'xyz'[_up], c[0]*10, c[1]*10, c[2]*10))\n"
         "        _far, best, _p = max(hits, key=lambda h: h[0])\n"
         "        px, py, pz = _p.x, _p.y, _p.z\n"
         "    print('using the %s face, area %.1f mm^2 (face %s)' % (\n"
@@ -4077,7 +4248,7 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         radii.append(r / 10.0)
         r /= 2.0
     radii.append(floor / 10.0)
-    code = (
+    code = _UP_AXIS + (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "host = find_component({cn!r})\n"
@@ -4086,7 +4257,8 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
             "_nb = _named({bn!r})\n"
             "BI = [b == _nb for b in host.bRepBodies].index(True)\n") if body_name else "") +
         "body = host.bRepBodies.item(BI)\n"
-        "maxz = body.boundingBox.maxPoint.z\n"
+        "_u = _mcp_sides()[2]\n"
+        "_high = max(_mcp_dot(body.boundingBox.minPoint, _u), _mcp_dot(body.boundingBox.maxPoint, _u))\n"
         "IDS = [int(t) for t in {ids!r}.replace(' ','').split(',') if t]\n"
         + ((_PICK_EDGES.replace("{", "{{").replace("}", "}}") +
             "IDS = [e.tempId for e, _t in _mcp_pick(body, {want!r})]\n"
@@ -4123,10 +4295,10 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "        try:\n"
         "            if e.faces.count < 2 or e.length*10 < 1e-4:\n"
         "                continue\n"
-        "            sp = e.startVertex.geometry\n"
-        "            ep = e.endVertex.geometry\n"
-        "            vert = abs(sp.z - ep.z) > 1e-6\n"
-        "            top = (abs(sp.z - maxz) < 1e-6) and (abs(ep.z - maxz) < 1e-6)\n"
+        "            sp = _mcp_dot(e.startVertex.geometry, _u)\n"
+        "            ep = _mcp_dot(e.endVertex.geometry, _u)\n"
+        "            vert = abs(sp - ep) > 1e-6\n"
+        "            top = (abs(sp - _high) < 1e-6) and (abs(ep - _high) < 1e-6)\n"
         "            take = (_sel=='all') or (_sel=='vertical' and vert) or (_sel=='top' and top)\n"
         "            if take:\n"
         "                col.add(e)\n"
@@ -5081,11 +5253,8 @@ def tapered_tube(points_json: str, start_radius_mm: float, end_radius_mm: float 
     return _send(code, compact=False)
 
 
-_LOFT_AXES = {          # axis: (height index, width index, depth index, base plane)
-    "x": (0, 1, 2, "yZConstructionPlane"),
-    "y": (1, 0, 2, "xZConstructionPlane"),
-    "z": (2, 0, 1, "xYConstructionPlane"),
-}
+_LOFT_AXES = {          # axis: which of the three numbers is (height, width, depth)
+    "up": (2, 0, 1), "x": (0, 1, 2), "y": (1, 0, 2), "z": (2, 0, 1)}
 
 
 def _loft_outline(sec: dict) -> tuple:
@@ -5159,7 +5328,7 @@ def _loft_outline(sec: dict) -> tuple:
 
 
 @mcp.tool()
-def loft_sections(sections_json: str, name: str = "Loft", axis: str = "z",
+def loft_sections(sections_json: str, name: str = "Loft", axis: str = "up",
                   component_name: str = "") -> str:
     """Loft ONE smooth solid through cross-sections stacked along an axis -
     vases, pots, bottles, handles, bodies that change shape as they rise. Hollow
@@ -5167,13 +5336,15 @@ def loft_sections(sections_json: str, name: str = "Loft", axis: str = "z",
 
     sections_json: a JSON list of 2 or more sections IN ORDER along the axis:
       {"at":[x,y,z], "shape":..., "rot":degrees}
-    at is the section's centre in mm (centres may wander sideways). Shapes:
+    at is the section's centre in mm (centres may wander sideways). With the default
+    axis "up" it is [right, back, up] and the loft stands as the ViewCube shows it; in
+    a Z-up design that is x, y, z. With axis "x", "y" or "z" it is model x, y, z. Shapes:
       circle {"r"}    ellipse {"w","h"}    rect {"w","h","corner"}
       fluted {"r","flutes","depth"}: wavy outline, r at the crests
       smooth {"points":[[a,b],...]}: closed curve through points around "at"
       polygon {"points","corner"}: straight sides
       point {"round":true}: a rounded or (false) pointed tip; first or last only
-    w/a run along X and h/b along Y (axis x: Y and Z; axis y: X and Z).
+    w/a run to the right and h/b to the back (axis z: X and Y; x: Y and Z; y: X and Z).
     Example: '[{"at":[0,0,0],"shape":"circle","r":25},
                {"at":[0,0,40],"shape":"fluted","r":35,"flutes":8,"depth":4,"rot":20}]'
 
@@ -5183,8 +5354,8 @@ def loft_sections(sections_json: str, name: str = "Loft", axis: str = "z",
     or twist it backwards; add sections in between instead."""
     ax = axis.strip().lower()
     if ax not in _LOFT_AXES:
-        return "ERROR: axis must be 'x', 'y' or 'z' (got {!r})".format(axis)
-    up, wide, deep, base = _LOFT_AXES[ax]
+        return "ERROR: axis must be 'up', 'x', 'y' or 'z' (got {!r})".format(axis)
+    up, wide, deep = _LOFT_AXES[ax]
     try:
         raw = _json.loads(sections_json)
         if not isinstance(raw, list) or not 2 <= len(raw) <= 60:
@@ -5219,7 +5390,8 @@ def loft_sections(sections_json: str, name: str = "Loft", axis: str = "z",
         # Fusion lofts them all the same, folded back or cut short, and calls
         # the result healthy (seen live)
         return ("ERROR: sections must be in order along {}, each at a different height "
-                "(got {})".format(ax, ", ".join("%g" % s[1][up] for s in secs)))
+                "(got {})".format(ax if ax != "up" else "the third number of 'at', which is up",
+                                  ", ".join("%g" % s[1][up] for s in secs)))
     twists = []     # i: the corners of sections i and i + 1 are turned
     for i, ((ta, ra), (tb, rb)) in enumerate(zip(turns, turns[1:])):
         step = abs(rb - ra)
@@ -5233,9 +5405,14 @@ def loft_sections(sections_json: str, name: str = "Loft", axis: str = "z",
         if "corners" in ta[0]:
             twists.append(i)
     code = (
-        "CN = {!r}\nSECS = {!r}\nNAME = {!r}\nUP = {!r}\nTWISTS = {!r}\n"
-    ).format(component_name, secs, name.strip() or "Loft", up, twists) + _ORGANIC_HEAD + (
-        "_base = host.{}\n".format(base) +
+        "CN = {!r}\nSECS = {!r}\nNAME = {!r}\nUP = {!r}\nTWISTS = {!r}\nPLAN = {!r}\n"
+    ).format(component_name, secs, name.strip() or "Loft", up, twists, ax == "up"
+             ) + _ORGANIC_HEAD + _UP_AXIS + (
+        "if PLAN:\n"
+        "    _f = _mcp_plan()\n"
+        "    UP = _mcp_axis(_f[2])\n"
+        "    SECS = [(k, _mcp_xyz(_f, at), [_mcp_xyz(_f, p) for p in ps], c, r) for k, at, ps, c, r in SECS]\n"
+        "_base = _mcp_plane(host, [i == UP for i in range(3)])\n"
         "def _section(i, kind, at, ps, corner):\n"
         "    pin = host.constructionPlanes.createInput()\n"
         "    pin.setByOffset(_base, _real(at[UP] / 10.0))\n"
@@ -5353,6 +5530,8 @@ def loft_sections(sections_json: str, name: str = "Loft", axis: str = "z",
         "             + tuple(b - a for a, b in box)))\n"
         "    print('  x %.2f..%.2f  y %.2f..%.2f  z %.2f..%.2f'\n"
         "          % tuple(v for ab in box for v in ab))\n"
+        "    if PLAN:\n"
+        "        _mcp_told(_f)\n"
         "    want = sorted((SECS[0][1][UP], SECS[-1][1][UP]))\n"
         "    if abs(box[UP][0] - want[0]) > 0.05 or abs(box[UP][1] - want[1]) > 0.05:\n"
         "        print('*** WARNING: the loft runs from %.2f to %.2f mm along the axis, but the '\n"
@@ -5598,9 +5777,9 @@ def join_smooth(target_body: str, tool_bodies: str, radius_mm: float,
     return _send(code, compact=False)
 
 
-# plane: (which world axes a and b are, which axis the solid grows along, name)
-_OUTLINE_PLANES = {"xy": (0, 1, 2, "xYConstructionPlane"), "xz": (0, 2, 1, "xZConstructionPlane"),
-                   "yz": (1, 2, 0, "yZConstructionPlane")}
+# plane: which of the three numbers a and b are, and along which one the solid grows.
+# 'ground' counts [right, back, up]; the generated code turns that into model x, y, z.
+_OUTLINE_PLANES = {"ground": (0, 1, 2), "xy": (0, 1, 2), "xz": (0, 2, 1), "yz": (1, 2, 0)}
 
 
 def _outline(spec, scale: float = 1.0) -> dict:
@@ -5725,14 +5904,17 @@ def _outline(spec, scale: float = 1.0) -> dict:
 
 @mcp.tool()
 def extrude_profile(outline_json: str, distance: float | str, name: str = "Part",
-                    operation: str = "new", plane: str = "xy", offset: float = 0.0,
+                    operation: str = "new", plane: str = "ground", offset: float = 0.0,
                     holes_json: str = "", target_body: str = "", symmetric: bool = False,
                     units: str = "mm", component_name: str = "") -> str:
     """Draw an outline from lines, arcs and curves and extrude it: the start of
     most parts. The result is measured, and nothing is kept if it is not right.
 
-    outline_json: the steps around the shape, in the plane's own axes ('xy': [x,y],
-    'xz': [x,z], 'yz': [y,z]). It starts with a corner and closes itself.
+    plane: 'ground' (the default) lays the outline flat, seen from above as the
+    ViewCube shows it: [a,b] = [right, back], growing upwards. In a Z-up design that is
+    'xy'. Or a model plane: 'xy' [x,y], 'xz' [x,z] or 'yz' [y,z].
+
+    outline_json: the steps around the shape. It starts with a corner and closes itself.
       [a, b]                     straight to this corner
       [a, b, radius]             the same, with the corner rounded
       {"arc": [[a,b], [a,b]]}    an arc: a point on the way, then its end
@@ -5744,8 +5926,8 @@ def extrude_profile(outline_json: str, distance: float | str, name: str = "Part"
     holes_json: a list of outlines to leave open.
 
     distance: a number, an expression such as "hook_width" or "wall * 2" (stays
-      linked to the parameter), or "all" to cut right through. It runs along the
-      third axis, + or -, starting at `offset`; symmetric=True: half to each side.
+      linked to the parameter), or "all" to cut right through. It runs up (on a
+      model plane: along the third axis), + or -, starting at `offset`; symmetric=True: half to each side.
     operation: 'new' body called `name`; or 'join', 'cut', 'intersect' with
       target_body, which leaves every other body alone.
     units: 'mm' or 'in', for all the numbers here."""
@@ -5755,11 +5937,11 @@ def extrude_profile(outline_json: str, distance: float | str, name: str = "Part"
         return ("ERROR: a new body takes no target_body" if target_body else
                 "ERROR: {} needs target_body, the name of the body to change".format(operation))
     if plane.lower() not in _OUTLINE_PLANES:
-        return "ERROR: plane must be 'xy', 'xz' or 'yz' (got {!r})".format(plane)
+        return "ERROR: plane must be 'ground', 'xy', 'xz' or 'yz' (got {!r})".format(plane)
     if units not in ("mm", "in"):
         return "ERROR: units must be 'mm' or 'in'"
     scale = 25.4 if units == "in" else 1.0
-    ia, ib, up, base = _OUTLINE_PLANES[plane.lower()]
+    ia, ib, up = _OUTLINE_PLANES[plane.lower()]
     loops = []
     try:
         specs = [("outline_json", _json.loads(outline_json))]
@@ -5806,9 +5988,13 @@ def extrude_profile(outline_json: str, distance: float | str, name: str = "Part"
                        for s in lp["s"]]
     code = (
         "CN = {!r}\nLOOPS = {!r}\nDIST = {!r}\nNAME = {!r}\nOP = {!r}\nTARGET = {!r}\n"
-        "OFFSET = {!r}\nUP = {!r}\nSYMMETRIC = {!r}\n"
+        "OFFSET = {!r}\nUP = {!r}\nSYMMETRIC = {!r}\nPLAN = {!r}\n"
     ).format(component_name, loops, dist, name.strip() or "Part", operation, target_body.strip(),
-             offset, up, bool(symmetric)) + _ORGANIC_HEAD + _NAMED_BODY + (
+             offset, up, bool(symmetric), plane.lower() == "ground"
+             ) + _ORGANIC_HEAD + _NAMED_BODY + _UP_AXIS + (
+        "_f = _mcp_plan() if PLAN else tuple(tuple(int(i == k) for i in range(3)) for k in range(3))\n"
+        "_along = _f[2] if PLAN else _f[UP]\n"
+        "SIGN = sum(_along)          # -1 only where up is a minus axis\n"
         "target = _named(TARGET) if TARGET else None\n"
         "if isinstance(DIST, str) and DIST != 'all' and not design.unitsManager.isValidExpression(DIST, 'mm'):\n"
         "    raise RuntimeError('distance %r is neither a number nor an expression Fusion knows. '\n"
@@ -5816,7 +6002,7 @@ def extrude_profile(outline_json: str, distance: float | str, name: str = "Part"
         "                       p.name for p in design.userParameters) or 'none'))\n"
         "def _draw(sk):\n"
         "    def flat(p):\n"
-        "        q = sk.modelToSketchSpace(_pt(*[v / 10.0 for v in p]))\n"
+        "        q = sk.modelToSketchSpace(_pt(*[v / 10.0 for v in _mcp_xyz(_f, p)]))\n"
         "        if abs(q.z) > 1e-6:\n"
         "            raise RuntimeError('the outline is not on its plane')\n"
         "        q.z = 0\n"
@@ -5872,7 +6058,7 @@ def extrude_profile(outline_json: str, distance: float | str, name: str = "Part"
         "    n0 = host.bRepBodies.count\n"
         "    names0 = [b.name for b in host.bRepBodies]\n"
         "    v0 = volume_of(target) if target else 0.0\n"
-        "    sk = host.sketches.add(host." + base + ")\n"
+        "    sk = host.sketches.add(_mcp_plane(host, _along))\n"
         "    sk.name = 'Outline_' + NAME\n"
         "    prof = _draw(sk)\n"
         "    area = prof.areaProperties().area\n"
@@ -5881,14 +6067,15 @@ def extrude_profile(outline_json: str, distance: float | str, name: str = "Part"
         "        'new': ops.NewBodyFeatureOperation, 'join': ops.JoinFeatureOperation,\n"
         "        'cut': ops.CutFeatureOperation, 'intersect': ops.IntersectFeatureOperation}[OP])\n"
         "    if OFFSET:\n"
-        "        ein.startExtent = adsk.fusion.OffsetStartDefinition.create(_real(OFFSET / 10.0))\n"
+        "        ein.startExtent = adsk.fusion.OffsetStartDefinition.create(_real(OFFSET * SIGN / 10.0))\n"
         "    if DIST == 'all':\n"
         "        # setAllExtent(Symmetric) cuts one side of the plane only, and is healthy\n"
         "        every = adsk.fusion.ThroughAllExtentDefinition.create\n"
         "        ein.setTwoSidesExtent(every(), every())\n"
         "    else:\n"
-        "        far = (adsk.core.ValueInput.createByString(DIST) if isinstance(DIST, str)\n"
-        "               else _real(DIST / 10.0))\n"
+        "        way = 1 if SYMMETRIC else SIGN\n"
+        "        far = (adsk.core.ValueInput.createByString(DIST if way > 0 else '-(%s)' % DIST)\n"
+        "               if isinstance(DIST, str) else _real(DIST * way / 10.0))\n"
         "        if SYMMETRIC:\n"
         "            ein.setSymmetricExtent(far, True)\n"
         "        else:\n"
@@ -5940,6 +6127,8 @@ def extrude_profile(outline_json: str, distance: float | str, name: str = "Part"
         "                  '%r %.1f mm^3' % (b.name, volume_of(b) * 1000) for b in mine)))\n"
         "    print('  x %.2f..%.2f  y %.2f..%.2f  z %.2f..%.2f, %d faces' % (tuple(\n"
         "          v * 10 for ab in zip(lo, hi) for v in ab) + (body.faces.count,)))\n"
+        "    if PLAN:\n"
+        "        _mcp_told(_f)\n"
     )
     return _send(code, compact=False)
 
@@ -6091,7 +6280,18 @@ EDIT       delete_face(face)  retire_body(body)  refresh_geometry()
 TEMP BREP  tbm()  commit_tool_body(tool_temp, target_body)
 LOOKUP     find_component(name)  find_occurrence(name)   (raise on a miss)
 MISC       progress(msg)   _require_design()   math (already imported)""",
-"planes": """Measured sketch-plane mappings on this build:
+"planes": """Which way is up: document_report() says. Designs are Z-up or Y-up (a user setting
+for new ones). Words - top, front, vertical, height, ground - mean what the ViewCube
+shows. x, y, z and the planes xy, xz, yz are always the model's own.
+- [right, back, up]: create_box, create_cylinder, drill_hole, tapped_hole,
+  extrude_profile (plane 'ground') and loft_sections (axis 'up'). That is model x, y, z
+  in a Z-up design and x, -z, y in a Y-up one.
+- model x, y, z: everything else - tapered_tube, cut_prisms, move_component, joints,
+  cross_section, select_edges ranges - and your own code.
+- New, empty design that is Y-up: set_up_axis("z") first, and the two are the same.
+  It only turns the ViewCube. Don't do it unasked in a design the user has drawn.
+
+Measured sketch-plane mappings on this build:
   XY   sketch(u,v) -> world(u,  v,  0)      helper P_xy(x,y)
   XZ   sketch(u,v) -> world(u,  0, -v)      helper P_xz(x,z)
   YZ   sketch(u,v) -> world(0,  v, -u)      helper P_yz(y,z)
@@ -6101,8 +6301,9 @@ several operations. On an offset/tangent plane call verify_plane_mapping(sketch)
 or sketch_axis_map() - local axes rarely match world.""",
 "parts": """Parts, from tools that check themselves:
 1. extrude_profile for anything with an outline: corners [a,b], rounded corners
-   [a,b,radius], arcs, smooth curves, or one circle / rect / slot. The numbers are
-   world coordinates ('xz' takes [x,z]), so there is no sketch mapping to get wrong.
+   [a,b,radius], arcs, smooth curves, or one circle / rect / slot. It lies on the
+   ground, seen from above, and grows up; plane='xz' takes model [x,z]. Either way
+   there is no sketch mapping to get wrong.
    distance may be an expression ("wall * 2") or "all" for a cut right through.
 2. fillet_edges_smart(3, body_name="Hook", pick_json='{"corner": "outside",
    "touching": "Board", "expect": 2}'). Always say how many edges you expect: another
@@ -6110,8 +6311,11 @@ or sketch_axis_map() - local axes rarely match world.""",
    select_edges takes the same criteria and only looks.
 3. print_check() before exporting: walls, slots, overhangs, bed size, gaps between
    parts, and which side up prints best. It changes nothing.
-4. export_3mf, or export_stl(tolerance_mm=0.02).""",
+4. export_3mf, or export_stl(tolerance_mm=0.02). The part stands in the file as on
+   screen; up='-z' and so on turns another side up, as print_check advised.""",
 "organic": """Organic shapes, from tools that check themselves:
+0. tapered_tube takes model x, y, z and loft_sections [right, back, up]: in a new
+   design that is Y-up, call set_up_axis("z") first so that they agree.
 1. tapered_tube per branch, each its own named body. loft_sections for vases,
    handles and bodies that change shape. Batch them with run_batch.
 2. join_smooth(trunk, "limb1,limb2,...", 5) joins the branches and rounds every
@@ -6202,11 +6406,12 @@ Overlapping struts look best evenly tapered; bulges along them read as lumps."""
 - ConstructionPoints from a raw Point3D raise 'Environment is not supported' in
   parametric designs - use a sketch point (or a vertex).
 - A Part design holds ONE component; components and joints need an Assembly.
-- Y-up designs: ViewCube views follow the design's up axis, but model-space
-  tools (create_box extrudes +Z, drill_hole cuts from max Z, 'top' faces)
-  use the model's Z regardless.""",
+- A design's up axis is only in the ViewCube: read viewport.frontUpDirection (and
+  frontEyeDirection, which points to the BACK). Neither can be set; aim an
+  orthographic camera and call viewport.setCurrentAsFront(). STEP, and Fusion's own
+  STL and 3MF, are written in model axes, so a Y-up part lies down in a slicer.""",
 "workflow": """Efficient session shape:
-1. document_report() once - confirm which document you are in.
+1. document_report() once - confirm which document you are in and which way is up.
 2. Batch known sequences with run_batch (N round trips -> 1).
 3. view_model at the default 800x600 (~640 tokens); raise only for fine detail.
 4. Verify with cross_section / measure_distance rather than extra screenshots.

@@ -4,6 +4,7 @@ REM
 REM   launch.bat          full preflight check (default)
 REM   launch.bat ping     just ping the Fusion listener
 REM   launch.bat serve    run the server standalone (debugging)
+REM   launch.bat update   install this version (update.bat does the same)
 REM
 REM Double-clicking runs the full check and pauses so you can read it.
 
@@ -28,10 +29,7 @@ if not defined PY (
   exit /b 1
 )
 
-set "ARG=%~1"
-if "%ARG%"=="" set "ARG=check"
-
-%PY% "%HERE%launch.py" %ARG%
+%PY% "%HERE%launch.py" %*
 set "RC=%ERRORLEVEL%"
 
 REM Pause only when double-clicked (no args) so the window stays open.

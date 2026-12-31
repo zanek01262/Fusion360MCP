@@ -285,10 +285,9 @@ def test_tap_drill_only_adds_no_thread_code(srv, captured):
 def test_holes_start_at_the_body_top(srv, captured, tool, args):
     getattr(srv, tool)(**args)
     code = captured[0]
-    assert "_top = body.boundingBox.maxPoint.z" in code
-    assert "setByOffset(root.xYConstructionPlane" in code
-    # sketching at z=0 and cutting toward -Z missed bodies built upward
-    assert "sketches.add(root.xYConstructionPlane)" not in code
+    # sketching at z=0 and cutting toward -Z missed bodies built upward; where the
+    # sketch goes in each kind of design is tested in test_up_axis.py
+    assert "sk = root.sketches.add(_pl)" in code and "createByReal(_down * 0.5)" in code
 
 
 def test_joint_at_point_uses_sketch_points(srv, captured):

@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.13.0
+
+The tools know which way is up, parts stand in the slicer as they do in Fusion, and
+updating is one step. Everything was run in a live Fusion session; exports were also
+sliced in Bambu Studio. Protocol unchanged (3).
+
+### Changed: up is what the ViewCube shows
+Fusion designs are Z-up or Y-up. Only the views knew that: every other tool took Z for
+up, so in a Y-up design parts were built lying on their side, "top" was the front, and
+exports lay down in the slicer. **Z-up designs behave exactly as before.**
+- `create_box`, `create_cylinder`, `box_in_component`, `drill_hole`, `tapped_hole`,
+  `extrude_profile` and `loft_sections` build upwards, counting [right, back, up].
+- "top", "front", "vertical" and so on mean what is on screen in `sketch_on_face`,
+  `measure_distance`, `fillet_edges`, `fillet_edges_smart` and `shell_body`.
+- `extrude_profile` has the plane `ground` and `loft_sections` the axis `up`, now their
+  defaults. The planes xy, xz, yz and the axes x, y, z are the model's own, as before.
+- `export_stl` and `export_3mf` write the part standing, and take `up` to turn another
+  side up. `up="z"` keeps the model's axes, as before. `print_check` judges the part the
+  way it will be exported.
+- `construction_plane_tangent` takes lofts to stand upright.
+
+### Added
+- `set_up_axis`: turns the ViewCube of a design so that Z (or another axis) is up.
+- `launch.py update`, or a double-click on `update.bat`: installs a new version in the
+  folder Claude Desktop runs and in Fusion's add-in folder. Keeps a backup of every file
+  it replaces, never replaces a newer version, puts everything back if a copy fails, and
+  says what to restart. `--dry-run` only looks.
+- `document_report` and `get_model_state` say which axis is up.
+
+### Fixed
+- In a 3MF of several components every part was called "Body1" in the slicer. Bodies that
+  share a name now have their component's in front.
+- `launch.py` finds the Claude Desktop config where the Windows app keeps it.
+
+### Tests
+789 tests (was 719). New: `test_up_axis.py`, `test_update.py`.
+
 ## 1.12.0
 
 From an outline to a checked print, and joints that Fusion can't round. Everything

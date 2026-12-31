@@ -65,7 +65,7 @@ class Named(NS):
     __eq__, __hash__ = object.__eq__, object.__hash__
 
 
-def run(code, design, host):
+def run(code, design, host, **more):
     fusion = NS(DesignTypes=NS(ParametricDesignType="param"),
                 FeatureOperations=NS(NewBodyFeatureOperation="new", JoinFeatureOperation="join"),
                 SweepOrientationTypes=NS(PerpendicularOrientationType="perp"),
@@ -78,9 +78,9 @@ def run(code, design, host):
     out, err = io.StringIO(), None
     with contextlib.redirect_stdout(out):
         try:
-            exec(compile(code, "<gen>", "exec"), {
-                "adsk": adsk, "_require_design": lambda: design,
-                "find_component": lambda cn: host, "volume_of": lambda b: b.size})
+            exec(compile(code, "<gen>", "exec"), dict(
+                more, adsk=adsk, _require_design=lambda: design,
+                find_component=lambda cn: host, volume_of=lambda b: b.size))
         except Exception as e:
             err = e
     return out.getvalue(), err
@@ -325,7 +325,7 @@ def loft_host(profiles=1, extent=None, shift=0):
 
     def plane(i):
         return tl.put(Named(flat=lambda p: i.base.fn(p, i.offset),
-                            back=lambda q: i.base.back(q, i.offset), name=""))
+                            back=lambda q: i.base.back(q, i.offset), name="", base=i.base, offset=i.offset))
 
     def add(inp):
         lo, hi = extent or (0, 3)

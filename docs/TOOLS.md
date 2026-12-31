@@ -128,7 +128,34 @@ List user parameters and their expressions.
 
 ---
 
-## Primitives (root component, XY plane)
+## Which way is up
+
+Fusion designs are Z-up or Y-up (Preferences → General → Default modeling
+orientation, for new designs), and the ViewCube can be turned to anything else. Two
+rules since 1.13.0:
+
+- **Words follow the ViewCube.** Top, front, vertical, height and ground mean what you
+  see on screen, in every tool.
+- **x, y, z and the planes xy, xz, yz are the model's own**, always.
+
+| Counts [right, back, up] | Counts model x, y, z |
+|---|---|
+| `create_box`, `create_cylinder`, `drill_hole`, `tapped_hole`, `extrude_profile` (plane `ground`), `loft_sections` (axis `up`) | everything else: `tapered_tube`, `cut_prisms`, `move_component`, joints, `cross_section`, ranges in `select_edges`, raw code |
+
+[right, back, up] is x, y, z in a Z-up design, so nothing changes there. In a Y-up
+design it is x, −z, y, and the tools say so. `document_report` and `get_model_state`
+show which axis is up.
+
+### `set_up_axis(up="z")`
+Makes z, y or x the up direction of the active design: turns the ViewCube, the named
+views and the home view. Nothing in the model moves, and Fusion saves it with the design.
+Best on a new, empty Y-up design, before anything is built: then the two columns above
+are the same. In a design with parts, use it if they were built for another up axis
+than the ViewCube shows, and so lie on their side.
+
+---
+
+## Primitives (root component)
 
 > **Auto-observability:** the material-removing tools (`drill_hole`,
 > `hole_on_face`, `tapped_hole`, `shell_body`) automatically report the
@@ -137,17 +164,18 @@ List user parameters and their expressions.
 > You no longer need to probe volume yourself to confirm a cut worked.
 
 ### `create_box(length_mm, width_mm, height_mm, origin_x_mm=0, origin_y_mm=0)`
-Rectangle on XY extruded up by height. Returns new body name.
+A box standing on the ground: length to the right, width to the back, height up. The
+origin is its front left corner. Returns the new body's name and where it is.
 
 ### `create_cylinder(diameter_mm, height_mm, origin_x_mm=0, origin_y_mm=0)`
-Circle on XY extruded up.
+A cylinder standing on the ground and growing up; the origin is its centre.
 
 ### `drill_hole(diameter_mm, x_mm, y_mm, depth_mm, body_index=0)`
 Cut a hole straight down at (x, y), `depth_mm` deep measured from the **top of
 body `body_index`** (its highest point). Cuts **only** that body; other bodies
 the hole passes through are untouched. The drilling plane is a hidden
-construction plane named `mcp_hole_plane_z<height>mm`, shared by every hole at
-that height. (Before 1.9.1 these tools sketched at z = 0 and cut toward −Z,
+construction plane named `mcp_hole_plane_z<height>mm` (`_y...` in a Y-up design),
+shared by every hole at that height. (Before 1.9.1 these tools sketched at z = 0 and cut toward −Z,
 missing any body built upward from XY — including every `create_box` body.)
 
 ### `fillet_edges(radius_mm, body_index=0, which="all")`
@@ -180,10 +208,11 @@ Tapped hole at (x, y), cut straight down from the **top of body
 
 ## Outlines
 
-### `extrude_profile(outline_json, distance, name="Part", operation="new", plane="xy", offset=0, holes_json="", target_body="", symmetric=False, units="mm", component_name="")`
-Draws an outline from lines, arcs and curves and extrudes it. The numbers are world
-coordinates in the plane's own axes (`xy`: `[x,y]`, `xz`: `[x,z]`, `yz`: `[y,z]`), so
-there is no sketch mapping to get wrong. The outline closes itself.
+### `extrude_profile(outline_json, distance, name="Part", operation="new", plane="ground", offset=0, holes_json="", target_body="", symmetric=False, units="mm", component_name="")`
+Draws an outline from lines, arcs and curves and extrudes it. On the `ground` (the
+default) it lies flat and is seen from above: `[right, back]`, growing up. On a model
+plane the numbers are model coordinates (`xy`: `[x,y]`, `xz`: `[x,z]`, `yz`: `[y,z]`).
+There is no sketch mapping to get wrong either way. The outline closes itself.
 
 | Step | Meaning |
 |---|---|
@@ -204,8 +233,8 @@ extrude_profile('{"slot": [10,20,50,20], "width": 6}', "all",
 ```
 
 - `distance` — a number, an expression such as `"wall * 2"` (stays linked to the
-  parameter), or `"all"` to cut right through. It runs along the third axis, + or -,
-  from `offset`; `symmetric=True` puts half on each side.
+  parameter), or `"all"` to cut right through. It runs up (on a model plane: along the
+  third axis), + or -, from `offset`; `symmetric=True` puts half on each side.
 - `operation` — `new`, or `join` / `cut` / `intersect` with `target_body`, which leaves
   every other body alone.
 - `units` — `mm` or `in`, for all the numbers in the call.
@@ -337,8 +366,9 @@ grounding — `grounded`, `grounded to parent`, or `free`. Only a free part can 
 moved by a joint.
 
 ### `box_in_component(component_name, length_mm, width_mm, height_mm, ox_mm=0, oy_mm=0, oz_mm=0)`
-Box built inside a named component on its own XY plane. `component_name` is
-required.
+Box built inside a named component. `ox/oy/oz_mm` is its front, left, bottom corner in the
+component's own coordinates; from there length runs right, width back and height up.
+`component_name` is required.
 
 ### `move_component(component_name, x_mm, y_mm, z_mm)`
 Translate one occurrence's origin, **keeping its rotation**. Position BEFORE
@@ -395,9 +425,10 @@ sub-components.
 ## Export
 
 ### `export_step(filepath)`
-STEP of the whole design. Absolute path, `.step`.
+STEP of the whole design. Absolute path, `.step`. It keeps the model's own axes, so
+other CAD programs show a Y-up design lying down.
 
-### `export_stl(filepath, body_index=0, quality="medium", body_name="", binary=True, tolerance_mm=None)`
+### `export_stl(filepath, body_index=0, quality="medium", body_name="", binary=True, tolerance_mm=None, up="")`
 STL of **one** body for 3D printing, visible or not. `body_name` picks the body
 by name in any component — a solid **or a mesh body** — and is safer than
 `body_index`, which shifts as bodies come and go. `binary=True` writes binary STL.
@@ -407,16 +438,22 @@ by name in any component — a solid **or a mesh body** — and is safer than
 keeps its own triangles. The file is read back before anything is CONFIRMED, and
 a body that is not watertight is reported.
 
+**The part stands in the file as it does on screen.** Slicers have Z up, so in a Y-up
+design Y becomes Z in the file. `up` names another side to print upwards, such as `-z`,
+which is what `print_check` advises; `up="z"` keeps the model's own axes, for a file that
+goes back into `import_mesh` or a script.
+
 The tool writes the file itself, from Fusion's own triangles. Fusion's STL
 exporter gave the same file at every quality, put a visible mesh body into the
 file of the solid that was asked for, and wrote nothing for mesh bodies and
 hidden ones, each time returning success.
 
-### `export_3mf(filepath, body_name="", quality="high", tolerance_mm=None)`
+### `export_3mf(filepath, body_name="", quality="high", tolerance_mm=None, up="")`
 3MF for a slicer: it carries the units and the body names, and is much smaller
 than STL. With `body_name`, one body, as above. Without it, every **visible** body
 of the design in one file, each as its own object, where it stands in the design.
-Same `quality` and `tolerance_mm` as `export_stl`.
+Bodies that share a name ("Body1") get their component's in front. Same `quality`,
+`tolerance_mm` and `up` as `export_stl`.
 
 ### `export_f3d(filepath)`
 The whole design as a Fusion archive (`.f3d`): a complete local backup,
@@ -447,7 +484,7 @@ triangle count and bounding box in mm.
 
 ## Print check
 
-### `print_check(body_names="", up="z", bed_mm="220x220x250", max_overhang_deg=45, min_wall_mm=0.8, min_gap_mm=0.2)`
+### `print_check(body_names="", up="", bed_mm="220x220x250", max_overhang_deg=45, min_wall_mm=0.8, min_gap_mm=0.2)`
 Will it print? For a filament printer, before anything is exported, and with the
 position of every problem:
 - walls thinner than `min_wall_mm`, and slots that would print shut;
@@ -459,8 +496,9 @@ position of every problem:
 - bodies that overlap, touch, or are closer than `min_gap_mm` to each other.
 
 If another side up prints better, it says which. Empty `body_names` checks every
-visible body, solids and meshes alike. Each is judged on its own, set down on the bed
-with `up` upwards; gaps are measured where the bodies are now. Changes nothing.
+visible body, solids and meshes alike. Each is judged on its own, set down on the bed as
+it stands in the design, or with `up` upwards; gaps are measured where the bodies are now.
+Changes nothing.
 
 It samples the surface, so it finds problems, but it can't prove there are none. It is
 no replacement for a look at the slicer's preview.
@@ -481,7 +519,7 @@ no replacement for a look at the slicer's preview.
 **Run this before any save, clear, or destructive edit.** Authoritative *live*
 read (not the cache) of the active document and **every other open document**:
 name, `isSaved` and `isModified` read independently, lineage id, version number,
-and whether `app.data` was reachable at all.
+and whether `app.data` was reachable at all. Also which way is up in the active design.
 
 It ends with an explicit **VERDICT** and — crucially — distinguishes
 *"never saved"* from *"cannot tell"*. When `app.data` is broken the lineage is
@@ -726,9 +764,10 @@ bends tighter than the tube is thick, it says where.
 `seam_dir` ("x,y,z") puts the tube's seam on that side at its start. Point it away
 from where another tube will join: a seam through a joint can stop the fillet.
 
-### `loft_sections(sections_json, name="Loft", axis="z", component_name="")`
+### `loft_sections(sections_json, name="Loft", axis="up", component_name="")`
 One smooth solid through cross-sections stacked along an axis. Each section is
-`{"at":[x,y,z], "shape":..., "rot":degrees}` plus the shape's own sizes:
+`{"at":[right,back,up], "shape":..., "rot":degrees}` plus the shape's own sizes. With
+`axis` `"x"`, `"y"` or `"z"`, `at` is model `[x,y,z]` and the sections stack along that axis.
 
 | Shape | Sizes |
 |---|---|
@@ -740,8 +779,8 @@ One smooth solid through cross-sections stacked along an axis. Each section is
 | `polygon` | `points`, `corner` |
 | `point` | `round` (true: rounded tip); first or last section only |
 
-`w`/`a` run along X and `h`/`b` along Y; for `axis="x"` along Y and Z, for
-`axis="y"` along X and Z.
+`w`/`a` run to the right and `h`/`b` to the back; for `axis="z"` along X and Y, for
+`axis="x"` along Y and Z, for `axis="y"` along X and Z.
 
 Refused, because Fusion builds something else and calls it healthy:
 - sections that are not in order along the axis;

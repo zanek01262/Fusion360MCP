@@ -2,11 +2,14 @@
 
 The ops here are run_fusion_code snippets of plain Python, so the fused
 program can actually be executed without Fusion."""
+import ast
 import contextlib
 import io
 import json
 
 import pytest
+
+from test_templates import ARGS
 
 
 class FakeResponse:
@@ -113,3 +116,37 @@ def test_continue_mode_survives_sys_exit(srv, fused):
     srv.run_batch(ops("import sys; sys.exit()", "print('last')"), stop_on_error=False)
     out, err = execute(fused[0])
     assert err is None and "last" in out and "op(s) [0] FAILED" in out
+
+
+def _bound(code):
+    """names that running this code leaves behind (a comprehension's are its own)"""
+    out, inner = set(), set()
+    for n in ast.walk(ast.parse(code)):
+        if isinstance(n, ast.comprehension):
+            inner |= {(m.lineno, m.col_offset) for m in ast.walk(n.target) if isinstance(m, ast.Name)}
+    for top in ast.parse(code).body:
+        local = isinstance(top, (ast.FunctionDef, ast.ClassDef))
+        for n in [top] if local else ast.walk(top):
+            if isinstance(n, (ast.FunctionDef, ast.ClassDef)):
+                out.add(n.name)
+            elif (isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+                  and (n.lineno, n.col_offset) not in inner):
+                out.add(n.id)
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                out |= {a.asname or a.name for a in n.names}
+    return out
+
+
+def test_no_tool_overwrites_the_batch_runners_own_variables(srv, fused):
+    """The operations share one namespace with the code that runs them: a helper called
+    _mcp_name once replaced the tool's name in every progress line."""
+    batch = json.dumps([{"tool": t, "args": ARGS.get(t, {})} for t in sorted(srv.BATCHABLE)])
+    res = srv.run_batch(batch)
+    assert len(fused) == 1, res
+    runner = _bound(fused[0])
+    assert {"_mcp_name", "_mcp_src", "_MCP_OPS"} <= runner
+    line = next(ln for ln in fused[0].splitlines() if ln.startswith("_MCP_OPS = "))
+    done = ast.literal_eval(line[len("_MCP_OPS = "):])
+    assert len(done) == len(srv.BATCHABLE)
+    for _i, tool, code in done:
+        assert _bound(code) & runner == set(), tool

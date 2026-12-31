@@ -118,6 +118,21 @@ axis. `capture_views` takes several shots in one job, shows/hides bodies for
 them, restores visibility and camera, and takes a throwaway first capture
 because the first one after a change can come out stale.
 
+## Which way is up
+
+A design keeps its up axis in its ViewCube and nowhere else; the API shows it as
+`Viewport.frontUpDirection` and `frontEyeDirection` (read-only). `_UP_AXIS` in the server
+is a piece of generated code that reads them and gives every tool the same two things:
+
+- `_mcp_side('top')` — the direction a word means, from the ViewCube;
+- `_mcp_plan()` — the frame [right, back, up] for tools that build from the ground. It is
+  right-handed for every up axis, so an outline never comes out mirrored, and it is
+  exactly x, y, z in a Z-up design.
+
+A new tool should use them for words and heights, and take model coordinates as they
+are. If Fusion doesn't tell, Z is up. `tests/test_up_axis.py` runs the tools in designs
+with each of the six axes up and compares the parts.
+
 ## Several clients, one Fusion
 
 Each server process sends `X-MCP-Client: <random id> pid <n>`. The listener
@@ -193,5 +208,5 @@ If you change the wire format, bump `PROTOCOL` in `MCPListener.py` **and**
 | `MCPListener.py` | Inside Fusion | HTTP listener + main-thread executor |
 | `fusion_mcp_server.py` | Spawned by Claude Desktop | MCP tools → HTTP relay |
 | `fusion_mesh.py` | Loaded by the server | Mesh arithmetic (numpy) for `print_check` and `melt_join` |
-| `launch.py` | Your terminal | Preflight/health checks only |
+| `launch.py` | Your terminal | Preflight checks, and `update`: installs a new version |
 | `tests/` | Your terminal / CI | Test suite — needs no Fusion (`python -m pytest`) |

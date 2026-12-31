@@ -4,6 +4,7 @@
 #   ./launch.sh          # full preflight check (default)
 #   ./launch.sh ping     # just ping the Fusion listener
 #   ./launch.sh serve    # run the server standalone (debugging)
+#   ./launch.sh update   # copy this version over the installed one
 #
 # Make executable once:  chmod +x launch.sh
 
@@ -20,4 +21,4 @@ else
   exit 1
 fi
 
-exec "$PY" "$HERE/launch.py" "${1:-check}"
+exec "$PY" "$HERE/launch.py" "$@"
