@@ -1,4 +1,30 @@
-# v1.10.2 — Faster, and right about organic shapes
+# v1.11.0 — Organic shapes without hand-written code
+
+Branches, handles and vases used to need long scripts of raw Fusion code. Three
+new tools build them and check their own work:
+
+- **`tapered_tube`** sweeps a tapering tube along a smooth curve, and ends at
+  exactly the radius you asked for.
+- **`loft_sections`** builds a solid through stacked cross-sections: circles,
+  ellipses, rectangles, fluted rings, free outlines, rounded tips.
+- **`join_smooth`** joins the parts and rounds every joint with the largest radius
+  that fits. The 13 branches of a real shelf bracket went together in one call,
+  with all 12 forks rounded.
+
+**`export_3mf`** is new too: units and body names included, one body or the whole
+design.
+
+**If you print from STL, read this.** Fusion's own exporter, which `export_stl`
+used until now, gives the same file at every quality setting, and adds a visible
+mesh body to the file of a solid. If you exported a solid while a mesh body was
+visible, check that STL in your slicer. Now you choose the tolerance
+(`tolerance_mm`), only the body you name is in the file, and the file is read back
+before the tool says it was exported. Mesh bodies and hidden bodies export as well.
+
+**Changed behaviour to know about:** `quality` now has an effect, so an STL may
+have more or fewer triangles than before.
+
+# What 1.10.2 brought
 
 1.10.2 removes the waiting that built up in long modelling sessions, and fixes
 three tools that gave wrong answers on lofts, vases and swept tubes.
@@ -48,7 +74,7 @@ Update both files, as with every release (the versions move in lockstep):
   token; see the v1.9.0 release notes.
 
 Then run the preflight (`launch.bat` / `./launch.sh`) or ask Claude to
-**"Ping Fusion."** Expect `server v1.10.2 | listener v1.10.2`.
+**"Ping Fusion."** Expect `server v1.11.0 | listener v1.11.0`.
 
 ## Fixes from the review and the live run (1.10.1)
 

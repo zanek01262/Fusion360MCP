@@ -52,6 +52,12 @@ ARGS = {
     "export_f3d": {"filepath": r"C:\tmp\a.f3d"},
     "export_stl": {"filepath": r"C:\tmp\a.stl", "body_name": "Organic hook"},
     "import_mesh": {"filepath": r"C:\tmp\hook.stl", "name": "Organic hook"},
+    "export_3mf": {"filepath": r"C:\tmp\a.3mf"},
+    "tapered_tube": {"points_json": "[[0,0,0],[5,0,20],[0,0,40]]", "start_radius_mm": 6,
+                     "end_radius_mm": 4, "seam_dir": "0,1,0"},
+    "loft_sections": {"sections_json": '[{"at":[0,0,0],"shape":"circle","r":20},'
+                                       '{"at":[0,0,30],"shape":"rect","w":30,"h":20,"corner":4}]'},
+    "join_smooth": {"target_body": "Trunk", "tool_bodies": "Limb, Twig", "radius_mm": 5},
     "save_document": {"name": "x", "project_name": "_Project"},
     "list_recent_designs": {"project_name": "_Project"},
     "view_model": {"projection": "ortho", "show": "Cleat hook"},

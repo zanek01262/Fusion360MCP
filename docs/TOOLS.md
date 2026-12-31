@@ -359,11 +359,26 @@ sub-components.
 ### `export_step(filepath)`
 STEP of the whole design. Absolute path, `.step`.
 
-### `export_stl(filepath, body_index=0, quality="medium", body_name="", binary=True)`
-STL of one body for 3D printing. `body_name` picks the body by name in any
-component — a solid **or a mesh body** — and is safer than `body_index`, which
-shifts as bodies come and go. `quality`: low/medium/high (solids only).
-`binary=True` writes binary STL. Never opens the print utility.
+### `export_stl(filepath, body_index=0, quality="medium", body_name="", binary=True, tolerance_mm=None)`
+STL of **one** body for 3D printing, visible or not. `body_name` picks the body
+by name in any component — a solid **or a mesh body** — and is safer than
+`body_index`, which shifts as bodies come and go. `binary=True` writes binary STL.
+
+`quality` keeps the flat facets within 0.1 / 0.03 / 0.01 mm of the true surface
+(low / medium / high); `tolerance_mm` sets that distance yourself. A mesh body
+keeps its own triangles. The file is read back before anything is CONFIRMED, and
+a body that is not watertight is reported.
+
+The tool writes the file itself, from Fusion's own triangles. Fusion's STL
+exporter gave the same file at every quality, put a visible mesh body into the
+file of the solid that was asked for, and wrote nothing for mesh bodies and
+hidden ones, each time returning success.
+
+### `export_3mf(filepath, body_name="", quality="high", tolerance_mm=None)`
+3MF for a slicer: it carries the units and the body names, and is much smaller
+than STL. With `body_name`, one body, as above. Without it, every **visible** body
+of the design in one file, each as its own object, where it stands in the design.
+Same `quality` and `tolerance_mm` as `export_stl`.
 
 ### `export_f3d(filepath)`
 The whole design as a Fusion archive (`.f3d`): a complete local backup,
@@ -619,6 +634,79 @@ became unhealthy.
 
 ---
 
+## Organic shapes
+
+Branches, handles, vases. Build each part as its own named body, then let
+`join_smooth` join them and round the joints. All three tools need a design with
+a timeline, and leave nothing behind when they fail. `fusion_help('organic')` has
+the short version of the advice below.
+
+### `tapered_tube(points_json, start_radius_mm, end_radius_mm=None, name="Tube", seam_dir="", component_name="")`
+A round tube along a smooth curve through `[[x,y,z],...]` (mm, start first),
+tapering evenly. Points in a straight line give a straight tube. It prints the
+length, the volume, the **measured** end radii and the tightest bend. If the curve
+bends tighter than the tube is thick, it says where.
+
+`seam_dir` ("x,y,z") puts the tube's seam on that side at its start. Point it away
+from where another tube will join: a seam through a joint can stop the fillet.
+
+### `loft_sections(sections_json, name="Loft", axis="z", component_name="")`
+One smooth solid through cross-sections stacked along an axis. Each section is
+`{"at":[x,y,z], "shape":..., "rot":degrees}` plus the shape's own sizes:
+
+| Shape | Sizes |
+|---|---|
+| `circle` | `r` |
+| `ellipse` | `w`, `h` |
+| `rect` | `w`, `h`, `corner` |
+| `fluted` | `r` (at the crests), `flutes`, `depth` |
+| `smooth` | `points`: closed curve through `[a,b]` pairs around `at` |
+| `polygon` | `points`, `corner` |
+| `point` | `round` (true: rounded tip); first or last section only |
+
+`w`/`a` run along X and `h`/`b` along Y; for `axis="x"` along Y and Z, for
+`axis="y"` along X and Z.
+
+Refused, because Fusion builds something else and calls it healthy:
+- sections that are not in order along the axis;
+- too much twist in one step. Fusion does not turn a smooth outline, it blends one
+  section into the next, so flutes get shallower in between and finally turn the
+  other way. The most per step:
+
+| Shape | Degrees per step |
+|---|---|
+| `fluted` | 90 / flutes (halfway, about 90% of the depth is left) |
+| `ellipse` | 45 |
+| `smooth` | 30 |
+| `rect`, `polygon` | 135 / corners: 33 for a rectangle, 45 for a triangle |
+
+Smaller steps keep a pattern crisper. The error says how many sections to add.
+Rectangles and polygons are also checked on the finished body, corner by corner: if
+Fusion matched one to its neighbour, nothing is kept and you are told where to add a
+section. This happens near the limit with long shapes or large corner radii.
+`rot` is only dependable between neighbouring sections of the same shape.
+
+### `join_smooth(target_body, tool_bodies, radius_mm, min_radius_mm=1.0, component_name="")`
+Joins the bodies and rounds every joint between them. It finds the joints itself,
+gives each its own fillet, and steps down from `radius_mm` until one fits. The
+result lists the radius each joint took. A joint that takes none stays a plain
+join, with the reason. `radius_mm=0` only joins.
+
+For different sizes, call it more than once: the branches to each other first,
+then the result to its plate. As a test, the 13 branches of a real shelf bracket
+joined in one call, with all 12 forks rounded (2 to 6 mm).
+
+What decides whether a fork can be rounded:
+- the branch leaves its parent at 50-60 degrees (at 15-35 little or nothing fits);
+- its start radius is at most 0.78 of the parent's;
+- it starts on the parent's centre line, and a landing starts a few mm inside the
+  plate;
+- no tube seam runs through the joint.
+
+Each try costs Fusion about half a second, so a dozen forks can take half a minute.
+
+---
+
 ## Sweeps and splines
 
 ### `sweep_tube_check(path_sketch_index=-1, tube_radius_mm=1.0, samples=60, component_name="")`
@@ -657,7 +745,8 @@ called directly so their results and safety checks are not swallowed. An invalid
 batch — including one whose tool rejects its own arguments — is rejected before
 anything executes, with that tool's message.
 
-`import_mesh` and `export_f3d` are batchable too. `stop_on_error=True` stops at
+`import_mesh`, `export_f3d`, `export_3mf` and the organic-shape tools are
+batchable too. `stop_on_error=True` stops at
 the first op that **raises or reports a failure** in its output (`ERROR`, `WARNING`, `***`, `FAILED`, `NOT CREATED`,
 `REFUSED`, `MISMATCH`, `UNCONFIRMED`) — most tools report failure by printing,
 not raising. `False` runs every op and lists the ones that failed or were
@@ -673,7 +762,11 @@ These are now checked rather than assumed:
 | Operation | What is verified |
 |---|---|
 | Any geometry tool | The active product **is a Design**. In a Drawing/CAM/Render workspace you get a clear error naming the workspace and document, not an obscure `.rootComponent` failure. |
-| `export_step` / `export_stl` / `export_dxf` | The export call's return value, **and** the file was written by *this* call (its modification time changed) with non-zero size → **CONFIRMED**. A file left at the path by an earlier export no longer passes. |
+| `export_stl` / `export_3mf` | The file is **read back** and holds every triangle → **CONFIRMED**. Warns if a body is not watertight. |
+| `tapered_tube` | Both end radii are **measured** on the finished tube. |
+| `loft_sections` | The loft spans exactly from the first section to the last. |
+| `join_smooth` | The bodies became **one** (Fusion calls a join healthy when they did not), every fillet is healthy, and no small face was swallowed unnoticed. |
+| `export_step` / `export_dxf` | The export call's return value, **and** the file was written by *this* call (its modification time changed) with non-zero size → **CONFIRMED**. A file left at the path by an earlier export no longer passes. |
 | `set_parameter` | The stored expression is **read back** and compared. Fusion silently rejects or clamps expressions it dislikes. |
 | `rigid_joint` / `revolute_joint` / `joint_at_point` | The joint is **healthy** and its two points **coincide** in world space → **CONFIRMED**; otherwise **NOT SOLVED** / **UNCONFIRMED**. |
 | `ground_component` | Both grounding flags read back and match the request → **CONFIRMED**, else **NOT APPLIED**. |

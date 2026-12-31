@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.11.0
+
+Tools for organic shapes, and exports that hold what was asked for. Everything
+was measured in a live Fusion session (build 2707.1.38). Protocol unchanged (3).
+
+### Added
+- `tapered_tube`: a round tube along a smooth 3D curve, tapering evenly. Fusion
+  rounds a sweep's taper to 0.1 degree, so a 10 to 5 mm tube ended at 5.06 mm;
+  this one ends at 5.000, and both ends are measured. Says where a curve bends too
+  tightly for the tube.
+- `loft_sections`: a solid through stacked circles, ellipses, rectangles, fluted
+  rings, free outlines and tips. Refuses two things Fusion builds wrong without a
+  word: sections out of order, and a twist step that would flatten the pattern or
+  turn it backwards (8 flutes asked to turn 30 degrees a step turned 15 the other
+  way). Rectangles and polygons keep their corners while they twist, which is
+  checked on the finished body.
+- `join_smooth`: joins bodies and rounds each joint with the largest radius that
+  fits, without picking edges. A 13-branch shelf bracket joined in one call with
+  all 12 forks rounded.
+- `export_3mf`: one body, or every visible body of the design as named objects.
+- `export_stl(tolerance_mm=...)`: how far facets may stray from the true surface.
+- `fusion_help('organic')`.
+
+### Fixed
+- `export_stl` gave the same file at every `quality`: Fusion ignores the setting.
+  It now keeps within 0.1 / 0.03 / 0.01 mm (measured: 0.096 / 0.029 / 0.0099).
+- `export_stl` of a solid also contained a mesh body, if one was visible.
+- `export_stl` could not export mesh bodies or hidden solids.
+  All three come from Fusion's exporter, which reports success each time. Both
+  tools now write the file from Fusion's own triangles, read it back, and warn
+  when a body is not watertight.
+
+### Tests
+534 tests (was 434). New: `test_organic_tools.py`.
+
 ## 1.10.2
 
 Speed, and three wrong answers on organic shapes. Everything below was measured

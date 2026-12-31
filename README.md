@@ -16,11 +16,13 @@ exotic stuff.
 
 ## What you get
 
-About 63 tools Claude can call, grouped as:
+About 67 tools Claude can call, grouped as:
 
 - **Primitives & features** — boxes, cylinders, holes, fillets, shells, tapped
   holes (with correct tap-drill sizing for hand-tapping). Cutting tools
   auto-report volume change and warn on no-op cuts.
+- **Organic shapes** — tapered tubes along smooth 3D curves, lofts through
+  stacked cross-sections, and joins that round every joint by themselves.
 - **Parametric** — named user parameters so models stay adjustable.
 - **Faces** — sketch and drill on a selected face, not just the base plane.
 - **Assemblies** — components, occurrences, linear copies of hardware, grounding,
@@ -37,8 +39,8 @@ About 63 tools Claude can call, grouped as:
   version listing guard against overwriting the wrong design.
 - **Meshes** — import a generated STL/OBJ/3MF as a mesh body, and replace it
   in place on re-import.
-- **Export & save** — STEP, STL (3D print, solids or meshes), DXF
-  (laser/waterjet), `.f3d` backups, and save / open / list designs across
+- **Export & save** — STEP, STL and 3MF at the tolerance you choose (3D print,
+  solids or meshes), DXF (laser/waterjet), `.f3d` backups, and save / open / list designs across
   sessions, with every save confirmed against the cloud.
 - **Escape hatch** — `run_fusion_code` / `run_fusion_code_safe` run arbitrary
   Fusion API Python (with injected unit/observability helpers and documented
@@ -104,7 +106,7 @@ You just keep Fusion open with the add-in running.
 | `fusion_mcp_server.py` | The MCP server **Claude Desktop launches**. |
 | `launch.py` / `launch.sh` / `launch.bat` | Preflight health-checker. |
 | `docs/claude_project_instructions.md` | Paste into a Claude Project to teach it the conventions. |
-| `RELEASE_NOTES.md` | Notes for the current release (v1.10.2). |
+| `RELEASE_NOTES.md` | Notes for the current release (v1.11.0). |
 | `CHANGELOG.md` | Full per-version history. |
 | `requirements.txt` | Python dependencies. |
 | `requirements-dev.txt` | Adds `pytest`, for the test suite. |

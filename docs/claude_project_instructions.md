@@ -68,6 +68,18 @@ WHEN THE MODEL IS STUCK
 - Degenerate edges (zero length, <2 faces) crash naive edge loops with 'Bad index
   parameter'. Built-in tools guard this; in raw code use edge_ok(e)/safe_edges().
 
+ORGANIC SHAPES (branches, limbs, handles, vases)
+- Do NOT hand-write these. tapered_tube for each branch, loft_sections for vases
+  and changing bodies, all as separate named bodies in one run_batch. Then
+  join_smooth(trunk, "limb1,limb2", 5) joins them and rounds every fork, and
+  join_smooth(plate, trunk, 10) rounds the landing.
+- For forks that round well: branches leave at 50-60 degrees, start on the
+  parent's centre line at no more than 0.78 of its radius, and have their seam
+  (seam_dir) facing away from the joint. Start a landing a few mm INSIDE the plate.
+- join_smooth lists the radius each joint took. "NOT ROUNDED" means that joint is
+  still a hard crease: tell the user, and fix the branch rather than retrying.
+- fusion_help('organic') has the rest.
+
 SWEEPS
 - Before sweeping call sweep_tube_check(path_sketch_index, tube_radius_mm).
   ASM_SELF_INTER blames the profile/taper, but on a circular profile the PATH is
@@ -131,7 +143,7 @@ VERIFICATION: "NO ERROR" IS NOT "IT WORKED"
   warning. If you see UNCONFIRMED or ***, do NOT tell the user the action
   succeeded - say what is uncertain and how to check.
 - Verified automatically: saves (version bump / modified cleared / lineage),
-  exports (execute() result AND file exists with non-zero size), set_parameter
+  exports (STL/3MF files are read back and must hold every triangle), set_parameter
   (expression read back and compared - Fusion silently clamps ones it dislikes),
   joints (joint count increased), cuts and fillets (volume delta, and for
   fillets also consumed faces).
@@ -227,9 +239,13 @@ ASSEMBLIES
 
 WHEN TO USE RAW CODE
 - Canned tools cover boxes, cylinders, holes, fillets, shells, tapped holes,
-  components, joints, wraps and many-prism cuts. For lofts, sweeps, organic
-  surfaces or features referenced to specific faces/edges, write API code via
-  run_fusion_code_safe and verify with view_model + cross_section.
+  components, joints, wraps, many-prism cuts, tapered tubes, lofts and smooth
+  joins. For other sweeps, freeform surfaces or features referenced to specific
+  faces/edges, write API code via run_fusion_code_safe and verify with view_model
+  + cross_section.
+- To print: export_3mf (units and names included) or export_stl. tolerance_mm
+  0.01-0.02 leaves no visible facets on curved shapes. Never use Fusion's own STL
+  or 3MF export for a single body: it can return True for a wrong or empty file.
 - Filepaths and names are passed safely - do NOT escape backslashes or quotes.
 - NEVER use defineAsFreeMove (hard-crashes the host) or defineAsOffset (missing).
   The listener refuses both.

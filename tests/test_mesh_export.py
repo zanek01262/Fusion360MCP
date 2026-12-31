@@ -10,6 +10,9 @@ import contextlib
 import io
 import itertools
 import os
+import struct
+import xml.etree.ElementTree as ET
+import zipfile
 from types import SimpleNamespace
 
 import pytest
@@ -233,70 +236,225 @@ def test_missing_file_and_bad_arguments(srv, captured, tmp_path):
 
 
 # ---------------------------------------------------------------- exports
+# What Fusion's own exporter did with single bodies, measured live (2707.1.38):
+# execute() returned True every time, while every STL quality gave the same file,
+# a visible mesh body was added to the solid asked for, a mesh body gave no file
+# and a hidden solid an empty one. The tools therefore write the file themselves,
+# and the design in these fakes has NO exportManager for them to use.
 
-class Options:
-    def __init__(self, geometry, path):
-        self.geometry, self.path = geometry, path
-        self.meshRefinement = None
-        self.isBinaryFormat = None
-        self.sendToPrintUtility = True
+CUBE = [((0, 0, 0), (0, 1, 0), (1, 1, 0), (1, 0, 0)), ((0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)),
+        ((0, 0, 0), (1, 0, 0), (1, 0, 1), (0, 0, 1)), ((0, 1, 0), (0, 1, 1), (1, 1, 1), (1, 1, 0)),
+        ((0, 0, 0), (0, 0, 1), (0, 1, 1), (0, 1, 0)), ((1, 0, 0), (1, 1, 0), (1, 1, 1), (1, 0, 1))]
 
 
-def export_env(bodies, meshes):
-    made = []
+class Solid:
+    """A 10 mm cube. As in Fusion each face brings its own copy of its corners."""
 
-    def execute(opts):
-        with open(opts.path, "wb") as f:
-            f.write(b"data")
-        made.append(opts)
-        return True
-    em = SimpleNamespace(createSTLExportOptions=lambda g, p: Options(g, p),
-                         createFusionArchiveExportOptions=lambda p: Options(None, p),
-                         execute=execute)
-    comp = SimpleNamespace(bRepBodies=bodies, meshBodies=meshes)
-    design = SimpleNamespace(allComponents=[comp], exportManager=em,
-                             rootComponent=SimpleNamespace(bRepBodies=SimpleNamespace(
-                                 item=lambda i: bodies[i])))
+    def __init__(self, name, faces=CUBE, visible=True):
+        self.name, self.faces, self.isVisible, self.calcs = name, faces, visible, []
+        self.parentComponent = SimpleNamespace(name="Root")
+        self.meshManager = SimpleNamespace(createMeshCalculator=self._calc)
+
+    def _calc(self):
+        nodes = [c for f in self.faces for p in f for c in p]
+        idx = [4 * i + k for i in range(len(self.faces)) for k in (0, 1, 2, 0, 2, 3)]
+        c = SimpleNamespace(calculate=lambda: SimpleNamespace(
+            nodeCoordinatesAsDouble=nodes, nodeIndices=idx))
+        self.calcs.append(c)
+        return c
+
+    def createForAssemblyContext(self, occ):
+        return SimpleNamespace(isVisible=self.isVisible and occ.isVisible)
+
+
+class MeshBody(Mesh):
+    """The same cube: one face as two triangles, four as quads, one a polygon."""
+
+    def __init__(self, name, visible=True):
+        super().__init__(name, visible)
+        self.isVisible = visible
+        self.parentComponent = SimpleNamespace(name="Root")
+        pts = sorted({p for f in CUBE for p in f})
+        n = [[pts.index(p) for p in f] for f in CUBE]
+        a = n[0]
+        self.mesh = SimpleNamespace(
+            nodeCoordinatesAsDouble=[c for p in pts for c in p],
+            triangleNodeIndices=[a[0], a[1], a[2], a[0], a[2], a[3]],
+            quadCount=4, quadNodeIndices=[i for f in n[1:5] for i in f],
+            polygonCount=1, polygonNodeIndices=n[5], nodeCountPerPolygon=[4])
+
+    createForAssemblyContext = Solid.createForAssemblyContext
+
+
+class Bodies(list):
+    def item(self, i):              # Fusion: null for an index that does not exist
+        return self[i] if 0 <= i < len(self) else None
+
+
+def export_env(bodies, meshes, occurrences=()):
+    root = SimpleNamespace(bRepBodies=Bodies(bodies), meshBodies=meshes,
+                           allOccurrences=list(occurrences))
+    design = SimpleNamespace(rootComponent=root,
+                             allComponents=[root] + [o.component for o in occurrences])
     adsk = SimpleNamespace(fusion=SimpleNamespace(
-        MeshBody=SimpleNamespace(cast=lambda b: b if isinstance(b, Mesh) else None),
-        MeshRefinementSettings=SimpleNamespace(MeshRefinementHigh="high",
-                                               MeshRefinementMedium="medium")))
-    return {"adsk": adsk, "_require_design": lambda: design}, made
+        MeshBody=SimpleNamespace(cast=lambda b: b if isinstance(b, Mesh) else None)))
+    return {"adsk": adsk, "_require_design": lambda: design}
 
 
-def test_export_stl_by_name_finds_mesh_bodies_and_writes_binary(srv, captured, tmp_path):
-    solid = SimpleNamespace(name="Cleat hook")
-    organic = Mesh("Organic hook")
-    ns, made = export_env([solid], [organic])
+def export(srv, captured, tool, ns, *a, **kw):
     captured.clear()
-    srv.export_stl(str(tmp_path / "o.stl"), body_name="Organic hook")
-    out, err = run(captured[0], ns)
-    assert err is None and "CONFIRMED: exported STL" in out
-    (o,) = made
-    assert o.geometry is organic and o.isBinaryFormat is True
-    assert o.sendToPrintUtility is False and o.meshRefinement is None   # mesh: no refinement
+    res = getattr(srv, tool)(*a, **kw)
+    assert captured, res
+    return run(captured[0], ns)
 
 
-def test_export_stl_by_name_for_a_solid_sets_refinement(srv, captured, tmp_path):
-    solid = SimpleNamespace(name="Cleat hook")
-    ns, made = export_env([solid], [])
+def read_stl(path):
+    b = open(path, "rb").read()
+    if b.startswith(b"solid"):
+        v = [tuple(map(float, ln.split()[1:])) for ln in b.decode().splitlines()
+             if ln.startswith("vertex")]
+        return [v[i:i + 3] for i in range(0, len(v), 3)]
+    n, = struct.unpack("<I", b[80:84])
+    assert len(b) == 84 + 50 * n
+    f = [struct.unpack("<12f", b[84 + 50 * i:132 + 50 * i]) for i in range(n)]
+    return [[q[3:6], q[6:9], q[9:12]] for q in f]
+
+
+CORE = "{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}"
+
+
+def read_3mf(path):
+    """name -> (corner points, triangles)"""
+    with zipfile.ZipFile(path) as z:
+        assert {"[Content_Types].xml", "_rels/.rels", "3D/3dmodel.model"} == set(z.namelist())
+        for n in z.namelist():
+            ET.fromstring(z.read(n))
+        model = ET.fromstring(z.read("3D/3dmodel.model"))
+    assert model.get("unit") == "millimeter"
+    objects = list(model.iter(CORE + "object"))
+    assert [i.get("objectid") for i in model.iter(CORE + "item")] == [o.get("id") for o in objects]
+    out = {}
+    for o in objects:
+        v = [tuple(float(p.get(c)) for c in "xyz") for p in o.iter(CORE + "vertex")]
+        out[o.get("name")] = v, [[v[int(f.get(k))] for k in ("v1", "v2", "v3")]
+                                 for f in o.iter(CORE + "triangle")]
+    return out
+
+
+def volume(tris):               # positive only when every triangle faces outwards
+    return sum(a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+               + a[2] * (b[0] * c[1] - b[1] * c[0]) for a, b, c in tris) / 6
+
+
+@pytest.mark.parametrize("binary", [True, False])
+@pytest.mark.parametrize("body", [Solid("Hook"), MeshBody("Hook")], ids=["solid", "mesh"])
+def test_stl_holds_the_whole_body_in_mm(srv, captured, tmp_path, body, binary):
+    mesh = isinstance(body, Mesh)
+    ns = export_env([] if mesh else [body], [body] if mesh else [])
+    path = str(tmp_path / "o.stl")
+    out, err = export(srv, captured, "export_stl", ns, path, body_name="Hook", binary=binary)
+    assert err is None and "CONFIRMED: exported STL" in out and "12 triangles" in out
+    assert "watertight" not in out
+    tris = read_stl(path)
+    assert len(tris) == 12 and volume(tris) == pytest.approx(1000)
+
+
+def test_stl_holds_only_the_body_asked_for(srv, captured, tmp_path):
+    """Fusion added a visible mesh body to the file of the solid."""
+    ns = export_env([Solid("Cleat hook")], [MeshBody("Organic hook")])
+    path = str(tmp_path / "s.stl")
+    export(srv, captured, "export_stl", ns, path, body_name="Cleat hook")
+    assert len(read_stl(path)) == 12
+
+
+@pytest.mark.parametrize("tool,path", [("export_stl", "s.stl"), ("export_3mf", "s.3mf")])
+def test_quality_and_tolerance_reach_the_mesher(srv, captured, tmp_path, tool, path):
+    seen = {}
+    for kw in ({"quality": "low"}, {"quality": "medium"}, {"quality": "high"},
+               {"tolerance_mm": 0.02}):
+        body = Solid("Hook", visible=False)         # hidden bodies export too
+        out, err = export(srv, captured, tool, export_env([body], []),
+                          str(tmp_path / path), body_name="Hook", **kw)
+        assert err is None and "CONFIRMED" in out
+        calc, = body.calcs
+        seen[str(list(kw.values())[0])] = round(calc.surfaceTolerance * 10, 6), calc.maxNormalDeviation
+    # mm, and DEGREES: 15 degrees given in radians meshed everything 60x too fine
+    assert seen == {"low": (0.1, 30.0), "medium": (0.03, 15.0), "high": (0.01, 10.0),
+                    "0.02": (0.02, 15.0)}
+
+
+def test_3mf_shares_corner_points_and_keeps_the_name(srv, captured, tmp_path):
+    """24 loose corners instead of 8 shared ones is a pile of triangles to a slicer."""
+    path = str(tmp_path / "o.3mf")
+    out, err = export(srv, captured, "export_3mf", export_env([Solid('Hook <1> & "co"')], []),
+                      path, 'Hook <1> & "co"')
+    assert err is None and "CONFIRMED: exported 3MF" in out
+    (name, (points, tris)), = read_3mf(path).items()
+    assert name == 'Hook <1> & "co"' and len(points) == 8 and volume(tris) == pytest.approx(1000)
+
+
+def test_3mf_of_a_design_has_every_visible_body_in_place(srv, captured, tmp_path):
+    def occ(body, m, visible=True):
+        bodies = [body, Solid("Off too", visible=False)]
+        return SimpleNamespace(isVisible=visible, transform2=SimpleNamespace(asArray=lambda: m),
+                               component=SimpleNamespace(bRepBodies=bodies, meshBodies=[]))
+    turned = (0, -1, 0, 5, 1, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 1)       # 90 deg about Z; cm
+    plain = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+    ns = export_env([Solid("Base"), Solid("Hidden", visible=False)], [MeshBody("Skin")],
+                    [occ(Solid("Arm"), turned), occ(Solid("Off"), plain, visible=False)])
+    path = str(tmp_path / "all.3mf")
+    out, err = export(srv, captured, "export_3mf", ns, path)
+    assert err is None and "3 object(s), 36 triangles" in out and "CONFIRMED" in out
+    got = read_3mf(path)
+    assert sorted(got) == ["Arm", "Base", "Skin"]
+    points, tris = got["Arm"]
+    assert [(min(c), max(c)) for c in zip(*points)] == [(40, 50), (0, 10), (20, 30)]
+    assert volume(tris) == pytest.approx(1000)
+
+
+def test_an_open_body_is_reported(srv, captured, tmp_path):
+    out, _ = export(srv, captured, "export_stl", export_env([Solid("Shell", CUBE[:5])], []),
+                    str(tmp_path / "s.stl"), body_name="Shell")
+    assert "WARNING" in out and "not watertight - 4 open edge(s)" in out
+
+
+def test_an_export_without_triangles_is_not_confirmed(srv, captured, tmp_path):
+    for tool, name in (("export_stl", "s.stl"), ("export_3mf", "s.3mf")):
+        out, _ = export(srv, captured, tool, export_env([Solid("Empty", [])], []),
+                        str(tmp_path / name), body_name="Empty")
+        assert "CONFIRMED" not in out and "EXPORT FAILED" in out
+    _, err = export(srv, captured, "export_3mf", export_env([Solid("Base", visible=False)], []),
+                    str(tmp_path / "n.3mf"))
+    assert "no body of the design is visible" in str(err) and not (tmp_path / "n.3mf").exists()
+
+
+def test_export_unknown_name_lists_bodies(srv, captured, tmp_path):
+    ns = export_env([Solid("Cleat hook")], [MeshBody("Organic hook")])
+    _, err = export(srv, captured, "export_stl", ns, str(tmp_path / "x.stl"), body_name="Hook")
+    assert "no body named 'Hook'" in str(err) and "Organic hook" in str(err)
+    _, err = export(srv, captured, "export_stl", ns, str(tmp_path / "x.stl"), body_index=4)
+    assert "no body 4" in str(err)
+
+
+def test_export_arguments_are_checked(srv, captured):
     captured.clear()
-    srv.export_stl(str(tmp_path / "s.stl"), body_name="Cleat hook", quality="high")
-    out, _ = run(captured[0], ns)
-    assert made[0].geometry is solid and made[0].meshRefinement == "high"
-
-
-def test_export_stl_unknown_name_lists_bodies(srv, captured, tmp_path):
-    ns, made = export_env([SimpleNamespace(name="Cleat hook")], [Mesh("Organic hook")])
-    captured.clear()
-    srv.export_stl(str(tmp_path / "x.stl"), body_name="Hook")
-    _, err = run(captured[0], ns)
-    assert "no body named 'Hook'" in str(err) and "Organic hook" in str(err) and made == []
+    for tool, args in (("export_stl", dict(filepath="a.3mf")), ("export_3mf", dict(filepath="a.stl")),
+                       ("export_3mf", dict(filepath="a.3mf", quality="ultra")),
+                       ("export_stl", dict(filepath="a.stl", tolerance_mm=0)),
+                       ("export_stl", dict(filepath="a.stl", tolerance_mm=float("nan")))):
+        assert getattr(srv, tool)(**args).startswith("ERROR"), args
+    assert captured == []
 
 
 def test_export_f3d_is_confirmed_only_when_written(srv, captured, tmp_path):
-    ns, made = export_env([], [])
     path = str(tmp_path / "backup.f3d")
+
+    def execute(p):
+        with open(p, "wb") as f:
+            f.write(b"data")
+        return True
+    ns = {"_require_design": lambda: SimpleNamespace(exportManager=SimpleNamespace(
+        createFusionArchiveExportOptions=lambda p: p, execute=execute))}
     captured.clear()
     srv.export_f3d(path)
     out, err = run(captured[0], ns)

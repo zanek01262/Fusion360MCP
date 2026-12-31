@@ -67,7 +67,7 @@ def _compact(text: str) -> str:
 # The one version number. MCPListener.LISTENER_VERSION must match (the
 # listener lives in a separate folder, so it cannot import this);
 # tests/test_versions.py fails the build if any copy drifts.
-SERVER_VERSION = "1.10.2"
+SERVER_VERSION = "1.11.0"
 EXPECTED_PROTOCOL = 3
 
 # Auth token the listener writes at startup (see MCPListener.py). Read fresh on
@@ -248,6 +248,7 @@ BATCHABLE = {
     "copy_component", "ground_component", "rigid_joint", "revolute_joint",
     "joint_at_point", "construction_plane_offset", "construction_plane_tangent",
     "export_step", "export_stl", "export_dxf", "export_f3d", "import_mesh",
+    "tapered_tube", "loft_sections", "join_smooth", "export_3mf",
     "set_view", "run_fusion_code",
 }
 
@@ -648,7 +649,7 @@ def job_status(job_id: str) -> str:
 @mcp.tool()
 def run_fusion_code(code: str) -> str:
     """Execute arbitrary Python inside the running Fusion 360 session.
-    [server v1.10.2 - if this looks old, Claude Desktop is showing a CACHED tool
+    [server v1.11.0 - if this looks old, Claude Desktop is showing a CACHED tool
      schema; fully restart it.]
 
     `adsk`, `app`, `ui` are in scope, plus ~30 injected helpers. Fusion's API is
@@ -2484,52 +2485,233 @@ def export_step(filepath: str) -> str:
     return _send(code)
 
 
+# Shared by export_stl and export_3mf, which write their files themselves from
+# Fusion's own triangles. Fusion's exporter cannot be trusted with single bodies
+# (measured, build 2707.1.38). It returned True every time, while it
+#   - wrote the same STL for every quality and tolerance setting,
+#   - put a visible mesh body into the file of the solid that was asked for,
+#   - wrote no file for a mesh body, and an empty or no file for a hidden solid.
+# The mesh calculator keeps to its tolerance and needs nothing to be visible.
+_MESH_EXPORT_HEAD = (
+    "import os as _os\n"
+    "import struct as _struct\n"
+    "import zipfile as _zipfile\n"
+    "_m0 = _os.stat(_p).st_mtime_ns if _os.path.exists(_p) else None\n"
+    "_ok = False\n"
+    "design = _require_design()\n"
+    "def _body_called(name):\n"
+    "    every = [b for c in design.allComponents for b in list(c.bRepBodies) + list(c.meshBodies)]\n"
+    "    hit = [b for b in every if b.name == name]\n"
+    "    if not hit:\n"
+    "        raise RuntimeError('no body named %r. Bodies: %s'\n"
+    "                           % (name, ', '.join(sorted(set(b.name for b in every)))))\n"
+    "    if len(hit) > 1:\n"
+    "        print('NOTE: %d bodies are named %r - exporting the one in %s'\n"
+    "              % (len(hit), name, hit[0].parentComponent.name))\n"
+    "    return hit[0]\n"
+    "def _is_mesh(b):\n"
+    "    return adsk.fusion.MeshBody.cast(b) is not None\n"
+    "def _facets(b):\n"
+    "    # -> points in mm, each once, and triangles as three point numbers\n"
+    "    if _is_mesh(b):\n"
+    "        m = b.mesh\n"
+    "        k = list(m.triangleNodeIndices)\n"
+    "        tri = list(zip(k[0::3], k[1::3], k[2::3]))\n"
+    "        if m.quadCount:\n"
+    "            k = list(m.quadNodeIndices)\n"
+    "            for q in zip(k[0::4], k[1::4], k[2::4], k[3::4]):\n"
+    "                tri += [(q[0], q[1], q[2]), (q[0], q[2], q[3])]\n"
+    "        if m.polygonCount:\n"
+    "            k, at = list(m.polygonNodeIndices), 0\n"
+    "            for n in m.nodeCountPerPolygon:\n"
+    "                tri += [(k[at], k[at + j], k[at + j + 1]) for j in range(1, n - 1)]\n"
+    "                at += n\n"
+    "    else:\n"
+    "        calc = b.meshManager.createMeshCalculator()\n"
+    "        calc.surfaceTolerance = TOL / 10.0\n"
+    "        calc.maxNormalDeviation = ANGLE    # in DEGREES, whatever the API docs say\n"
+    "        m = calc.calculate()\n"
+    "        if m is None:\n"
+    "            raise RuntimeError('Fusion could not mesh %r' % b.name)\n"
+    "        k = list(m.nodeIndices)\n"
+    "        tri = list(zip(k[0::3], k[1::3], k[2::3]))\n"
+    "    c = [round(v * 10.0, 6) + 0.0 for v in m.nodeCoordinatesAsDouble]\n"
+    "    # faces of a solid each bring their own copy of the points they share\n"
+    "    number, same = {}, []\n"
+    "    for q in zip(c[0::3], c[1::3], c[2::3]):\n"
+    "        same.append(number.setdefault(q, len(number)))\n"
+    "    tri = [(same[i], same[j], same[l]) for i, j, l in tri]\n"
+    "    return list(number), [f for f in tri if f[0] != f[1] and f[1] != f[2] and f[2] != f[0]]\n"
+    "def _holes(tri):\n"
+    "    # edges without exactly one neighbour running the other way\n"
+    "    if len(tri) > 600000:\n"
+    "        return None             # seconds of work; Fusion waits meanwhile\n"
+    "    seen = {}\n"
+    "    for i, j, l in tri:\n"
+    "        for e in ((i, j), (j, l), (l, i)):\n"
+    "            seen[e] = seen.get(e, 0) + 1\n"
+    "    return sum(1 for (i, j), n in seen.items() if seen.get((j, i), 0) != n)\n"
+    "def _tell(b, tri):\n"
+    "    print('%s body %r: %d triangles' % ('mesh' if _is_mesh(b) else 'solid', b.name, len(tri)))\n"
+    "    gaps = _holes(tri)\n"
+    "    if gaps:\n"
+    "        print('*** WARNING: %r is not watertight - %d open edge(s). A slicer may repair or '\n"
+    "              'misread it. ***' % (b.name, gaps))\n"
+    "def _count(path):\n"
+    "    # triangles in the finished file\n"
+    "    if path.lower().endswith('.3mf'):\n"
+    "        with _zipfile.ZipFile(path) as z:\n"
+    "            return z.read('3D/3dmodel.model').count(b'<triangle ')\n"
+    "    with open(path, 'rb') as f:\n"
+    "        head = f.read(84)\n"
+    "        n = _struct.unpack('<I', head[80:84])[0] if len(head) == 84 else 0\n"
+    "        if _os.path.getsize(path) == 84 + 50 * n:\n"
+    "            return n\n"
+    "        f.seek(0)\n"
+    "        return sum(ln.startswith(b'facet') for ln in f)\n"
+    "def _finish(want):\n"
+    "    # read it back: 'exported' has to mean the triangles are in the file\n"
+    "    got = _count(_p)\n"
+    "    if got != want or not want:\n"
+    "        print('the file holds %d triangles, expected %d' % (got, want))\n"
+    "        return False\n"
+    "    return True\n"
+)
+# quality: (largest gap to the true surface in mm, largest turn between facets)
+_REFINEMENTS = {"low": (0.1, 30.0), "medium": (0.03, 15.0), "high": (0.01, 10.0)}
+
+
+def _mesh_settings(filepath: str, ext: str, quality: str, tolerance_mm):
+    """(error text, generated-code lines setting TOL and ANGLE)"""
+    if not filepath.lower().endswith(ext):
+        return "ERROR: filepath must end in {} (got {!r})".format(ext, filepath), ""
+    if quality not in _REFINEMENTS:
+        return "ERROR: quality must be 'low', 'medium' or 'high' (got {!r})".format(quality), ""
+    tol, angle = _REFINEMENTS[quality]
+    if tolerance_mm is not None:
+        if not 0.001 <= tolerance_mm <= 5:
+            return "ERROR: tolerance_mm must be from 0.001 to 5 (got {!r})".format(tolerance_mm), ""
+        tol, angle = float(tolerance_mm), 15.0
+    return "", "TOL, ANGLE = {!r}, {!r}\n".format(tol, angle)
+
+
 @mcp.tool()
 def export_stl(filepath: str, body_index: int = 0, quality: str = "medium",
-               body_name: str = "", binary: bool = True) -> str:
-    """Export a body to STL for 3D printing. body_name picks the body by name
-    in any component - a solid or a mesh body - and is safer than body_index,
-    which shifts as bodies come and go. quality: low/medium/high (solids
-    only). binary=True writes binary STL (smaller). CONFIRMED only if the
-    export succeeded AND wrote the file."""
-    # Actual members on this build are MeshRefinementLow/Medium/High/Custom.
-    # The *QualityTriangleMeshRefinement names do NOT exist and raise
-    # AttributeError at every quality setting.
-    qmap = {"low": "MeshRefinementLow",
-            "medium": "MeshRefinementMedium",
-            "high": "MeshRefinementHigh"}
-    if quality not in qmap:
-        return "ERROR: quality must be 'low', 'medium' or 'high' (got {!r})".format(quality)
-    code = ("import os as _os\n_p = {!r}\n"
-            "_m0 = _os.stat(_p).st_mtime_ns if _os.path.exists(_p) else None\n"
-            "NAME = {!r}\nBI = {!r}\nREF = {!r}\nBINARY = {!r}\n").format(
-                filepath, body_name, body_index, qmap[quality], bool(binary)) + (
-        "design = _require_design()\n"
-        "if NAME:\n"
-        "    body, _all = None, []\n"
-        "    for _c in design.allComponents:\n"
-        "        for _b in list(_c.bRepBodies) + list(_c.meshBodies):\n"
-        "            _all.append(_b.name)\n"
-        "            if body is None and _b.name == NAME:\n"
-        "                body = _b\n"
-        "    if body is None:\n"
-        "        raise RuntimeError('no body named %r. Bodies: %s' % (NAME, ', '.join(sorted(set(_all)))))\n"
+               body_name: str = "", binary: bool = True,
+               tolerance_mm: float = None) -> str:
+    """Export ONE body to STL for 3D printing, visible or not, in its component's
+    own coordinates. body_name picks the body by name in any component - a solid
+    or a mesh body - and is safer than body_index, which shifts as bodies come
+    and go.
+
+    quality: low / medium / high keep the flat facets within 0.1 / 0.03 / 0.01 mm
+    of the true surface; tolerance_mm sets that distance yourself. A mesh body
+    keeps its own triangles. binary=True writes binary STL (smaller). CONFIRMED
+    only if this call wrote the file and every triangle is in it; warns when the
+    body is not watertight. 3MF (export_3mf) also carries units and names."""
+    bad, settings = _mesh_settings(filepath, ".stl", quality, tolerance_mm)
+    if bad:
+        return bad
+    code = "_p = {!r}\nNAME = {!r}\nBI = {!r}\nBINARY = {!r}\n".format(
+        filepath, body_name, body_index, bool(binary)) + settings + _MESH_EXPORT_HEAD + (
+        "body = _body_called(NAME) if NAME else design.rootComponent.bRepBodies.item(BI)\n"
+        "if body is None:\n"
+        "    raise RuntimeError('the root component has no body %d' % BI)\n"
+        "pts, tri = _facets(body)\n"
+        "_tell(body, tri)\n"
+        "def _normal(f):\n"
+        "    (ax, ay, az), (bx, by, bz), (cx, cy, cz) = [pts[i] for i in f]\n"
+        "    ux, uy, uz, vx, vy, vz = bx - ax, by - ay, bz - az, cx - ax, cy - ay, cz - az\n"
+        "    n = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)\n"
+        "    s = (n[0] ** 2 + n[1] ** 2 + n[2] ** 2) ** 0.5 or 1.0\n"
+        "    return (n[0] / s, n[1] / s, n[2] / s)\n"
+        "if BINARY:\n"
+        "    pack = _struct.Struct('<12fH').pack\n"
+        "    with open(_p, 'wb') as f:\n"
+        "        f.write(b'fusion-mcp'.ljust(80, b' ') + _struct.pack('<I', len(tri)))\n"
+        "        f.write(b''.join(pack(*_normal(q), *pts[q[0]], *pts[q[1]], *pts[q[2]], 0)\n"
+        "                         for q in tri))\n"
         "else:\n"
-        "    body = design.rootComponent.bRepBodies.item(BI)\n"
-        "_is_mesh = adsk.fusion.MeshBody.cast(body) is not None\n"
-        "em = design.exportManager\n"
-        "opts = em.createSTLExportOptions(body, _p)\n"
-        "if not _is_mesh:\n"
-        "    try:\n"
-        "        opts.meshRefinement = getattr(adsk.fusion.MeshRefinementSettings, REF)\n"
-        "    except AttributeError:\n"
-        "        _avail = [a for a in dir(adsk.fusion.MeshRefinementSettings) if 'Refinement' in a]\n"
-        "        print('WARN: %s missing; available: %s' % (REF, _avail))\n"
-        "opts.isBinaryFormat = BINARY\n"
-        "opts.sendToPrintUtility = False   # never pop up the print utility\n"
-        "print('exporting %s body %r' % ('mesh' if _is_mesh else 'solid', body.name))\n"
-        "_ok = em.execute(opts)\n"
+        "    with open(_p, 'w') as f:\n"
+        "        f.write('solid mesh\\n')\n"
+        "        for q in tri:\n"
+        "            f.write('facet normal %g %g %g\\nouter loop\\n' % _normal(q))\n"
+        "            f.write(''.join('vertex %.6f %.6f %.6f\\n' % pts[i] for i in q))\n"
+        "            f.write('endloop\\nendfacet\\n')\n"
+        "        f.write('endsolid mesh\\n')\n"
+        "_ok = _finish(len(tri))\n"
     ) + _export_verify("STL")
+    return _send(code)
+
+
+@mcp.tool()
+def export_3mf(filepath: str, body_name: str = "", quality: str = "high",
+               tolerance_mm: float = None) -> str:
+    """Export to 3MF for a slicer. Unlike STL it carries the units and the body
+    names, and the file is much smaller. body_name exports one body from any
+    component - solid or mesh, visible or not, in its component's own coordinates.
+    Without it every VISIBLE body of the design goes into the file, each as an
+    object of its own, where it stands in the design.
+
+    quality: low / medium / high keep the flat facets within 0.1 / 0.03 / 0.01 mm
+    of the true surface; tolerance_mm sets that distance yourself. A mesh body
+    keeps its own triangles. CONFIRMED only if this call wrote the file and every
+    triangle is in it; warns when a body is not watertight."""
+    bad, settings = _mesh_settings(filepath, ".3mf", quality, tolerance_mm)
+    if bad:
+        return bad
+    code = "_p = {!r}\nNAME = {!r}\n".format(filepath, body_name) + settings + _MESH_EXPORT_HEAD + (
+        "from xml.sax.saxutils import quoteattr as _quoted\n"
+        "def _visible():\n"
+        "    # (body, placement in the design or None for the root component)\n"
+        "    root = design.rootComponent\n"
+        "    out = [(b, None) for b in list(root.bRepBodies) + list(root.meshBodies) if b.isVisible]\n"
+        "    for occ in root.allOccurrences:\n"
+        "        if occ.isVisible:\n"
+        "            for b in list(occ.component.bRepBodies) + list(occ.component.meshBodies):\n"
+        "                if b.createForAssemblyContext(occ).isVisible:\n"
+        "                    out.append((b, occ.transform2.asArray()))\n"
+        "    return out\n"
+        "def _placed(pts, m):\n"
+        "    # m: 4x4, row by row, its shift in cm\n"
+        "    return [tuple(m[r] * x + m[r + 1] * y + m[r + 2] * z + m[r + 3] * 10.0\n"
+        "                  for r in (0, 4, 8)) for x, y, z in pts]\n"
+        "every = [(_body_called(NAME), None)] if NAME else _visible()\n"
+        "if not every:\n"
+        "    raise RuntimeError('no body of the design is visible - nothing to export')\n"
+        "parts, items, total = [], [], 0\n"
+        "for i, (body, m) in enumerate(every, 1):\n"
+        "    pts, tri = _facets(body)\n"
+        "    _tell(body, tri)\n"
+        "    if not tri:\n"
+        "        continue\n"
+        "    total += len(tri)\n"
+        "    parts += ['<object id=\"%d\" type=\"model\" name=%s><mesh><vertices>\\n' % (i, _quoted(body.name)),\n"
+        "              ''.join('<vertex x=\"%.6f\" y=\"%.6f\" z=\"%.6f\"/>\\n' % q\n"
+        "                      for q in (_placed(pts, m) if m else pts)),\n"
+        "              '</vertices><triangles>\\n',\n"
+        "              ''.join('<triangle v1=\"%d\" v2=\"%d\" v3=\"%d\"/>\\n' % f for f in tri),\n"
+        "              '</triangles></mesh></object>\\n']\n"
+        "    items.append('<item objectid=\"%d\"/>' % i)\n"
+        "_xml = '<?xml version=\"1.0\" encoding=\"UTF-8\"?>\\n'\n"
+        "_ms = 'http://schemas.microsoft.com/3dmanufacturing/'\n"
+        "_ox = 'http://schemas.openxmlformats.org/package/2006/'\n"
+        "with _zipfile.ZipFile(_p, 'w', _zipfile.ZIP_DEFLATED) as z:\n"
+        "    z.writestr('[Content_Types].xml', _xml + '<Types xmlns=\"%scontent-types\"><Default '\n"
+        "               'Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.'\n"
+        "               'relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/'\n"
+        "               'vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>' % _ox)\n"
+        "    z.writestr('_rels/.rels', _xml + '<Relationships xmlns=\"%srelationships\"><Relationship '\n"
+        "               'Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"%s2013/01/3dmodel\"/>'\n"
+        "               '</Relationships>' % (_ox, _ms))\n"
+        "    z.writestr('3D/3dmodel.model', ''.join(\n"
+        "        [_xml, '<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"%score/2015/02\">'\n"
+        "         '<resources>\\n' % _ms] + parts + ['</resources><build>'] + items\n"
+        "        + ['</build></model>']).encode('utf-8'))\n"
+        "if not NAME:\n"
+        "    print('%d object(s), %d triangles' % (len(items), total))\n"
+        "_ok = _finish(total)\n"
+    ) + _export_verify("3MF")
     return _send(code)
 
 
@@ -3502,7 +3684,9 @@ _ASM_HINTS = {
         "the radius exceeds the available face width. Step the radius down.",
     "ASM_BL_UNFIN_SHEET":
         "the blend left an unfinished sheet - the surrounding faces cannot heal. "
-        "Try tangent chaining, or fillet a shorter sub-chain.",
+        "Try tangent chaining, or fillet a shorter sub-chain. Where two tubes "
+        "fork, the crotch is usually too tight: let the branch leave at 50-60 "
+        "degrees (fusion_help('organic')).",
     "ALL_TOOL_BODY_REFERENCE_LOST":
         "a body handle went stale (typical after BaseFeature.finishEdit). "
         "Take the finished body from baseFeature.bodies.item(0) - not by name: the "
@@ -3533,6 +3717,10 @@ _ASM_HINTS = {
         "the result would self-intersect. For a SWEEP this is usually the PATH, "
         "not the profile: the path's minimum curvature radius is smaller than "
         "the tube radius. Check with sweep_tube_check(), which reports curvature.",
+    "ASM_DR_ANGLE_OR":
+        "the taper is too steep for the profile. On a SWEEP it also appears when the "
+        "path is a spline through points in a straight line: use a line instead "
+        "(tapered_tube does).",
     "FILLET_NO_EDGE_FOUND":
         "the edge selection resolved to nothing - typically stale tempIds after "
         "an operation split faces. Re-query with list_edges / select_edges.",
@@ -4206,6 +4394,769 @@ def respline(points_json: str, sketch_index: int = -1, curve_index: int = 0,
     return _send(code, compact=False)
 
 
+# ==========================================================================
+# ORGANIC SHAPES
+# ==========================================================================
+# Generated-code head shared by the tools below. They build several features
+# (sketches, planes, a sweep) for one result, so a failure half way has to take
+# back everything made since _mark - and nothing else.
+_ORGANIC_HEAD = (
+    "import math\n"
+    "design = _require_design()\n"
+    "if design.designType != adsk.fusion.DesignTypes.ParametricDesignType:\n"
+    "    raise RuntimeError('this tool needs a design with a timeline: turn on '\n"
+    "                       'Capture Design History first')\n"
+    "host = find_component(CN)   # raises on a miss; never falls back to root\n"
+    "_pt = adsk.core.Point3D.create\n"
+    "_real = adsk.core.ValueInput.createByReal\n"
+    "_newbody = adsk.fusion.FeatureOperations.NewBodyFeatureOperation\n"
+    "_mark = design.timeline.markerPosition\n"
+    "def _undo(to):\n"
+    "    # newest first; only what this call added\n"
+    "    for i in range(design.timeline.markerPosition - 1, to - 1, -1):\n"
+    "        try:\n"
+    "            design.timeline.item(i).entity.deleteMe()\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "    return design.timeline.markerPosition - to\n"
+    "def _why(e):\n"
+    "    return ' '.join(str(e).split())[:200]\n"
+    "def _gave_up(what, e):\n"
+    "    left = _undo(_mark)\n"
+    "    print('ERROR: %s: %s' % (what, _why(e)))\n"
+    "    print('Nothing was kept.' if left <= 0 else\n"
+    "          '*** WARNING: %d timeline item(s) of the attempt could not be removed ***' % left)\n"
+)
+
+
+def _finite(v) -> float:
+    """A number from JSON. True, NaN and Infinity all pass float(), and end up
+    as geometry Fusion rejects with a message about something else."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or abs(v) > 1e5:
+        raise ValueError("{!r} is not a usable number of mm".format(v))
+    return float(v)
+
+
+def _vec(v, n: int, what: str) -> tuple:
+    if not isinstance(v, (list, tuple)) or len(v) != n:
+        raise ValueError("{} must be {} numbers, got {!r}".format(what, n, v))
+    return tuple(_finite(a) for a in v)
+
+
+def _straight(pts) -> bool:
+    """Do the points lie on one straight line, in order? Fusion can refuse to
+    taper a spline fitted through such points (ASM_DR_ANGLE_OR), so those paths
+    are drawn as a line."""
+    a, b = pts[0], pts[-1]
+    d = [q - p for p, q in zip(a, b)]
+    n = sum(c * c for c in d) ** 0.5
+    if n < 1e-6:
+        return False
+    last = -1e-9
+    for p in pts:
+        w = [q - o for o, q in zip(a, p)]
+        along = sum(x * y for x, y in zip(w, d)) / n
+        off = max(sum(x * x for x in w) - along * along, 0.0) ** 0.5
+        if off > 1e-3 or along < last:
+            return False
+        last = along
+    return True
+
+
+@mcp.tool()
+def tapered_tube(points_json: str, start_radius_mm: float, end_radius_mm: float = None,
+                 name: str = "Tube", seam_dir: str = "", component_name: str = "") -> str:
+    """Sweep a round tube along a smooth 3D curve, tapering evenly from
+    start_radius_mm to end_radius_mm (omit for no taper) - branches, limbs,
+    handles, horns, hooks. Makes ONE new body called `name`; join it to others
+    with join_smooth, which also rounds the joints.
+
+    points_json: the centre line, a JSON list of [x,y,z] points in mm (two or
+    more, start first). The curve passes smoothly through them; points in a
+    straight line give a straight tube.
+    seam_dir: optional "x,y,z" direction. The tube's seam starts on that side.
+    Point it AWAY from where another tube will join: a seam running through a
+    joint can stop that joint from being rounded.
+
+    Reports the measured end radii and the tightest bend. On failure nothing is
+    left behind."""
+    import json as _json
+    try:
+        pts = _json.loads(points_json)
+        if not isinstance(pts, list) or len(pts) < 2:
+            raise ValueError("need two or more points")
+        pts = [_vec(p, 3, "a point") for p in pts]
+    except Exception as e:
+        return "ERROR: points_json must be a JSON list of [x,y,z] points in mm: {}".format(e)
+    for i, (p, q) in enumerate(zip(pts, pts[1:])):
+        if sum((a - b) ** 2 for a, b in zip(p, q)) ** 0.5 < 0.01:
+            return "ERROR: points {} and {} are the same point {}".format(i, i + 1, list(p))
+    r0 = start_radius_mm
+    r1 = r0 if end_radius_mm is None else end_radius_mm
+    if not (0.05 <= r0 <= 1e4 and 0.05 <= r1 <= 1e4):
+        return ("ERROR: start_radius_mm and end_radius_mm must be at least 0.05 "
+                "(got {!r} and {!r})".format(start_radius_mm, end_radius_mm))
+    seam = None
+    if seam_dir.strip():
+        try:
+            seam = _vec([float(c) for c in seam_dir.strip(" []()").split(",")], 3, "seam_dir")
+            if not any(seam):
+                raise ValueError("it has no length")
+        except Exception as e:
+            return "ERROR: seam_dir must be a direction such as '0,0,1': {}".format(e)
+    code = (
+        "CN = {!r}\nPTS = {!r}\nR0, R1 = {!r}, {!r}\nNAME = {!r}\nSEAM = {!r}\nLINE = {!r}\n"
+    ).format(component_name, pts, float(r0), float(r1), name.strip() or "Tube", seam,
+             _straight(pts)) + _ORGANIC_HEAD + (
+        "def _build():\n"
+        "    sk = host.sketches.add(host.xYConstructionPlane)\n"
+        "    sk.name = 'Path_' + NAME\n"
+        "    at = [sk.modelToSketchSpace(_pt(*[v / 10.0 for v in p])) for p in PTS]\n"
+        "    if LINE:\n"
+        "        cur = sk.sketchCurves.sketchLines.addByTwoPoints(at[0], at[-1])\n"
+        "    else:\n"
+        "        col = adsk.core.ObjectCollection.create()\n"
+        "        for p in at:\n"
+        "            col.add(p)\n"
+        "        cur = sk.sketchCurves.sketchFittedSplines.add(col)\n"
+        "    if cur is None:\n"
+        "        raise RuntimeError('Fusion could not draw a curve through those points')\n"
+        "    pin = host.constructionPlanes.createInput()\n"
+        "    pin.setByDistanceOnPath(cur, _real(0))\n"
+        "    pl = host.constructionPlanes.add(pin)\n"
+        "    pl.name = 'Start_' + NAME\n"
+        "    ps = host.sketches.add(pl)\n"
+        "    ps.name = 'Profile_' + NAME\n"
+        "    start = [v / 10.0 for v in PTS[0]]\n"
+        "    c0 = ps.modelToSketchSpace(_pt(*start))\n"
+        "    c0.z = 0\n"
+        "    r = R0 / 10.0\n"
+        "    if SEAM:\n"
+        "        # two half circles: the sweep's seam follows the first one's start\n"
+        "        e = ps.modelToSketchSpace(_pt(*[a + b for a, b in zip(start, SEAM)]))\n"
+        "        dx, dy = e.x - c0.x, e.y - c0.y\n"
+        "        n = math.hypot(dx, dy)\n"
+        "        if n < 0.05 * math.sqrt(sum(b * b for b in SEAM)):\n"
+        "            raise RuntimeError('seam_dir points along the tube; give a direction '\n"
+        "                               'square to it')\n"
+        "        dx, dy = dx / n * r, dy / n * r\n"
+        "        arcs = ps.sketchCurves.sketchArcs\n"
+        "        arcs.addByCenterStartSweep(c0, _pt(c0.x + dx, c0.y + dy, 0), math.pi)\n"
+        "        arcs.addByCenterStartSweep(c0, _pt(c0.x - dx, c0.y - dy, 0), math.pi)\n"
+        "    else:\n"
+        "        ps.sketchCurves.sketchCircles.addByCenterRadius(c0, r)\n"
+        "    sin = host.features.sweepFeatures.createInput(\n"
+        "        ps.profiles.item(0), host.features.createPath(cur, False), _newbody)\n"
+        "    sin.orientation = adsk.fusion.SweepOrientationTypes.PerpendicularOrientationType\n"
+        "    taper = math.atan((R1 - R0) / 10.0 / cur.length)\n"
+        "    if R1 != R0:\n"
+        "        sin.taperAngle = _real(taper)\n"
+        "    return sk, pl, ps, cur, taper, sin\n"
+        "def _bend(cur):\n"
+        "    # (bend radius / tube radius there, bend radius mm, tube radius mm, point)\n"
+        "    worst = None\n"
+        "    if LINE:\n"
+        "        return None\n"
+        "    try:\n"
+        "        ev = cur.worldGeometry.evaluator\n"
+        "        _ok, a, b = ev.getParameterExtents()\n"
+        "        for k in range(121):\n"
+        "            t = a + (b - a) * k / 120.0\n"
+        "            _ok, _d, curv = ev.getCurvature(t)\n"
+        "            if not _ok or abs(curv) < 1e-9:\n"
+        "                continue\n"
+        "            gone = ev.getLengthAtParameter(a, t)[1] if k else 0.0\n"
+        "            here = R0 + (R1 - R0) * gone / cur.length\n"
+        "            bend = 10.0 / abs(curv)\n"
+        "            if worst is None or bend / here < worst[0]:\n"
+        "                p = ev.getPointAtParameter(t)[1]\n"
+        "                worst = (bend / here, bend, here, (p.x * 10, p.y * 10, p.z * 10))\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    return worst\n"
+        "tube = None\n"
+        "cur = None\n"
+        "try:\n"
+        "    sk, pl, ps, cur, taper, sin = _build()\n"
+        "    tube = host.features.sweepFeatures.add(sin)\n"
+        "    if tube is None or tube.bodies.count != 1:\n"
+        "        raise RuntimeError('the sweep did not give one body')\n"
+        "except Exception as _e:\n"
+        "    tight = _bend(cur) if cur else None\n"
+        "    _gave_up('could not sweep the tube', _e)\n"
+        "    if tight and tight[0] < 1.05:\n"
+        "        print('Cause: the curve bends too tightly. Near (%.1f, %.1f, %.1f) its bend radius is '\n"
+        "              '%.2f mm, but the tube there has a radius of %.2f mm. Spread the points out, '\n"
+        "              'or make the tube thinner.' % (tight[3] + (tight[1], tight[2])))\n"
+        "if tube:\n"
+        "    if R1 != R0:\n"
+        "        # Fusion rounds the angle to the digits shown in the user's preferences\n"
+        "        # (0.1 deg) when the sweep is CREATED, whatever form it is given in: a\n"
+        "        # 10 to 5 mm tube ended at 5.06. Set afterwards as text it stays exact.\n"
+        "        try:\n"
+        "            tube.taperAngle.expression = '%.8f deg' % math.degrees(taper)\n"
+        "            if tube.healthState != 0:\n"
+        "                raise RuntimeError(tube.errorOrWarningMessage)\n"
+        "        except Exception:\n"
+        "            tube.taperAngle.value = taper     # rounded, but it builds\n"
+        "    tube.name = NAME\n"
+        "    body = tube.bodies.item(0)\n"
+        "    body.name = NAME\n"
+        "    sk.isVisible = ps.isVisible = pl.isLightBulbOn = False\n"
+        "    def _end(p):\n"
+        "        q = _pt(*[v / 10.0 for v in p])\n"
+        "        flat = [f for f in body.faces if adsk.core.Plane.cast(f.geometry)]\n"
+        "        f = min(flat, key=lambda f: f.centroid.distanceTo(q))\n"
+        "        return math.sqrt(f.area * 100.0 / math.pi)\n"
+        "    try:\n"
+        "        ends = (_end(PTS[0]), _end(PTS[-1]))\n"
+        "    except Exception:\n"
+        "        ends = None\n"
+        "    print('tube %r: %.2f mm long, %.1f mm^3' % (body.name, cur.length * 10.0,\n"
+        "                                               volume_of(body) * 1000.0))\n"
+        "    if ends is None:\n"
+        "        print('*** WARNING: the end radii could not be measured ***')\n"
+        "    elif max(abs(ends[0] - R0), abs(ends[1] - R1)) > 0.01:\n"
+        "        print('*** WARNING: end radii are %.3f and %.3f mm, asked for %.3f and %.3f ***'\n"
+        "              % (ends + (R0, R1)))\n"
+        "    else:\n"
+        "        print('end radii measured: %.3f and %.3f mm' % ends)\n"
+        "    tight = _bend(cur)\n"
+        "    if tight:\n"
+        "        print('tightest bend: radius %.1f mm where the tube radius is %.2f mm, near '\n"
+        "              '(%.1f, %.1f, %.1f)' % (tight[1:3] + tight[3]))\n"
+        "    if tube.healthState != 0 or not body.isSolid:\n"
+        "        print('*** WARNING: Fusion marks this sweep unhealthy: %s ***'\n"
+        "              % _why(tube.errorOrWarningMessage))\n"
+    )
+    return _send(code, compact=False)
+
+
+_LOFT_AXES = {          # axis: (height index, width index, depth index, base plane)
+    "x": (0, 1, 2, "yZConstructionPlane"),
+    "y": (1, 0, 2, "xZConstructionPlane"),
+    "z": (2, 0, 1, "xYConstructionPlane"),
+}
+
+
+def _loft_outline(sec: dict) -> tuple:
+    """One section spec -> (kind, points in mm around its centre, corner mm,
+    twist): twist = (which sections it can twist with, most degrees per step), or
+    None for a circle and a tip.
+
+    Measured with two-section lofts, whose volume is exactly (2 + cos twist) / 3 of
+    the untwisted one. Corners hold up to about 3/4 of half their spacing; long or
+    much rounded ones less, so loft_sections follows them on the finished body. Smooth outlines are not turned but BLENDED:
+    flutes keep about 90% of their depth halfway at a quarter of their repeat, 78%
+    at a third, and beyond half of it they turn the other way."""
+    import math as _m
+    shape = sec["shape"]
+    known = {"circle": {"r"}, "ellipse": {"w", "h"}, "rect": {"w", "h", "corner"},
+             "fluted": {"r", "flutes", "depth"}, "smooth": {"points"},
+             "polygon": {"points", "corner"}, "point": {"round"}}
+    if shape not in known:
+        raise ValueError("unknown shape {!r}; use one of {}".format(shape, ", ".join(sorted(known))))
+    extra = set(sec) - known[shape] - {"shape", "at", "rot"}
+    if extra:               # a typo would otherwise be ignored without a word
+        raise ValueError("{} does not take {}; it takes {}".format(
+            shape, ", ".join(sorted(map(repr, extra))), ", ".join(sorted(known[shape]))))
+
+    def size(key, default=None, least=0.01):
+        v = _finite(sec[key] if default is None else sec.get(key, default))
+        if v < least:
+            raise ValueError("{} must be at least {}".format(key, least))
+        return v
+    t = _m.radians(_finite(sec.get("rot", 0)))
+
+    def turned(ps):
+        return [(x * _m.cos(t) - y * _m.sin(t), x * _m.sin(t) + y * _m.cos(t)) for x, y in ps]
+    if shape == "point":
+        return "point", [], 0.0, None
+    if shape == "circle":
+        return "circle", [(size("r"), 0.0)], 0.0, None
+    if shape == "ellipse":
+        w, h = size("w"), size("h")
+        if abs(w - h) < 1e-6:
+            return "circle", [(w / 2, 0.0)], 0.0, None
+        return "ellipse", turned([(w / 2, 0), (0, h / 2)]), 0.0, ("ellipse", 45.0)
+    if shape == "rect":
+        w, h, c = size("w"), size("h"), size("corner", 0.0, 0.0)
+        if c >= min(w, h) / 2 - 1e-6:
+            raise ValueError("corner must be less than half the shorter side")
+        return ("polygon", turned([(-w / 2, -h / 2), (w / 2, -h / 2), (w / 2, h / 2), (-w / 2, h / 2)]),
+                c, ("4 corners", 135.0 / 4))
+    if shape == "fluted":
+        r, depth, n = size("r"), size("depth"), sec["flutes"]
+        if isinstance(n, bool) or not isinstance(n, int) or not 3 <= n <= 60:
+            raise ValueError("flutes must be a whole number from 3 to 60")
+        if depth >= r:
+            raise ValueError("depth must be less than r")
+        m = n * 8
+        ring = [(r - depth / 2 + depth / 2 * _m.cos(2 * _m.pi * n * j / m), 2 * _m.pi * j / m)
+                for j in range(m)]
+        return "smooth", turned([(q * _m.cos(a), q * _m.sin(a)) for q, a in ring]), 0.0, (
+            "{} flutes".format(n), 90.0 / n)
+    ps = sec["points"]
+    if not isinstance(ps, list) or not 3 <= len(ps) <= 400:
+        raise ValueError("points must be a list of 3 to 400 [a,b] pairs")
+    ps = [_vec(p, 2, "an outline point") for p in ps]
+    if ps[0] == ps[-1]:
+        ps = ps[:-1]        # closed by the tool; a doubled point breaks the curve
+    if len(ps) < 3 or any(p == q for p, q in zip(ps, ps[1:] + ps[:1])):
+        raise ValueError("points must be 3 or more different points, none repeated in a row")
+    if shape == "smooth":
+        return shape, turned(ps), 0.0, ("smooth outline", 30.0)
+    return shape, turned(ps), size("corner", 0.0, 0.0), ("{} corners".format(len(ps)), 135.0 / len(ps))
+
+
+@mcp.tool()
+def loft_sections(sections_json: str, name: str = "Loft", axis: str = "z",
+                  component_name: str = "") -> str:
+    """Loft ONE smooth solid through cross-sections stacked along an axis -
+    vases, pots, bottles, handles, bodies that change shape as they rise. Hollow
+    it with shell_body; join it to other bodies with join_smooth.
+
+    sections_json: a JSON list of 2 or more sections IN ORDER along the axis:
+      {"at":[x,y,z], "shape":..., "rot":degrees}
+    at is the section's centre in mm (centres may wander sideways). Shapes:
+      circle {"r"}    ellipse {"w","h"}    rect {"w","h","corner"}
+      fluted {"r","flutes","depth"}: wavy outline, r at the crests
+      smooth {"points":[[a,b],...]}: closed curve through points around "at"
+      polygon {"points","corner"}: straight sides
+      point {"round":true}: a rounded or (false) pointed tip; first or last only
+    w/a run along X and h/b along Y (axis x: Y and Z; axis y: X and Z).
+    Example: '[{"at":[0,0,0],"shape":"circle","r":25},
+               {"at":[0,0,40],"shape":"fluted","r":35,"flutes":8,"depth":4,"rot":20}]'
+
+    rot twists the shape, between neighbouring sections of the same shape. The most
+    per step: fluted 90/flutes degrees, ellipse 45, rect 33, polygon 135/corners,
+    smooth 30. A bigger step is refused, because Fusion would flatten the pattern
+    or twist it backwards; add sections in between instead."""
+    import json as _json
+    ax = axis.strip().lower()
+    if ax not in _LOFT_AXES:
+        return "ERROR: axis must be 'x', 'y' or 'z' (got {!r})".format(axis)
+    up, wide, deep, base = _LOFT_AXES[ax]
+    try:
+        raw = _json.loads(sections_json)
+        if not isinstance(raw, list) or not 2 <= len(raw) <= 60:
+            raise ValueError("need 2 to 60 sections")
+    except Exception as e:
+        return "ERROR: sections_json must be a JSON list of sections: {}".format(e)
+    secs, turns = [], []
+    for i, sec in enumerate(raw):
+        try:
+            if not isinstance(sec, dict):
+                raise ValueError("it is not an object")
+            at = _vec(sec["at"], 3, "at")
+            kind, ps, corner, twist = _loft_outline(sec)
+            if kind == "point" and i not in (0, len(raw) - 1):
+                raise ValueError("a point can only be the first or last section")
+            world = []
+            for a, b in ps:
+                p = list(at)
+                p[wide] += a
+                p[deep] += b
+                world.append(tuple(p))
+        except KeyError as e:
+            return "ERROR: section {} needs {}".format(i, e)
+        except Exception as e:
+            return "ERROR: section {}: {}".format(i, e)
+        secs.append((kind, at, world, corner, bool(sec.get("round", True))))
+        turns.append((twist, _finite(sec.get("rot", 0))))
+    if sum(s[0] != "point" for s in secs) < 1:
+        return "ERROR: at least one section must be an outline, not a point"
+    steps = [b[1][up] - a[1][up] for a, b in zip(secs, secs[1:])]
+    if min(map(abs, steps)) < 0.01 or (min(steps) < 0 < max(steps)):
+        # Fusion lofts them all the same, folded back or cut short, and calls
+        # the result healthy (seen live)
+        return ("ERROR: sections must be in order along {}, each at a different height "
+                "(got {})".format(ax, ", ".join("%g" % s[1][up] for s in secs)))
+    twists = []     # i: the corners of sections i and i + 1 are turned
+    for i, ((ta, ra), (tb, rb)) in enumerate(zip(turns, turns[1:])):
+        step = abs(rb - ra)
+        if ta is None or ta != tb or step < 1e-6:
+            continue
+        if step > ta[1] + 1e-6:
+            return ("ERROR: sections {} and {} are turned {:g} degrees apart, too far for this "
+                    "shape ({}): Fusion would flatten it between them or twist it backwards. "
+                    "The most per step is {:.4g} degrees, so put {} more section(s) in "
+                    "between.".format(i, i + 1, step, ta[0], ta[1], int(-(-(step - 1e-6) // ta[1])) - 1))
+        if "corners" in ta[0]:
+            twists.append(i)
+    code = (
+        "CN = {!r}\nSECS = {!r}\nNAME = {!r}\nUP = {!r}\nTWISTS = {!r}\n"
+    ).format(component_name, secs, name.strip() or "Loft", up, twists) + _ORGANIC_HEAD + (
+        "_base = host.{}\n".format(base) +
+        "def _section(i, kind, at, ps, corner):\n"
+        "    pin = host.constructionPlanes.createInput()\n"
+        "    pin.setByOffset(_base, _real(at[UP] / 10.0))\n"
+        "    pl = host.constructionPlanes.add(pin)\n"
+        "    pl.name = 'Plane_%s_%d' % (NAME, i)\n"
+        "    pl.isLightBulbOn = False\n"
+        "    sk = host.sketches.add(pl)\n"
+        "    sk.name = 'Section_%s_%d' % (NAME, i)\n"
+        "    def flat(p):\n"
+        "        q = sk.modelToSketchSpace(_pt(*[v / 10.0 for v in p]))\n"
+        "        if abs(q.z) > 1e-6:\n"
+        "            raise RuntimeError('section %d is not on its plane' % i)\n"
+        "        q.z = 0\n"
+        "        return q\n"
+        "    c, q = flat(at), [flat(p) for p in ps]\n"
+        "    cs = sk.sketchCurves\n"
+        "    if kind == 'point':\n"
+        "        return sk, sk.sketchPoints.add(c)\n"
+        "    if kind == 'circle':\n"
+        "        cs.sketchCircles.addByCenterRadius(c, c.distanceTo(q[0]))\n"
+        "    elif kind == 'ellipse':\n"
+        "        cs.sketchEllipses.add(c, q[0], q[1])\n"
+        "    elif kind == 'smooth':\n"
+        "        col = adsk.core.ObjectCollection.create()\n"
+        "        for p in q:\n"
+        "            col.add(p)\n"
+        "        cs.sketchFittedSplines.add(col).isClosed = True\n"
+        "    else:\n"
+        "        # drawing without a recalculation per line takes a quarter of the time\n"
+        "        sk.isComputeDeferred = True\n"
+        "        ln = [cs.sketchLines.addByTwoPoints(q[0], q[1])]\n"
+        "        for p in q[2:]:\n"
+        "            ln.append(cs.sketchLines.addByTwoPoints(ln[-1].endSketchPoint, p))\n"
+        "        ln.append(cs.sketchLines.addByTwoPoints(ln[-1].endSketchPoint, ln[0].startSketchPoint))\n"
+        "        ends = [l.startSketchPoint for l in ln]\n"
+        "        if corner:\n"
+        "            arcs = [cs.sketchArcs.addFillet(a, a.endSketchPoint.geometry, b,\n"
+        "                                            b.startSketchPoint.geometry, corner / 10.0)\n"
+        "                    for a, b in zip(ln, ln[1:] + ln[:1])]\n"
+        "            ends = [p for c in arcs for p in (c.startSketchPoint, c.endSketchPoint)]\n"
+        "        sk.isComputeDeferred = False\n"
+        "        marks[i] = [sk.sketchToModelSpace(p.geometry) for p in ends]\n"
+        "    if sk.profiles.count != 1:\n"
+        "        raise RuntimeError('section %d encloses %d areas instead of 1 - does its outline '\n"
+        "                           'cross itself?' % (i, sk.profiles.count))\n"
+        "    return sk, sk.profiles.item(0)\n"
+        "def _slipped(body):\n"
+        "    # Follow the side edges of the finished body. Each one has to reach, at the\n"
+        "    # next section, the corner it left; Fusion matches some to a neighbour and\n"
+        "    # calls the squashed result healthy. Returns the first section it happens at.\n"
+        "    sides, seen = [], {}\n"
+        "    for e in body.edges:\n"
+        "        ev = e.evaluator\n"
+        "        za, zb = [p.asArray()[UP] for p in ev.getEndPoints()[1:]]\n"
+        "        if abs(zb - za) > 1e-4:\n"
+        "            ta, tb = ev.getParameterExtents()[1:]\n"
+        "            sides.append((ev, za, zb, ta, tb) if za < zb else (ev, zb, za, tb, ta))\n"
+        "    def corners(i):\n"
+        "        if i not in seen:\n"
+        "            h, seen[i] = SECS[i][1][UP] / 10.0, {}\n"
+        "            for n, (ev, za, zb, a, b) in enumerate(sides):\n"
+        "                if not za - 1e-4 <= h <= zb + 1e-4:\n"
+        "                    continue\n"
+        "                for _ in range(40):\n"
+        "                    m = (a + b) / 2\n"
+        "                    p = ev.getPointAtParameter(m)[1]\n"
+        "                    if p.asArray()[UP] < h:\n"
+        "                        a = m\n"
+        "                    else:\n"
+        "                        b = m\n"
+        "                d, k = min((p.distanceTo(q), k) for k, q in enumerate(marks[i]))\n"
+        "                seen[i][n] = k if d < 0.005 else None\n"
+        "        return seen[i]\n"
+        "    for i in TWISTS:\n"
+        "        a, b = corners(i), corners(i + 1)\n"
+        "        if (set(a.values()) != set(range(len(marks[i])))\n"
+        "                or any(b.get(n) != k for n, k in a.items())):\n"
+        "            return i\n"
+        "    return None\n"
+        "loft = None\n"
+        "sks, marks = [], {}\n"
+        "try:\n"
+        "    lin = host.features.loftFeatures.createInput(_newbody)\n"
+        "    for i, (kind, at, ps, corner, rounded) in enumerate(SECS):\n"
+        "        sk, ent = _section(i, kind, at, ps, corner)\n"
+        "        sks.append(sk)\n"
+        "        sec = lin.loftSections.add(ent)\n"
+        "        if kind == 'point' and rounded:\n"
+        "            sec.setPointTangentEndCondition(_real(1.0))\n"
+        "    lin.isSolid = True\n"
+        "    if TWISTS:\n"
+        "        # merged, rounded corners become one curve and are matched wrongly:\n"
+        "        # a 40 x 20 rectangle came out misshapen from 22 degrees of twist on\n"
+        "        lin.isTangentEdgesMerged = False\n"
+        "    loft = host.features.loftFeatures.add(lin)\n"
+        "    if loft is None or loft.bodies.count != 1:\n"
+        "        raise RuntimeError('the loft did not give one body')\n"
+        "    slip = _slipped(loft.bodies.item(0)) if TWISTS else None\n"
+        "    if slip is not None:\n"
+        "        raise RuntimeError('Fusion matched the corners of sections %d and %d wrongly, which '\n"
+        "                           'squashes the shape. Twist less there: put another section '\n"
+        "                           'half way between them' % (slip, slip + 1))\n"
+        "except Exception as _e:\n"
+        "    _gave_up('could not build the loft', _e)\n"
+        "if loft:\n"
+        "    loft.name = NAME\n"
+        "    body = loft.bodies.item(0)\n"
+        "    body.name = NAME\n"
+        "    for sk in sks:\n"
+        "        sk.isVisible = False\n"
+        "    lo, hi = body.boundingBox.minPoint, body.boundingBox.maxPoint\n"
+        "    box = [(a * 10.0, b * 10.0) for a, b in ((lo.x, hi.x), (lo.y, hi.y), (lo.z, hi.z))]\n"
+        "    print('loft %r through %d sections: %.1f mm^3, %.2f x %.2f x %.2f mm'\n"
+        "          % ((body.name, len(SECS), volume_of(body) * 1000.0)\n"
+        "             + tuple(b - a for a, b in box)))\n"
+        "    print('  x %.2f..%.2f  y %.2f..%.2f  z %.2f..%.2f'\n"
+        "          % tuple(v for ab in box for v in ab))\n"
+        "    want = sorted((SECS[0][1][UP], SECS[-1][1][UP]))\n"
+        "    if abs(box[UP][0] - want[0]) > 0.05 or abs(box[UP][1] - want[1]) > 0.05:\n"
+        "        print('*** WARNING: the loft runs from %.2f to %.2f mm along the axis, but the '\n"
+        "              'sections from %.2f to %.2f - look at it before going on ***'\n"
+        "              % (box[UP] + tuple(want)))\n"
+        "    if loft.healthState != 0 or not body.isSolid:\n"
+        "        print('*** WARNING: Fusion marks this loft unhealthy: %s ***'\n"
+        "              % _why(loft.errorOrWarningMessage))\n"
+    )
+    return _send(code, compact=False)
+
+
+@mcp.tool()
+def join_smooth(target_body: str, tool_bodies: str, radius_mm: float,
+                min_radius_mm: float = 1.0, component_name: str = "") -> str:
+    """Join bodies into target_body and round every joint between them, so
+    branches flow into each other instead of meeting at a hard crease. Finds the
+    joints itself - no edge picking. Bodies are named, tool_bodies
+    comma-separated, all in the same component and overlapping or touching.
+
+    Each joint gets its own fillet, starting at radius_mm and stepping down to
+    min_radius_mm until one fits; the radius each joint took is reported. A joint
+    that takes none stays a plain join, with the reason. radius_mm=0 only joins.
+
+    To give joints different sizes, call it more than once: first the branches to
+    each other (say 5 mm), then the result to its base plate (say 10 mm). For
+    joints that take a good radius, let a branch leave its parent at 50-60
+    degrees, at most 0.78 of the parent's radius, its seam facing away from the
+    joint (tapered_tube seam_dir)."""
+    target = target_body.strip()
+    tools = [t.strip() for t in tool_bodies.split(",") if t.strip()]
+    if not target or not tools:
+        return "ERROR: name the target_body and at least one of tool_bodies"
+    if target in tools or len(set(tools)) != len(tools):
+        return "ERROR: each body can be named only once"
+    if not 0 <= radius_mm <= 1000 or not 0 < min_radius_mm <= 1000:
+        return "ERROR: radius_mm must be from 0 to 1000, and min_radius_mm more than 0"
+    radii, r = [], float(radius_mm)
+    floor = min(float(min_radius_mm), r)
+    while r > floor * 1.001:
+        radii.append(round(r, 3))
+        r *= 0.75
+    if floor > 0:
+        radii.append(round(floor, 3))
+    if len(radii) > 25:
+        return "ERROR: min_radius_mm is too small for that radius_mm; it would try {} sizes".format(len(radii))
+    code = (
+        "CN = {!r}\nTARGET = {!r}\nTOOLS = {!r}\nRADII = {!r}     # mm, largest first\n"
+    ).format(component_name, target, tools, radii) + _ORGANIC_HEAD + (
+        "def _named(n):\n"
+        "    hit = [b for b in host.bRepBodies if b.name == n]\n"
+        "    if len(hit) != 1:\n"
+        "        raise RuntimeError('%s solid body is named %r in %s. Bodies: %s' % (\n"
+        "            'no' if not hit else 'more than one', n, host.name,\n"
+        "            ', '.join(sorted(b.name for b in host.bRepBodies))))\n"
+        "    return hit[0]\n"
+        "parts = [(n, _named(n)) for n in [TARGET] + TOOLS]\n"
+        "# Copies from before the join: they tell afterwards which body each face\n"
+        "# came from, and so which edges are joints.\n"
+        "_temp = adsk.fusion.TemporaryBRepManager.get()\n"
+        "was = [(n, _temp.copy(b)) for n, b in parts]\n"
+        "_room = [(c.boundingBox.minPoint.asArray(), c.boundingBox.maxPoint.asArray())\n"
+        "         for _n, c in was]\n"
+        "_on = adsk.fusion.PointContainment.PointOnPointContainment\n"
+        "n_before = host.bRepBodies.count\n"
+        "v_parts = sum(volume_of(b) for _n, b in parts)\n"
+        "joined = False\n"
+        "try:\n"
+        "    col = adsk.core.ObjectCollection.create()\n"
+        "    for _n, b in parts[1:]:\n"
+        "        col.add(b)\n"
+        "    cin = host.features.combineFeatures.createInput(parts[0][1], col)\n"
+        "    cin.operation = adsk.fusion.FeatureOperations.JoinFeatureOperation\n"
+        "    comb = host.features.combineFeatures.add(cin)\n"
+        "    comb.name = 'Join_' + TARGET\n"
+        "    apart = host.bRepBodies.count - (n_before - len(TOOLS))\n"
+        "    if apart:\n"
+        "        # Fusion calls this healthy and keeps the pieces as separate bodies\n"
+        "        raise RuntimeError('the bodies do not all touch: joining them would leave %d '\n"
+        "                           'separate pieces' % (apart + 1))\n"
+        "    joined = True\n"
+        "except Exception as _e:\n"
+        "    _gave_up('could not join', _e)\n"
+        "def _origin(face):\n"
+        "    p = face.pointOnFace\n"
+        "    a = p.asArray()\n"
+        "    # the box first: asking a curved body costs milliseconds, and there can be\n"
+        "    # a dozen bodies and a hundred faces\n"
+        "    return frozenset(n for (n, c), (lo, hi) in zip(was, _room)\n"
+        "                     if all(l - 1e-4 <= v <= h + 1e-4 for v, l, h in zip(a, lo, hi))\n"
+        "                     and c.pointContainment(p) == _on)\n"
+        "def _joint_edges():\n"
+        "    # edges between faces of two DIFFERENT original bodies: [(edge, pair)]\n"
+        "    b = _named(TARGET)\n"
+        "    src = dict((f.tempId, _origin(f)) for f in b.faces)\n"
+        "    out = []\n"
+        "    for e in b.edges:\n"
+        "        if e.faces.count != 2 or e.length < 1e-5:\n"
+        "            continue\n"
+        "        s, t = [src[f.tempId] for f in e.faces]\n"
+        "        if s and t and not (s & t):\n"
+        "            out.append((e, ' + '.join(sorted(['/'.join(sorted(s)), '/'.join(sorted(t))]))))\n"
+        "    return out\n"
+        "def _chains(edges):\n"
+        "    # edges that share an end belong to one joint\n"
+        "    out = []\n"
+        "    for e, pair in edges:\n"
+        "        ends = set(v.tempId for v in (e.startVertex, e.endVertex) if v)\n"
+        "        hit = [g for g in out if g[1] & ends]\n"
+        "        new = ([(e, pair)], ends)\n"
+        "        for g in hit:\n"
+        "            new = (g[0] + new[0], g[1] | new[1])\n"
+        "            out.remove(g)\n"
+        "        out.append(new)\n"
+        "    return [g[0] for g in out]\n"
+        "def _label(g):\n"
+        "    return ', '.join(sorted(set(pair for _e, pair in g)))\n"
+        "def _middle(e):\n"
+        "    ev = e.evaluator\n"
+        "    _ok, a, b = ev.getParameterExtents()\n"
+        "    return ev.getPointAtParameter((a + b) / 2.0)[1]\n"
+        "def _spot(g):\n"
+        "    ms, w = [(_middle(e), e.length) for e, _p in g], sum(e.length for e, _p in g)\n"
+        "    return tuple(sum(getattr(p, k) * l for p, l in ms) / w * 10.0 for k in 'xyz')\n"
+        "failed = []     # (label, spot, why) of joints no radius fitted\n"
+        "def _is_failed(g):\n"
+        "    lab, s = _label(g), _spot(g)\n"
+        "    return any(lab == f[0] and math.dist(s, f[1]) < 0.5 for f in failed)\n"
+        "def _todo():\n"
+        "    out = []\n"
+        "    for g in _chains(_joint_edges()):\n"
+        "        pairs = sorted(set(p for _e, p in g))\n"
+        "        if _is_failed(g) and len(pairs) > 1:\n"
+        "            # three bodies meeting: what fails as one may work pair by pair\n"
+        "            for p in pairs:\n"
+        "                out += _chains([x for x in g if x[1] == p])\n"
+        "        else:\n"
+        "            out.append(g)\n"
+        "    return [g for g in out if not _is_failed(g)]\n"
+        "def _has_flat(g):\n"
+        "    # sorts joints between curved faces first: they have the least room. By\n"
+        "    # length, since a tube's end cap often clips a corner of the joint.\n"
+        "    flat = sum(e.length for e, _p in g\n"
+        "               if any(adsk.core.Plane.cast(f.geometry) for f in e.faces))\n"
+        "    return flat > 0.5 * sum(e.length for e, _p in g)\n"
+        "def _tightest(g):\n"
+        "    worst = 180.0\n"
+        "    for e, _p in g:\n"
+        "        ev = e.evaluator\n"
+        "        _ok, a, b = ev.getParameterExtents()\n"
+        "        for k in range(9):\n"
+        "            p = ev.getPointAtParameter(a + (b - a) * (k + 0.5) / 9.0)[1]\n"
+        "            n = [f.evaluator.getNormalAtPoint(p)[1] for f in e.faces]\n"
+        "            d = n[0].x * n[1].x + n[0].y * n[1].y + n[0].z * n[1].z\n"
+        "            worst = min(worst, 180.0 - math.degrees(math.acos(max(-1.0, min(1.0, d)))))\n"
+        "    return worst\n"
+        "def _still(token):\n"
+        "    try:\n"
+        "        return any(x.isValid for x in design.findEntityByToken(token))\n"
+        "    except Exception:\n"
+        "        return False\n"
+        "def _round(g, r):\n"
+        "    # -> (volume added mm^3, areas of faces it swallowed); raises if it cannot\n"
+        "    v0 = volume_of(_named(TARGET))\n"
+        "    small = [(f.entityToken, f.area * 100.0) for f in _named(TARGET).faces\n"
+        "             if f.area * 100.0 < 4.0 * r * r and _origin(f)]\n"
+        "    col = adsk.core.ObjectCollection.create()\n"
+        "    for e, _p in g:\n"
+        "        col.add(e)\n"
+        "    fin = host.features.filletFeatures.createInput()\n"
+        "    fin.isRollingBallCorner = True\n"
+        "    fin.addConstantRadiusEdgeSet(col, _real(r / 10.0), True)\n"
+        "    f = host.features.filletFeatures.add(fin)\n"
+        "    b = _named(TARGET)\n"
+        "    if f.healthState != 0 or not b.isValid or not b.isSolid:\n"
+        "        raise RuntimeError(f.errorOrWarningMessage or 'the body came out broken')\n"
+        "    if host.bRepBodies.count != n_before - len(TOOLS):\n"
+        "        raise RuntimeError('it split the body')\n"
+        "    f.name = 'Round_%s_%d' % (TARGET, len(done) + 1)\n"
+        "    return (volume_of(b) - v0) * 1000.0, [a for t, a in small if not _still(t)]\n"
+        "done = []\n"
+        "n_joints = 0\n"
+        "if joined:\n"
+        "    print('joined %s into %r' % (', '.join(TOOLS), TARGET))\n"
+        "    todo = _todo() if RADII else []\n"
+        "    n_joints = len(todo)\n"
+        "    for _turn in range(4 * n_joints + 8):\n"
+        "        if not todo:\n"
+        "            break\n"
+        "        todo.sort(key=_has_flat)\n"
+        "        g = todo[0]\n"
+        "        lab, spot, edges = _label(g), _spot(g), len(g)\n"
+        "        short = min(e.length for e, _p in g) * 10.0\n"
+        "        try:\n"
+        "            gap = _tightest(g)\n"
+        "        except Exception:\n"
+        "            gap = None\n"
+        "        err, spare, took = None, None, None\n"
+        "        for r in RADII + [None]:\n"
+        "            last = r is None        # nothing fitted cleanly: the best of the rest\n"
+        "            if last:\n"
+        "                if spare is None:\n"
+        "                    break\n"
+        "                r = spare\n"
+        "            here = design.timeline.markerPosition\n"
+        "            try:\n"
+        "                # every try changes the ids, so find this joint again\n"
+        "                g = min((x for x in _todo() if _label(x) == lab),\n"
+        "                        key=lambda x: math.dist(_spot(x), spot))\n"
+        "                added, eaten = _round(g, r)\n"
+        "                if eaten and not last:\n"
+        "                    spare = spare or r\n"
+        "                    raise RuntimeError('it swallowed a small face')\n"
+        "                took = (r, added, eaten)\n"
+        "                break\n"
+        "            except Exception as _e:\n"
+        "                # the code is what explain_fillet_error looks up\n"
+        "                code = [w for w in _why(_e).split() if w.startswith('ASM_')]\n"
+        "                err = code[0] if code else _why(_e)\n"
+        "                _undo(here)\n"
+        "        if took:\n"
+        "            done.append(took[0])\n"
+        "            print('%s: %.4g mm fillet near (%.1f, %.1f, %.1f), %+.1f mm^3%s%s' % (\n"
+        "                (lab, took[0]) + spot + (took[1],\n"
+        "                '' if took[0] == RADII[0] else ' - %.4g did not fit' % RADII[0],\n"
+        "                '; it absorbed a face of %.3g mm^2' % max(took[2]) if took[2] else '')))\n"
+        "        else:\n"
+        "            failed.append((lab, spot))\n"
+        "            if ',' not in lab:      # several pairs are tried one by one next\n"
+        "                print('*** %s: NOT ROUNDED near (%.1f, %.1f, %.1f), nothing down to %.4g mm '\n"
+        "                      'fits. Last reason: %s ***' % ((lab,) + spot + (RADII[-1], err)))\n"
+        "                if gap is not None and gap < 50:\n"
+        "                    print('  The gap between the two is only %.0f degrees at its tightest. If the '\n"
+        "                          'tube only just touches, start it a few mm INSIDE the other body; '\n"
+        "                          'otherwise let it leave at a steeper angle, 50-60 degrees.' % gap)\n"
+        "                if edges > 1 and short < 3:\n"
+        "                    print('  The joint is cut into %d edges, the shortest %.2f mm: a tube seam '\n"
+        "                          'or another face runs through it. Turn the seam away with '\n"
+        "                          'tapered_tube(seam_dir=...).' % (edges, short))\n"
+        "        todo = _todo()\n"
+        "    b = _named(TARGET)\n"
+        "    if RADII and not n_joints:\n"
+        "        print('*** WARNING: no edge between the bodies was found to round ***')\n"
+        "    elif RADII:\n"
+        "        print('rounded %d joint(s), %d left as they are' % (len(done), len(todo) + len(\n"
+        "            [f for f in failed if ',' not in f[0]])))\n"
+        "    print('%r: %.1f mm^3 (parts before: %.1f), %d faces, solid %s' % (\n"
+        "        b.name, volume_of(b) * 1000.0, v_parts * 1000.0, b.faces.count, b.isSolid))\n"
+    )
+    return _send(code, compact=False)
+
+
 @mcp.tool()
 def run_batch(operations_json: str, stop_on_error: bool = True) -> str:
     """Execute SEVERAL tool operations in ONE round trip and ONE Fusion job.
@@ -4336,9 +5287,10 @@ def run_batch(operations_json: str, stop_on_error: bool = True) -> str:
 @mcp.tool()
 def fusion_help(topic: str = "topics") -> str:
     """On-demand reference, so the detail does not sit in every tool schema on
-    every request. Topics: 'helpers', 'planes', 'traps', 'workflow', 'topics'."""
+    every request. Topics: 'helpers', 'planes', 'organic', 'traps', 'workflow',
+    'topics'."""
     T = {
-"topics": "Topics: helpers | planes | traps | workflow",
+"topics": "Topics: helpers | planes | organic | traps | workflow",
 "helpers": """Injected into run_fusion_code / run_fusion_code_safe (no import):
 UNITS      mm(x) cm(x) to_mm(x) to_mm2(a) to_mm3(v)
 POINTS     P_xy(x,y) P_xz(x,z) P_yz(y,z)   <- world mm in, sketch point out
@@ -4361,7 +5313,37 @@ The YZ row is sketch X -> world -Z, NOT world Y. A wrong mapping produces a body
 with a correct bounding box and correct profile area, so it stays invisible for
 several operations. On an offset/tangent plane call verify_plane_mapping(sketch)
 or sketch_axis_map() - local axes rarely match world.""",
+"organic": """Organic shapes, from tools that check themselves:
+1. tapered_tube per branch, each its own named body. loft_sections for vases,
+   handles and bodies that change shape. Batch them with run_batch.
+2. join_smooth(trunk, "limb1,limb2,...", 5) joins the branches and rounds every
+   fork; then join_smooth(plate, trunk, 10) for the landing. Joints between tubes
+   take 3-6 mm, landings on a flat face 8-12 mm.
+3. shell_body to hollow; export_3mf or export_stl(tolerance_mm=0.02) to print.
+What decides whether a fork can be rounded:
+- the branch leaves its parent at 50-60 degrees; at 15-35 little or nothing fits
+- its start radius is at most 0.78 of the parent's radius there
+- it starts ON the parent's centre line, and a landing starts a few mm INSIDE the
+  plate: a tube that only just touches leaves a gap no fillet can fill
+- no tube seam runs through the joint (tapered_tube seam_dir)
+- it does not run closer than ~9 mm under a face it lands on
+Tubes: the centre line may bend no tighter than the tube's own radius.
+Lofts: sections in order; twist in steps of at most a quarter of the pattern's
+repeat (8 flutes repeat every 45 degrees: 11.25), or flutes fade between sections.
+Overlapping struts look best evenly tapered; bulges along them read as lumps.""",
 "traps": """API traps on this build:
+- A sweep's taperAngle is rounded to the digits of the user's angle preference
+  (0.1 deg) when the sweep is created, in any form, and when .value is set. Set
+  sweep.taperAngle.expression afterwards to get the exact angle.
+- ExportManager.execute() returns True without exporting: a mesh body gives no
+  file, a hidden solid none or an empty 3MF. STL ignores meshRefinement and
+  surfaceDeviation, and a visible mesh body joins the file of a single solid.
+  Use export_stl / export_3mf, or body.meshManager.createMeshCalculator(), whose
+  maxNormalDeviation is in DEGREES.
+- A Join of bodies that do not touch is healthy and leaves them apart: count the
+  bodies. A loft through sections out of order is healthy and cut short.
+- A tapered sweep along a spline through points in a straight line can fail with
+  ASM_DR_ANGLE_OR. Use a line.
 - TimelineObject has no deleteMe; use tl.item(i).entity.deleteMe().
 - bRepBodies.add(temp, baseFeature) returns a body that is only good until
   finishEdit; after it, take baseFeature.bodies.item(0). Not by name: the
