@@ -39,6 +39,8 @@ STATE & DIAGNOSIS
   at_a_mm / at_b_mm to scan through a specific feature.
 - list_faces()/list_edges() return stable tempIds. list_edges also reports each
   edge's adjacent SURFACE-TYPE PAIR.
+- In raw code read volumes with volume_of(body), not body.volume: same figure, but
+  body.volume takes SECONDS per read on lofted or shelled spline bodies.
 - body.volume/boundingBox can be STALE after sketch edits even after
   computeAll(). Identical volume does NOT prove an edit failed - call
   refresh_geometry(), then confirm with cross_section or point sampling.
@@ -70,6 +72,10 @@ SWEEPS
 - Before sweeping call sweep_tube_check(path_sketch_index, tube_radius_mm).
   ASM_SELF_INTER blames the profile/taper, but on a circular profile the PATH is
   the cause: minimum path curvature radius below the tube radius self-intersects.
+- It also lists sharp corners. Fusion mitres those into a hard elbow (it does not
+  round them): fillet the path first if the user wants a smooth tube.
+- To reshape a spline use respline(): it edits the curve in place, so features
+  built on it survive. Do not delete and redraw the curve.
 - Always report path.count (path_report(path)). A mis-chained path silently
   produces a short sweep. Sketch entity properties return FRESH wrappers, so
   `is` comparison is ALWAYS False - compare .geometry coordinates.

@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PORT = 8765
 # Kept in lockstep with SERVER_VERSION in fusion_mcp_server.py - ping_fusion
 # compares them, and tests/test_versions.py fails the build on any drift.
-LISTENER_VERSION = '1.10.1'
+LISTENER_VERSION = '1.10.2'
 PROTOCOL = 3   # bump when the wire schema changes (3: token auth, budget flag)
 CUSTOM_EVENT_ID = 'MCPListenerExec'
 DEFAULT_BUDGET_S = 600.0   # soft budget; job is FLAGGED budget_exceeded past this
@@ -72,7 +72,7 @@ ui = app.userInterface
 # Job store
 # ---------------------------------------------------------------------------
 # Each job: {id, status, code, stdout(list), traceback, started, finished,
-#            budget_s, elapsed_ms}
+#            budget_s, elapsed_ms, done (Event, set when the job ends)}
 # status in: queued | running | ok | error; budget_exceeded is a separate flag
 _jobs = {}
 _job_lock = threading.Lock()
@@ -266,6 +266,19 @@ def assert_scale(max_mm=2000.0):
     return True
 
 def volume_of(body):
+    """Volume in cm^3, or 0.0 if it cannot be read. Use this, not body.volume:
+    that measures the exact surfaces again on EVERY read - 3.1 s for a single
+    shelled, fluted loft - and most tools read every body before and after an
+    edit. The low-accuracy property gives the same figure at once (compared
+    live, down to a 1.6 mm^3 hole). It is 0 for a TemporaryBRepManager body,
+    which is not in the design yet, so those still read body.volume."""
+    try:
+        v = body.getPhysicalProperties(
+            adsk.fusion.CalculationAccuracy.LowCalculationAccuracy).volume
+        if v > 0:
+            return v
+    except Exception:
+        pass
     try:
         return body.volume
     except Exception:
@@ -316,7 +329,7 @@ def capture_state(target_body=None):
     tv = None
     try:
         if target_body is not None and target_body.isValid:
-            tv = target_body.volume
+            tv = volume_of(target_body)
     except Exception:
         tv = None
     return {'total': total_volume(), 'count': body_count(), 'target': tv,
@@ -346,7 +359,7 @@ def report_volume_delta(before, label='op', target_body=None):
     if b_target is not None and target_body is not None:
         try:
             if target_body.isValid:
-                d_target = target_body.volume - b_target
+                d_target = volume_of(target_body) - b_target
                 print('[%s] target body %r delta: %+.4f cm^3'
                       % (label, tname, d_target))
         except Exception:
@@ -572,7 +585,7 @@ def commit_tool_body(tool_body_temp, target_body, keep_tool=False):
     it is ~zero). This is the safe way to land temp-BRep work in the timeline."""
     d = _active_design()
     root = d.rootComponent
-    before = target_body.volume if target_body.isValid else 0.0
+    before = volume_of(target_body)
     bf = root.features.baseFeatures.add()
     bf.startEdit()
     root.bRepBodies.add(tool_body_temp, bf)
@@ -598,7 +611,7 @@ def commit_tool_body(tool_body_temp, target_body, keep_tool=False):
     except Exception:
         bf.deleteMe()     # do not leave the tool behind as a stray solid
         raise
-    after = target_body.volume if target_body.isValid else 0.0
+    after = volume_of(target_body)
     delta = after - before
     print('[commit_tool_body] volume delta: %+.4f cm^3' % delta)
     if abs(delta) < 1e-9:
@@ -715,6 +728,13 @@ def _cheap_state_snapshot():
         return {'error': 'state snapshot failed', 'trace': traceback.format_exc()}
 
 
+def _signal_done(job):
+    """Wake the request waiting for this job, if there is one."""
+    ev = job.get('done')
+    if ev is not None:
+        ev.set()
+
+
 def _execute_job(job):
     """Runs ON Fusion's main thread. Executes one job, streaming stdout."""
     job_lines = []
@@ -760,6 +780,7 @@ def _execute_job(job):
         _busy[0] = False
         _current_job[0] = None
         _main_thread_alive[0] = time.time()
+        _signal_done(job)       # result complete: wake the waiting request
         with _job_lock:
             _refresh_pending[0] = False
         if job.get('internal'):
@@ -821,6 +842,7 @@ class ExecHandler(adsk.core.CustomEventHandler):
                         job['status'] = 'error'
                         job['traceback'] = traceback.format_exc()
                         job['finished'] = time.time()
+                        _signal_done(job)
             except Exception:
                 pass
 
@@ -1178,32 +1200,28 @@ class RequestHandler(BaseHTTPRequestHandler):
             jid = str(_counter[0])
             job = {'id': jid, 'status': 'queued', 'code': code,
                    'stdout': [], 'traceback': '', 'started': None,
-                   'finished': None, 'budget_s': budget, 'elapsed_ms': None}
+                   'finished': None, 'budget_s': budget, 'elapsed_ms': None,
+                   'done': threading.Event()}
             _jobs[jid] = job
         if not _fire(jid):
             with _job_lock:
                 job['status'] = 'error'
                 job['traceback'] = 'could not fire custom event'
                 job['finished'] = time.time()
+            _signal_done(job)
         return job
 
     def _wait_and_respond(self, job, wait_s, others=None):
-        deadline = time.time() + wait_s
-        while time.time() < deadline:
-            with _job_lock:
-                st = job['status']
-            if st in ('ok', 'error'):
-                env = _envelope(job)
-                env['other_clients'] = others or []
-                self._respond(200, env)
-                return
-            time.sleep(0.1)
-        # still running at wait deadline: return partial envelope, status running
+        # _signal_done wakes this the moment the job ends. It used to look every
+        # 0.1 s, so even a 3 ms job took over 100 ms to answer.
+        job['done'].wait(min(max(0.0, wait_s), threading.TIMEOUT_MAX))
         env = _envelope(job)
         env['other_clients'] = others or []
-        env['output'] = ('STILL RUNNING after %.0fs (job %s). Partial stdout '
-                         'above. Poll GET /job/%s for completion.'
-                         % (wait_s, job['id'], job['id'])) + '\n' + env['stdout']
+        if env['status'] not in ('ok', 'error'):
+            # still running at the deadline: return the partial envelope
+            env['output'] = ('STILL RUNNING after %.0fs (job %s). Partial stdout '
+                             'above. Poll GET /job/%s for completion.'
+                             % (wait_s, job['id'], job['id'])) + '\n' + env['stdout']
         self._respond(200, env)
 
     def _respond(self, status, obj):

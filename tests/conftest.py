@@ -51,3 +51,11 @@ def captured(srv, monkeypatch):
     monkeypatch.setattr(srv, "_send", fake_send)
     monkeypatch.setattr(srv, "_send_async", lambda code: (sent.append(code), "QUEUED")[1])
     return sent
+
+
+def volume_of(body):
+    """The listener's own helper, as it is injected into every job."""
+    import MCPListener
+    ns = {"adsk": sys.modules["adsk"], "app": None}
+    exec(compile(MCPListener._HELPER_SOURCE, "<helpers>", "exec"), ns)
+    return ns["volume_of"](body)

@@ -53,8 +53,8 @@ def test_no_other_clients_no_warning(srv):
 def test_failed_jobs_are_never_compacted(srv):
     """Terse mode hid three lines of a FAILED job whose stdout happened to
     carry no trouble marker."""
-    saved = srv._terse[0], srv._compact_next[0]
-    srv._terse[0] = srv._compact_next[0] = True
+    saved = srv._terse[0]
+    srv._terse[0] = True
     try:
         detail = "outer edges r=3.0\n  dV = -2505.8 mm^3 faces 14\n  contact r=1.0"
         failed = srv._fmt_envelope(envelope(status="error", stdout=detail,
@@ -62,8 +62,10 @@ def test_failed_jobs_are_never_compacted(srv):
         assert "dV = -2505.8" in failed and "hidden" not in failed
         clean = srv._fmt_envelope(envelope(status="ok", stdout=detail))
         assert "hidden" in clean          # clean successes are still compacted
+        report = srv._fmt_envelope(envelope(status="ok", stdout=detail), compact=False)
+        assert "dV = -2505.8" in report and "hidden" not in report
     finally:
-        srv._terse[0], srv._compact_next[0] = saved
+        srv._terse[0] = saved
 
 
 def test_old_listener_is_reported_as_a_protocol_mismatch(srv):
@@ -134,13 +136,8 @@ def test_a_refused_call_says_why(srv, monkeypatch):
         assert "QUEUED" not in out and "started job" not in out
 
 
-def test_job_status_detail_does_not_depend_on_the_previous_call(srv, monkeypatch):
+def test_job_status_always_shows_the_detail(srv, monkeypatch):
     monkeypatch.setattr(srv.requests, "get", lambda *a, **k: Resp(
         200, envelope(stdout="CLEARING DOCUMENT: Hook\n  bodies=2 sketches=1")))
-    saved = srv._terse[0], srv._compact_next[0]
-    try:
-        for previous in (True, False):
-            srv._terse[0], srv._compact_next[0] = True, previous
-            assert "bodies=2 sketches=1" in srv.job_status("5")
-    finally:
-        srv._terse[0], srv._compact_next[0] = saved
+    monkeypatch.setattr(srv, "_terse", [True])
+    assert "bodies=2 sketches=1" in srv.job_status("5")

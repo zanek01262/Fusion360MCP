@@ -18,12 +18,16 @@ unit (centimeters) by dividing by 10. When writing raw code via
 run_fusion_code / run_fusion_code_safe, remember the API is in CM.
 """
 
+import functools
 import inspect
 import os
 import re
 import tempfile
 import textwrap
+import threading
 import uuid
+import anyio                      # comes with mcp, which is built on it
+import anyio.to_thread
 import requests
 from mcp.server.fastmcp import FastMCP, Image
 
@@ -34,9 +38,7 @@ LISTENER_URL = "http://127.0.0.1:8765"
 # socket timeout.
 SYNC_WAIT_S = 100.0
 HTTP_TIMEOUT_S = 115.0
-_last_job_id = [None]   # most recent job, so a timeout can name it
 _terse = [True]         # compact output on clean success; full detail on trouble
-_compact_next = [True]  # per-call: report tools opt OUT (their body IS the detail)
 
 _TROUBLE = ("***", "WARNING", "ERROR", "FAILED", "UNCONFIRMED", "MISMATCH",
             "REFUSED", "Traceback", "NOT CREATED", "no-op", "STALE")
@@ -48,7 +50,7 @@ def _compact(text: str) -> str:
     Every marker in _TROUBLE disables compaction for the whole payload, so any
     failure is reported in full. On a clean run this removes the explanatory
     second/third lines that a correct result does not need."""
-    if not _terse[0] or not text or not _compact_next[0]:
+    if not _terse[0] or not text:
         return text
     if any(m in text for m in _TROUBLE):
         return text
@@ -65,7 +67,7 @@ def _compact(text: str) -> str:
 # The one version number. MCPListener.LISTENER_VERSION must match (the
 # listener lives in a separate folder, so it cannot import this);
 # tests/test_versions.py fails the build if any copy drifts.
-SERVER_VERSION = "1.10.1"
+SERVER_VERSION = "1.10.2"
 EXPECTED_PROTOCOL = 3
 
 # Auth token the listener writes at startup (see MCPListener.py). Read fresh on
@@ -138,15 +140,53 @@ def _check_protocol(data: dict) -> str:
         return MISMATCH_MSG
     return ""
 
-mcp = FastMCP("fusion360")
+# Tools that run nothing in Fusion. They answer at once, even while another
+# call is waiting for a long job - which is when they are needed most.
+STATUS_TOOLS = {"ping_fusion", "heartbeat", "get_state", "job_status",
+                "fusion_help", "explain_fillet_error"}
+
+
+class _FusionMCP(FastMCP):
+    """FastMCP that runs each tool in a worker thread.
+
+    FastMCP itself calls a plain `def` tool straight on its event loop, so one
+    long Fusion job held up every other call: a ping sent during a 4 s job was
+    answered after it (measured), although the add-in replies in 10 ms.
+
+    Everything outside STATUS_TOOLS still runs strictly one at a time, in the
+    order it arrived (anyio.Lock is first come, first served): two calls sent
+    together, such as create_box and drill_hole, must not reach Fusion swapped."""
+
+    def __init__(self, *args, **kwargs):
+        self._in_order = anyio.Lock()
+        super().__init__(*args, **kwargs)
+
+    def tool(self, *args, **kwargs):
+        register = super().tool(*args, **kwargs)
+
+        def decorate(fn):
+            @functools.wraps(fn)          # keeps the signature the schema is made from
+            async def in_thread(*a, **kw):
+                call = functools.partial(fn, *a, **kw)
+                if fn.__name__ in STATUS_TOOLS:
+                    return await anyio.to_thread.run_sync(call)
+                async with self._in_order:
+                    return await anyio.to_thread.run_sync(call)
+            register(in_thread)
+            return fn                     # run_batch and the tests call the plain function
+        return decorate
+
+
+mcp = _FusionMCP("fusion360")
 
 
 # --------------------------------------------------------------------------
 # transport
 # --------------------------------------------------------------------------
-def _fmt_envelope(data: dict) -> str:
+def _fmt_envelope(data: dict, compact: bool = True) -> str:
     """Format the listener's structured envelope into a readable string that
-    always tells the agent status, elapsed time, stdout, and any traceback."""
+    always tells the agent status, elapsed time, stdout, and any traceback.
+    compact=False keeps every line: for report tools, whose body IS the detail."""
     pm = _check_protocol(data)
     if pm:
         return pm
@@ -170,7 +210,7 @@ def _fmt_envelope(data: dict) -> str:
     if out:
         # Compaction is for CLEAN successes only: it used to drop lines from a
         # failed job whose stdout happened to carry no trouble marker.
-        clean = status == "ok" and not tb
+        clean = compact and status == "ok" and not tb
         parts.append((_compact(out) if clean else out).rstrip())
     if tb:
         parts.append("TRACEBACK:\n" + tb.rstrip())
@@ -192,11 +232,10 @@ def _fmt_envelope(data: dict) -> str:
     return "\n".join(parts)
 
 
-import threading as _threading
-
-_batch_mode = [False]
-_batch_buf = []
-_batch_lock = _threading.RLock()   # a concurrent call must not be swallowed
+# While run_batch collects, _batch.buf is the list that receives the generated
+# code. Per THREAD: tools run in worker threads, and a call made meanwhile on
+# another one must still reach Fusion, not be swallowed into the batch.
+_batch = threading.local()
 
 # ONLY these may be batched. Allowlist, not denylist: a tool omitted here simply
 # cannot be batched, whereas a tool missing from a denylist would EXECUTE FOR
@@ -224,15 +263,12 @@ def _send(code: str, compact: bool = True) -> str:
     """Run code via the listener's sync path (bounded wait). Returns a structured
     envelope string. If the job outlives SYNC_WAIT_S it stays pollable via
     job_status(); we still return immediately with partial output + a job id."""
-    _compact_next[0] = compact
-    if _batch_mode[0]:
+    buf = getattr(_batch, "buf", None)
+    if buf is not None:
         # Batch capture: collect this tool's generated code instead of sending
         # it, so N operations become ONE main-thread job / ONE round trip.
-        _batch_buf.append(code)
+        buf.append(code)
         return "BATCHED"
-    # If this request times out, the NEW job's id never arrives. Clear the old
-    # one so the timeout message cannot point job_status at the previous job.
-    _last_job_id[0] = None
     try:
         r = requests.post(LISTENER_URL + "/exec_sync",
                           json={"code": code, "wait_s": SYNC_WAIT_S},
@@ -240,10 +276,7 @@ def _send(code: str, compact: bool = True) -> str:
         refused = _refused(r)
         if refused:
             return refused
-        data = r.json()
-        if data.get("job_id"):
-            _last_job_id[0] = data["job_id"]
-        return _fmt_envelope(data)
+        return _fmt_envelope(r.json(), compact)
     except requests.exceptions.ConnectionError:
         return ("CONNECTION ERROR: could not reach Fusion listener at "
                 + LISTENER_URL
@@ -251,18 +284,15 @@ def _send(code: str, compact: bool = True) -> str:
     except requests.exceptions.ReadTimeout:
         # The job is STILL RUNNING - it may even have completed (including a
         # save). Never present this as a failure, and never re-run the call.
-        jid = _last_job_id[0]
+        # Its id was in the response that did not arrive, so it cannot be named.
         return ("STATUS: RUNNING  (transport wait exceeded {}s)\n"
                 "The operation is STILL EXECUTING in Fusion and may already have "
                 "completed - do NOT re-issue this call (that stacks a second "
                 "job).\n"
-                "{}"
+                "Call heartbeat() for the current job id, then "
+                "job_status(<id>).\n"
                 "get_state() and heartbeat() stay responsive during a long op."
-                .format(HTTP_TIMEOUT_S,
-                        "Poll job_status('%s') for the result.\n" % jid
-                        if jid else
-                        "Call heartbeat() for the current job id, then "
-                        "job_status(<id>).\n"))
+                .format(HTTP_TIMEOUT_S))
     except Exception as e:
         return "CONNECTION ERROR: {}".format(e)
 
@@ -281,7 +311,7 @@ _LIST_TOOL = ({"structured_output": False}
 def _send_async(code: str) -> str:
     """Start code as an async job and return the job_id immediately. Used by
     tools that can outlive the wire (clear_document, big patterns)."""
-    if _batch_mode[0]:
+    if getattr(_batch, "buf", None) is not None:
         # Never execute during batch collection - that would fire a real (often
         # destructive) operation while the caller believes it is only being
         # queued for later.
@@ -607,10 +637,8 @@ def job_status(job_id: str) -> str:
             return refused
         if r.status_code == 404:
             return "ERROR: no such job_id {}".format(job_id)
-        # Whatever the PREVIOUS tool call asked for decided whether this
-        # output lost its detail lines. A polled job is always shown in full.
-        _compact_next[0] = False
-        return _fmt_envelope(r.json())
+        # a polled job is always shown in full
+        return _fmt_envelope(r.json(), compact=False)
     except Exception as e:
         return "CONNECTION ERROR: {}".format(e)
 
@@ -620,7 +648,7 @@ def job_status(job_id: str) -> str:
 @mcp.tool()
 def run_fusion_code(code: str) -> str:
     """Execute arbitrary Python inside the running Fusion 360 session.
-    [server v1.10.1 - if this looks old, Claude Desktop is showing a CACHED tool
+    [server v1.10.2 - if this looks old, Claude Desktop is showing a CACHED tool
      schema; fully restart it.]
 
     `adsk`, `app`, `ui` are in scope, plus ~30 injected helpers. Fusion's API is
@@ -990,7 +1018,7 @@ def drill_hole(diameter_mm: float, x_mm: float, y_mm: float,
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "body = root.bRepBodies.item({bi})\n"
-        "_before = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
+        "_before = sum(volume_of(b) for b in root.bRepBodies)\n"
         + _TOP_DOWN_SKETCH +
         "ctr = adsk.core.Point3D.create({x}, {y}, 0)\n"
         "sk.sketchCurves.sketchCircles.addByCenterRadius(ctr, {R})\n"
@@ -1002,7 +1030,7 @@ def drill_hole(diameter_mm: float, x_mm: float, y_mm: float,
         "# enclosure together), and body_index was silently ignored.\n"
         "inp.participantBodies = [body]\n"
         "ext.add(inp)\n"
-        "_after = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
+        "_after = sum(volume_of(b) for b in root.bRepBodies)\n"
         "_delta = _after - _before\n"
         "print('hole cut at ({xm}, {ym}) mm, {dpm} mm deep from the top of %s (z=%.2f mm) | volume delta: %+.4f cm^3'\n"
         "      % (body.name, _top * 10, _delta))\n"
@@ -1045,12 +1073,12 @@ def fillet_edges(radius_mm: float, body_index: int = 0, which: str = "all") -> s
         "            _len_mm += _e.length * 10.0\n"
         "        except Exception:\n"
         "            pass\n"
-        "    _before = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
+        "    _before = sum(volume_of(b) for b in root.bRepBodies)\n"
         "    fil = root.features.filletFeatures\n"
         "    inp = fil.createInput()\n"
         "    inp.addConstantRadiusEdgeSet(edges, adsk.core.ValueInput.createByReal({R}), True)\n"
         "    fil.add(inp)\n"
-        "    _after = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
+        "    _after = sum(volume_of(b) for b in root.bRepBodies)\n"
         "    _delta = _after - _before\n"
         "    print('filleted ' + str(edges.count) + ' edges (which={w}, r={rmm}mm)')\n"
         "    # A fillet of radius r along a 90-degree edge of length L changes\n"
@@ -1081,7 +1109,7 @@ def shell_body(thickness_mm: float, body_index: int = 0, open_top: bool = True) 
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "body = root.bRepBodies.item({bi})\n"
-        "_before = body.volume if body.isValid else 0\n"
+        "_before = volume_of(body)\n"
         "shells = root.features.shellFeatures\n"
         "faces = adsk.core.ObjectCollection.create()\n"
         "if {ot}:\n"
@@ -1096,7 +1124,7 @@ def shell_body(thickness_mm: float, body_index: int = 0, open_top: bool = True) 
         "inp.insideThickness = adsk.core.ValueInput.createByReal({T})\n"
         "shells.add(inp)\n"
         "_body2 = root.bRepBodies.item({bi})\n"
-        "_after = _body2.volume if _body2.isValid else 0\n"
+        "_after = volume_of(_body2)\n"
         "_delta = _after - _before\n"
         "_sliv = 0\n"
         "for f in _body2.faces:\n"
@@ -1216,7 +1244,7 @@ def tapped_hole(thread_size: str, x_mm: float, y_mm: float, depth_mm: float,
         "root = design.rootComponent\n"
         "body = root.bRepBodies.item({bi})\n"
         "_ts = {ts!r}\n"
-        "_before = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
+        "_before = sum(volume_of(b) for b in root.bRepBodies)\n"
         + _TOP_DOWN_SKETCH +
         "ctr = adsk.core.Point3D.create({x}, {y}, 0)\n"
         "sk.sketchCurves.sketchCircles.addByCenterRadius(ctr, {R})\n"
@@ -1226,7 +1254,7 @@ def tapped_hole(thread_size: str, x_mm: float, y_mm: float, depth_mm: float,
         "inp.setDistanceExtent(False, adsk.core.ValueInput.createByReal(-{D}))\n"
         "inp.participantBodies = [body]   # only the chosen body\n"
         "hole = ext.add(inp)\n"
-        "_after = sum((b.volume if b.isValid else 0) for b in root.bRepBodies)\n"
+        "_after = sum(volume_of(b) for b in root.bRepBodies)\n"
         "_delta = _after - _before\n"
         "print('tap-drill hole (%s, dia {dmm}mm) cut at ({xm},{ym})mm, {dpm}mm deep from the top of %s (z=%.2fmm) | volume delta: %+.4f cm^3'\n"
         "      % (_ts, body.name, _top * 10, _delta))\n"
@@ -1383,7 +1411,7 @@ def hole_on_face(diameter_mm: float, u_mm: float, v_mm: float,
         "    # measured in the face's OWN component: the root's bodies do not\n"
         "    # change when a component's do, so every such hole read as a no-op\n"
         "    def _vol():\n"
-        "        return sum((b.volume if b.isValid else 0) for b in comp.bRepBodies)\n"
+        "        return sum(volume_of(b) for b in comp.bRepBodies)\n"
         "    _before = _vol()\n"
         "    # sketches.add(face) also projects the face's edges, making a second\n"
         "    # profile (the face around the hole) that item(0) could pick instead\n"
@@ -1464,7 +1492,7 @@ def get_model_state() -> str:
         "            pass\n"
         "    _sl = str(slivers) if _fcount <= 4000 else 'skipped(>4000 faces)'\n"
         "    lines.append('{}: valid={} vol={:.3f}cm^3 bbox={:.1f}x{:.1f}x{:.1f}mm faces={} edges={} slivers={}'.format(\n"
-        "        b.name, valid, b.volume, dx, dy, dz, _fcount, b.edges.count, _sl))\n"
+        "        b.name, valid, volume_of(b), dx, dy, dz, _fcount, b.edges.count, _sl))\n"
         "lines.append('--')\n"
         "lines.append('bodies: ' + str(root.bRepBodies.count) + '   sketches: ' + str(root.sketches.count))\n"
         "try:\n"
@@ -1857,9 +1885,10 @@ def _capture_program(shots, width, height, projection, show, hide,
         "                dist = tall / 2.0 / math.tan(cam.perspectiveAngle / 2.0)\n"
         "                t = cam.target\n"
         "                cam.eye = adsk.core.Point3D.create(t.x + d.x * dist, t.y + d.y * dist, t.z + d.z * dist)\n"
-        "        vp.camera = cam\n"
         "        if not extent:\n"
-        "            vp.fit()\n"
+        "            # not vp.fit(): it animates for 0.55 s to reach the same view\n"
+        "            cam.isFitView = True\n"
+        "        vp.camera = cam\n"
         "        adsk.doEvents()\n"
         "        vp.refresh()\n"
         "        adsk.doEvents()\n"
@@ -2050,9 +2079,8 @@ def set_view(orientation: str = "iso") -> str:
         "           back='BackViewOrientation', left='LeftViewOrientation',\n"
         "           right='RightViewOrientation')\n"
         "cam.viewOrientation = getattr(adsk.core.ViewOrientations, _VC[_o])\n"
-        "cam.isFitView = True     # turn now, not an event cycle later\n"
+        "cam.isFitView = True     # fit, and turn now, not an event cycle later\n"
         "vp.camera = cam\n"
-        "vp.fit()\n"
         "c = vp.camera\n"
         "d = c.eye.vectorTo(c.target)\n"
         "d.normalize()\n"
@@ -3085,7 +3113,7 @@ def wrap_cut(sketch_index: int = -1, depth_mm: float = 1.0,
         "        print('wrapping %d profile(s)...' % n)\n"
         "        for i in range(n):\n"
         "            prof = sk.profiles.item(i)\n"
-        "            _b = sum((bd.volume if bd.isValid else 0) for bd in host.bRepBodies)\n"
+        "            _b = sum(volume_of(bd) for bd in host.bRepBodies)\n"
         "            try:\n"
         "                # createInput takes EXACTLY 3 positional args:\n"
         "                # (profiles_list, faces_list, depth_ValueInput)\n"
@@ -3093,7 +3121,7 @@ def wrap_cut(sketch_index: int = -1, depth_mm: float = 1.0,
         "                    [prof], faces,\n"
         "                    adsk.core.ValueInput.createByReal(depth))\n"
         "                embosses.add(ei)\n"
-        "                _a = sum((bd.volume if bd.isValid else 0) for bd in host.bRepBodies)\n"
+        "                _a = sum(volume_of(bd) for bd in host.bRepBodies)\n"
         "                if abs(_a - _b) < 1e-9:\n"
         "                    noop += 1\n"
         "                else:\n"
@@ -3207,9 +3235,10 @@ def construction_plane_offset(offset_mm: float, base: str = "xy",
 @mcp.tool()
 def construction_plane_tangent(angle_deg: float = 0.0, body_index: int = 0,
                                component_name: str = "") -> str:
-    """Create a construction plane TANGENT to the largest cylindrical/curved
-    face at a given angle around its axis. This is the reliable way to place
-    sketches for multi-sector wraps (0/90/180/270 deg) on revolved bodies.
+    """Create a construction plane TANGENT to the largest curved face of any
+    kind (cylinder, cone, loft, ...) at a given angle around its axis, and name
+    the face it used. This is the reliable way to place sketches for
+    multi-sector wraps (0/90/180/270 deg) on revolved and lofted bodies.
     Angle 0 is +X (+Y for a cylinder lying along X), counter-clockwise about
     the axis. Echoes world position so unit/orientation slips surface immediately.
     The plane is built from a sketch point, so each call leaves one hidden
@@ -3224,23 +3253,15 @@ def construction_plane_tangent(angle_deg: float = 0.0, body_index: int = 0,
         "body = host.bRepBodies.item({bi})\n"
         "best = None\n"
         "for f in body.faces:\n"
-        "    if 'Cylinder' in type(f.geometry).__name__:\n"
+        "    # any curved face: cylinders used to win at ANY size, so a vase with a\n"
+        "    # 1 mm drain hole got its plane inside the hole\n"
+        "    if 'Plane' not in type(f.geometry).__name__:\n"
         "        if best is None or f.area > best.area:\n"
         "            best = f\n"
         "if best is None:\n"
-        "    for f in body.faces:\n"
-        "        if 'Plane' not in type(f.geometry).__name__:\n"
-        "            if best is None or f.area > best.area:\n"
-        "                best = f\n"
-        "if best is None:\n"
         "    print('ERROR: no curved face found')\n"
         "else:\n"
-        "    bb = body.boundingBox\n"
-        "    cx = (bb.minPoint.x + bb.maxPoint.x) / 2.0\n"
-        "    cy = (bb.minPoint.y + bb.maxPoint.y) / 2.0\n"
-        "    cz = (bb.minPoint.z + bb.maxPoint.z) / 2.0\n"
-        "    r = max(bb.maxPoint.x - cx, bb.maxPoint.y - cy)\n"
-        "    u, v = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)   # angle 0 and 90 directions\n"
+        "    th = math.radians({ang})\n"
         "    if 'Cylinder' in type(best.geometry).__name__:\n"
         "        # Go around the cylinder's OWN axis. The body's centre and +Z are\n"
         "        # only the same thing when the cylinder is upright and centred: a\n"
@@ -3264,9 +3285,38 @@ def construction_plane_tangent(angle_deg: float = 0.0, body_index: int = 0,
         "        t = sum((m - p) * q for m, p, q in zip(mid, o, a))\n"
         "        cx, cy, cz = (p + t * q for p, q in zip(o, a))\n"
         "        r = g0.radius\n"
-        "    th = math.radians({ang})\n"
-        "    px, py, pz = (c + r * (math.cos(th) * p + math.sin(th) * q)\n"
-        "                  for c, p, q in zip((cx, cy, cz), u, v))\n"
+        "        px, py, pz = (c + r * (math.cos(th) * p + math.sin(th) * q)\n"
+        "                      for c, p, q in zip((cx, cy, cz), u, v))\n"
+        "    else:\n"
+        "        # Any other shape: shoot a level ray from the vertical axis and use the\n"
+        "        # point where it leaves the wall. A guessed point beside the wall gives\n"
+        "        # a plane that is tilted and at another angle.\n"
+        "        def _mid(b):\n"
+        "            return [(getattr(b.minPoint, q) + getattr(b.maxPoint, q)) / 2.0 for q in 'xyz']\n"
+        "        def _wall(c, a):\n"
+        "            pts = adsk.core.ObjectCollection.create()\n"
+        "            hit = host.findBRepUsingRay(\n"
+        "                adsk.core.Point3D.create(*c), adsk.core.Vector3D.create(math.cos(a), math.sin(a), 0),\n"
+        "                adsk.fusion.BRepEntityTypes.BRepFaceEntityType, -1.0, False, pts)\n"
+        "            return [(math.hypot(pts.item(i).x - c[0], pts.item(i).y - c[1]), hit.item(i), pts.item(i))\n"
+        "                    for i in range(hit.count) if hit.item(i).body == body\n"
+        "                    and 'Plane' not in type(hit.item(i).geometry).__name__]\n"
+        "        def _own(c, a):\n"
+        "            return [h for h in _wall(c, a) if h[1] == best]\n"
+        "        c = _mid(best.boundingBox)\n"
+        "        if not all(_own(c, th + k * math.pi / 2.0) for k in range(4)):\n"
+        "            # the face goes only part of the way round, so its own middle is\n"
+        "            # not the axis - use the body's\n"
+        "            c = _mid(body.boundingBox)[:2] + c[2:]\n"
+        "        hits = _own(c, th) or _wall(c, th)      # a wall may be several faces\n"
+        "        if not hits:\n"
+        "            raise RuntimeError('no curved face at %.1f deg around (%.2f, %.2f) mm, at '\n"
+        "                               'z = %.2f mm - nothing was created'\n"
+        "                               % ({ang}, c[0]*10, c[1]*10, c[2]*10))\n"
+        "        _far, best, _p = max(hits, key=lambda h: h[0])\n"
+        "        px, py, pz = _p.x, _p.y, _p.z\n"
+        "    print('using the %s face, area %.1f mm^2 (face %s)' % (\n"
+        "        type(best.geometry).__name__, best.area * 100.0, best.tempId))\n"
         "    sk3 = host.sketches.add(host.xYConstructionPlane)\n"
         "    pt = sk3.sketchPoints.add(adsk.core.Point3D.create(px, py, pz))\n"
         "    # The plane is defined BY this sketch point, so the sketch must stay\n"
@@ -3372,7 +3422,7 @@ def cut_prisms(prisms: str, body_index: int = 0, component_name: str = "") -> st
         "body = host.bRepBodies.item({bi})\n"
         "def _vol():\n"
         "    # every body of the component: a cut can split the target in two\n"
-        "    return sum((b.volume if b.isValid else 0) for b in host.bRepBodies)\n"
+        "    return sum(volume_of(b) for b in host.bRepBodies)\n"
         "_before = _vol()\n"
         "CUTTERS = {cut!r}\n"
         "# not named tbm: that is an injected helper, and ops in one batch share names\n"
@@ -3620,7 +3670,7 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "    for chain in (True, False):\n"
         "        attempt += 1\n"
         "        edges, Lmm = pick_edges()\n"
-        "        vol_before = sum((b.volume if b.isValid else 0)\n"
+        "        vol_before = sum(volume_of(b)\n"
         "                         for b in host.bRepBodies)\n"
         "        faces_before = face_map()\n"
         "        marker = design.timeline.markerPosition\n"
@@ -3631,7 +3681,7 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "            inp.addConstantRadiusEdgeSet(\n"
         "                edges, adsk.core.ValueInput.createByReal(r), chain)\n"
         "            fil.add(inp)\n"
-        "            vol_after = sum((b.volume if b.isValid else 0)\n"
+        "            vol_after = sum(volume_of(b)\n"
         "                            for b in host.bRepBodies)\n"
         "            delta_mm3 = abs(vol_after - vol_before) * 1000.0\n"
         "            exp_mm3 = 0.215 * ((r*10.0) ** 2) * Lmm\n"
@@ -3887,10 +3937,12 @@ def sweep_tube_check(path_sketch_index: int = -1, tube_radius_mm: float = 1.0,
     """Check a sweep PATH before sweeping. ASM_SELF_INTER on a circular-profile
     sweep is almost always the path, not the profile: if the path's minimum
     curvature radius is smaller than the tube radius, the swept body
-    self-intersects. Reports minimum curvature radius and where it occurs, plus
-    the path's segment count and total length (a mis-chained path silently
-    produces a short sweep)."""
+    self-intersects. Reports minimum curvature radius and where it occurs, every
+    sharp corner where two curves meet (Fusion mitres those into a hard elbow,
+    and fails if the end leg is too short for the mitre), plus the path's segment
+    count and total length (a mis-chained path silently produces a short sweep)."""
     code = (
+        "import math\n"
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "cn = {cn!r}\n"
@@ -3903,6 +3955,7 @@ def sweep_tube_check(path_sketch_index: int = -1, tube_radius_mm: float = 1.0,
         "worst = None\n"
         "total = 0.0\n"
         "_cerr = []\n"
+        "ends, legs = [], {{}}   # (point, direction into the curve, curve); straight lengths\n"
         "for ci in range(sk.sketchCurves.count):\n"
         "    try:\n"
         "        c = sk.sketchCurves.item(ci)\n"
@@ -3911,8 +3964,16 @@ def sweep_tube_check(path_sketch_index: int = -1, tube_radius_mm: float = 1.0,
         "        try:\n"
         "            okl, L = ev.getLengthAtParameter(p0, p1)\n"
         "            total += (L * 10.0) if okl else 0.0\n"
+        "            if okl and 'Line' in type(c.geometry).__name__:\n"
+        "                legs[ci] = L * 10.0\n"
         "        except Exception:\n"
         "            pass\n"
+        "        if not c.isConstruction:\n"
+        "            _ok, _a, _b = ev.getEndPoints()\n"
+        "            if _a.distanceTo(_b) > 1e-4:          # a closed curve has no ends\n"
+        "                _u, _w = ev.getTangent(p0)[1], ev.getTangent(p1)[1]\n"
+        "                ends.append((_a, (_u.x, _u.y, _u.z), ci))\n"
+        "                ends.append((_b, (-_w.x, -_w.y, -_w.z), ci))\n"
         "        for k in range(N + 1):\n"
         "            t = p0 + (p1 - p0) * k / float(N)\n"
         "            try:\n"
@@ -3934,6 +3995,45 @@ def sweep_tube_check(path_sketch_index: int = -1, tube_radius_mm: float = 1.0,
         "        print('  curve %d: could not evaluate (%s)' % (ci, str(_e)[:50]))\n"
         "        _cerr.append('curve %d: %s' % (ci, str(_e)[:80]))\n"
         "print('total path length ~%.2f mm' % total)\n"
+        "# Curvature says nothing about the points where two curves meet, so a 90 deg\n"
+        "# corner next to one gentle arc used to be called comfortable.\n"
+        "joins = []\n"
+        "for e in ends:\n"
+        "    for j in joins:\n"
+        "        if j[0][0].distanceTo(e[0]) < 1e-4:\n"
+        "            j.append(e)\n"
+        "            break\n"
+        "    else:\n"
+        "        joins.append([e])\n"
+        "free = set(j[0][2] for j in joins if len(j) == 1)\n"
+        "corners, short = [], []\n"
+        "for j in joins:\n"
+        "    if len(j) > 2:\n"
+        "        print('NOTE: %d curves meet at one point - the sweep follows only one of '\n"
+        "              'them, so that point was not checked for a corner' % len(j))\n"
+        "    if len(j) != 2:\n"
+        "        continue\n"
+        "    (_p, _u, _i), (_q, _w, _k) = j\n"
+        "    _n = math.sqrt(sum(a * a for a in _u) * sum(b * b for b in _w)) or 1.0\n"
+        "    turn = 180.0 - math.degrees(math.acos(max(-1.0, min(1.0,\n"
+        "        sum(a * b for a, b in zip(_u, _w)) / _n))))\n"
+        "    if turn <= 1.0:\n"
+        "        continue\n"
+        "    corners.append((turn, _i, _k, sk.sketchToModelSpace(_p)))\n"
+        "    need = R * math.tan(math.radians(turn / 2.0))\n"
+        "    short += [(c, legs[c], turn, need) for c in (_i, _k)\n"
+        "              if c in free and c in legs and legs[c] <= need]\n"
+        "if corners:\n"
+        "    print('*** WARNING: %d sharp corner(s) in the path ***' % len(corners))\n"
+        "    for turn, _i, _k, _p in corners:\n"
+        "        print('  %.1f deg between curves %d and %d at (%.2f, %.2f, %.2f) mm'\n"
+        "              % (turn, _i, _k, _p.x*10, _p.y*10, _p.z*10))\n"
+        "    print('  Fusion mitres a corner into a hard elbow, it does not round it. For a '\n"
+        "          'smooth tube, fillet the path with a radius above the tube radius.')\n"
+        "for c, _l, turn, need in short:\n"
+        "    print('*** WILL FAIL (ASM_SWEEP_INVALID_RESULT): curve %d at the end of the path '\n"
+        "          'is %.2f mm long, but a %.2f mm tube needs more than %.2f mm to mitre its '\n"
+        "          '%.1f deg corner. ***' % (c, _l, R, need, turn))\n"
         "if _cerr:\n"
         "    # said even when other curves were measured: 'comfortable' below then\n"
         "    # covers only part of the path\n"
@@ -3943,9 +4043,7 @@ def sweep_tube_check(path_sketch_index: int = -1, tube_radius_mm: float = 1.0,
         "if worst is None and _cerr:\n"
         "    pass\n"
         "elif worst is None:\n"
-        "    print('no curved segments - straight lines only. A sharp corner between '\n"
-        "          'segments acts as zero radius and WILL self-intersect a tube: '\n"
-        "          'fillet the corners first.')\n"
+        "    print('no curved segments - straight lines only.')\n"
         "else:\n"
         "    print('minimum curvature radius %.3f mm (curve %d, parameter %.4f)'\n"
         "          % (worst[0], worst[1], worst[2]))\n"
@@ -3959,7 +4057,8 @@ def sweep_tube_check(path_sketch_index: int = -1, tube_radius_mm: float = 1.0,
         "        print('CAUTION: curvature radius only %.2fx the tube radius - '\n"
         "              'marginal.' % (worst[0] / R))\n"
         "    else:\n"
-        "        print('path curvature is comfortable for a %.2f mm tube.' % R)\n"
+        "        print('path curvature is comfortable for a %.2f mm tube%s.'\n"
+        "              % (R, ' between the sharp corners' if corners else ''))\n"
     ).format(cn=component_name, si=path_sketch_index, R=tube_radius_mm, n=max(10, samples))
     return _send(code, compact=False)
 
@@ -3967,12 +4066,15 @@ def sweep_tube_check(path_sketch_index: int = -1, tube_radius_mm: float = 1.0,
 @mcp.tool()
 def respline(points_json: str, sketch_index: int = -1, curve_index: int = 0,
              plane: str = "xy", component_name: str = "") -> str:
-    """Rebuild a fitted spline with a NEW set of fit points (Fusion can move
-    existing fit points but not add one). points_json is a JSON list of [a,b]
-    pairs in WORLD mm, mapped onto `plane` (xy/xz/yz) using measured mappings.
+    """Give a fitted spline a NEW set of fit points, more or fewer than it has.
+    points_json is a JSON list of [a,b] pairs in WORLD mm, mapped onto `plane`
+    (xy/xz/yz) using measured mappings.
 
-    LIMITATION: recreating a curve breaks downstream references - Fusion has no
-    true in-place respline. Reports which features became unhealthy."""
+    The spline is edited IN PLACE: it stays the same curve, open or closed, so
+    features built on it follow. A fit point held by a constraint stays where it
+    is, and is reported. Only if Fusion refuses the edit is the curve replaced by
+    a new one, which breaks references to it. Reports which features became
+    unhealthy."""
     import json as _json
     try:
         pts = _json.loads(points_json)
@@ -3980,6 +4082,10 @@ def respline(points_json: str, sketch_index: int = -1, curve_index: int = 0,
         pts = [(float(a), float(b)) for a, b in pts]
     except Exception as e:
         return "ERROR: points_json must be a JSON list of >=2 [a,b] pairs: {}".format(e)
+    for i, (p, q) in enumerate(zip(pts, pts[1:])):
+        if p == q:
+            # Fusion accepts it, and the features on the curve then fail
+            return "ERROR: points {} and {} are the same point {}".format(i, i + 1, list(p))
     if plane.lower() not in ("xy", "xz", "yz"):
         # anything else was mapped as XY without a word
         return "ERROR: plane must be 'xy', 'xz' or 'yz' (got {!r})".format(plane)
@@ -4007,46 +4113,95 @@ def respline(points_json: str, sketch_index: int = -1, curve_index: int = 0,
         "old = sk.sketchCurves.sketchFittedSplines.item(ci) if ci < old_n else None\n"
         "if old is None:\n"
         "    print('NOTE: curve_index %d out of range - adding a new spline' % ci)\n"
-        "col = adsk.core.ObjectCollection.create()\n"
-        "for (a, b) in PTS:\n"
-        "    col.add(to_sketch(a, b))\n"
-        "# New spline first: if Fusion rejects the points, the old one survives.\n"
-        "spl = sk.sketchCurves.sketchFittedSplines.add(col)\n"
-        "if spl is None:\n"
-        "    raise RuntimeError('Fusion could not fit a spline through those points - '\n"
-        "                       'nothing was changed')\n"
-        "print('created spline with %d fit points' % len(PTS))\n"
+        "def _unhealthy():\n"
+        "    names = []\n"
+        "    try:\n"
+        "        tl = design.timeline\n"
+        "        for i in range(tl.count):\n"
+        "            try:\n"
+        "                if tl.item(i).healthState != 0:\n"
+        "                    names.append(tl.item(i).name)\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    return names\n"
+        "def _widest_gap(c):\n"
+        "    # a new fit point goes where it is furthest from the existing ones\n"
+        "    ev = c.geometry.evaluator\n"
+        "    _ok, t0, t1 = ev.getParameterExtents()\n"
+        "    ts = sorted(set([t0, t1] + [ev.getParameterAtPoint(p.geometry)[1] for p in c.fitPoints]))\n"
+        "    return max((b - a, (a + b) / 2.0) for a, b in zip(ts, ts[1:]))[1]\n"
+        "def _reshape(c, want):\n"
+        "    while c.fitPoints.count != len(want):\n"
+        "        n = c.fitPoints.count\n"
+        "        if n > len(want):\n"
+        "            c.fitPoints.item(n // 2).deleteMe()\n"
+        "        else:\n"
+        "            c.addFitPoint(_widest_gap(c))\n"
+        "        if abs(c.fitPoints.count - len(want)) >= abs(n - len(want)):\n"
+        "            raise RuntimeError('the number of fit points stayed at %d' % n)\n"
+        "    sk.isComputeDeferred = True        # solve once, not after every point\n"
+        "    try:\n"
+        "        for p, w in zip(list(c.fitPoints), want):\n"
+        "            g = p.geometry\n"
+        "            p.move(adsk.core.Vector3D.create(w.x - g.x, w.y - g.y, w.z - g.z))\n"
+        "    finally:\n"
+        "        sk.isComputeDeferred = False\n"
+        "    return [(i, p.geometry, w) for i, (p, w) in enumerate(zip(c.fitPoints, want))\n"
+        "            if p.geometry.distanceTo(w) > 1e-4]\n"
+        "WANT = [to_sketch(a, b) for a, b in PTS]\n"
+        "sick = _unhealthy()\n"
+        "spl = None\n"
         "if old is not None:\n"
         "    try:\n"
-        "        old.deleteMe()\n"
-        "        print('deleted old spline index %d' % ci)\n"
+        "        n0 = old.fitPoints.count\n"
+        "        held = _reshape(old, WANT)\n"
+        "        spl = old\n"
+        "        print('edited spline %d in place: %d -> %d fit points' % (ci, n0, len(WANT)))\n"
+        "        if held:\n"
+        "            print('*** WARNING: %d fit point(s) did not move to the position asked for - '\n"
+        "                  'a constraint, a dimension or a fixed point holds them ***' % len(held))\n"
+        "            for i, g, w in held:\n"
+        "                print('  point %d is %.3f mm away from it' % (i, g.distanceTo(w) * 10.0))\n"
         "    except Exception as _e:\n"
-        "        print('*** WARNING: the old spline could not be deleted (%s) - the sketch '\n"
-        "              'now holds both. ***' % str(_e)[:80])\n"
+        "        print('NOTE: could not edit the spline in place (%s) - replacing it with a '\n"
+        "              'new one' % str(_e)[:120])\n"
+        "if spl is None:\n"
+        "    col = adsk.core.ObjectCollection.create()\n"
+        "    for w in WANT:\n"
+        "        col.add(w)\n"
+        "    # New spline first: if Fusion rejects the points, the old one survives.\n"
+        "    spl = sk.sketchCurves.sketchFittedSplines.add(col)\n"
+        "    if spl is None:\n"
+        "        raise RuntimeError('Fusion could not fit a spline through those points')\n"
+        "    print('created spline with %d fit points' % len(WANT))\n"
+        "    if old is not None:\n"
+        "        try:\n"
+        "            if old.isClosed:\n"
+        "                spl.isClosed = True\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "        try:\n"
+        "            old.deleteMe()\n"
+        "            print('deleted old spline index %d - references to it are broken' % ci)\n"
+        "        except Exception as _e:\n"
+        "            print('*** WARNING: the old spline could not be deleted (%s) - the sketch '\n"
+        "                  'now holds both. ***' % str(_e)[:80])\n"
         "try:\n"
         "    print('  length %.3f mm' % (spl.length * 10.0))\n"
         "except Exception:\n"
         "    pass\n"
-        "broken = []\n"
-        "try:\n"
-        "    tl = design.timeline\n"
-        "    for i in range(tl.count):\n"
-        "        try:\n"
-        "            it = tl.item(i)\n"
-        "            if it.healthState != 0:\n"
-        "                broken.append(it.name)\n"
-        "        except Exception:\n"
-        "            pass\n"
-        "except Exception:\n"
-        "    pass\n"
+        "broken = [n for n in _unhealthy() if n not in sick]\n"
         "print('--')\n"
+        "if sick:\n"
+        "    print('already unhealthy before this: ' + ', '.join(sick[:12]))\n"
         "if broken:\n"
-        "    print('%d downstream feature(s) now unhealthy: %s'\n"
+        "    print('*** WARNING: %d downstream feature(s) became unhealthy: %s ***'\n"
         "          % (len(broken), ', '.join(broken[:12])))\n"
-        "    print('Recreating a curve breaks references to it. Repair these, or '\n"
-        "          'use force_delete_feature() on anything wedged.')\n"
+        "    print('Repair these, or use force_delete_feature() on anything wedged.')\n"
         "else:\n"
-        "    print('no downstream features reported unhealthy')\n"
+        "    print('no downstream feature became unhealthy')\n"
     ).format(cn=component_name, si=sketch_index, ci=curve_index, pts=pts, pl=plane)
     return _send(code, compact=False)
 
@@ -4105,30 +4260,27 @@ def run_batch(operations_json: str, stop_on_error: bool = True) -> str:
                     "and safety checks are not swallowed.".format(i, nm))
 
     fragments = []
-    _batch_lock.acquire()
-    _batch_buf.clear()
-    _batch_mode[0] = True
+    buf = _batch.buf = []
     try:
         for i, op in enumerate(ops):
             name = op.get("tool")
             args = op.get("args") or {}
             fn = registry.get(name)
-            before = len(_batch_buf)
+            before = len(buf)
             try:
                 res = fn(**args)
             except TypeError as e:
                 return "ERROR: op {} ({}): bad arguments - {}".format(i, name, e)
             except Exception as e:
                 return "ERROR: op {} ({}): {}".format(i, name, e)
-            if len(_batch_buf) == before:
+            if len(buf) == before:
                 # the tool validated its arguments and refused before
                 # generating any code - pass its own message through
                 return ("ERROR: op {} ({}) was rejected before anything ran: {}"
                         .format(i, name, res))
-            fragments.append((i, name, _batch_buf[before]))
+            fragments.append((i, name, buf[before]))
     finally:
-        _batch_mode[0] = False
-        _batch_lock.release()
+        _batch.buf = None
 
     # Each op runs as its own compiled string. It used to be re-indented into
     # a try: block, which rewrote multi-line string literals inside
@@ -4191,7 +4343,7 @@ def fusion_help(topic: str = "topics") -> str:
 UNITS      mm(x) cm(x) to_mm(x) to_mm2(a) to_mm3(v)
 POINTS     P_xy(x,y) P_xz(x,z) P_yz(y,z)   <- world mm in, sketch point out
 CHECKS     assert_scale(max_mm=2000)  verify_plane_mapping(sketch)
-VOLUME     total_volume()  body_count()  capture_state(target_body)
+VOLUME     volume_of(body)  total_volume()  body_count()  capture_state(target_body)
            report_volume_delta(before, label, target_body)
            fillet_volume_sanity(r_mm, edge_len_mm, delta_cm3)
 FACES      smallest_faces(body, n=5)  sliver_face_count(body, min_area_mm2=0.05)
@@ -4230,6 +4382,10 @@ or sketch_axis_map() - local axes rarely match world.""",
 - app.data can be dead all session: open_document/list_recent_designs cannot be
   worked around; save_document falls back to doc.save().
 - computeAll() does not guarantee fresh body.volume - use refresh_geometry().
+- body.volume is measured again on every read and can take SECONDS on lofted or
+  shelled spline bodies. Use the volume_of(body) helper: same figure, ~0 ms.
+- Viewport.fit() animates for ~0.55 s. Setting isFitView = True on the camera you
+  assign fits it at once.
 - ExtrudeFeatureInput.setSymmetricExtent(dist, True): dist is the TOTAL
   length, split half each side - not the distance per side.
 - Toggling body visibility (isLightBulbOn) marks the document modified, and

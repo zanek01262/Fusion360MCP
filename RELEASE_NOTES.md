@@ -1,4 +1,29 @@
-# v1.10.1 — Lessons from a long modelling session, then a full review
+# v1.10.2 — Faster, and right about organic shapes
+
+1.10.2 removes the waiting that built up in long modelling sessions, and fixes
+three tools that gave wrong answers on lofts, vases and swept tubes.
+
+| | 1.10.1 | 1.10.2 |
+|---|---|---|
+| Any small call | 116 ms | 30 ms |
+| Five screenshots | 2.8 s | 0.5 s |
+| `cut_prisms` next to a shelled, fluted loft | 2.2 s | 0.1 s |
+| `ping_fusion` during a 4 s job | 3.6 s | 0.02 s |
+
+- **`sweep_tube_check` finds sharp corners**, and says what Fusion does with them:
+  a hard mitred elbow, or a failure if the end leg is too short.
+- **`construction_plane_tangent` uses the wall, not a small hole in it**, and the
+  plane lies on lofted and conical walls instead of beside them.
+- **`respline` reshapes the curve in place**, with more or fewer points, so the
+  features built on it survive.
+
+The volume and small-call speed-ups are in the add-in, so update **both** files.
+
+**Changed behaviour to know about:** `construction_plane_tangent` may choose
+another face than before on a body whose largest curved face is not a cylinder;
+it prints the one it used. `respline` keeps the curve unless Fusion refuses.
+
+# What 1.10.1 brought
 
 1.10.1 is 1.10.0 plus the fixes from a line-by-line review of both files and a
 live run in Fusion. Those fixes come first; everything after them is what 1.10.0 added.
@@ -23,7 +48,7 @@ Update both files, as with every release (the versions move in lockstep):
   token; see the v1.9.0 release notes.
 
 Then run the preflight (`launch.bat` / `./launch.sh`) or ask Claude to
-**"Ping Fusion."** Expect `server v1.10.1 | listener v1.10.1`.
+**"Ping Fusion."** Expect `server v1.10.2 | listener v1.10.2`.
 
 ## Fixes from the review and the live run (1.10.1)
 

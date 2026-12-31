@@ -119,3 +119,20 @@ def test_no_known_bad_patterns(srv, captured, name):
                     # raw-coordinate construction points fail in parametric designs
                     "constructionPoints.createInput"):
             assert bad not in code, bad
+
+
+@pytest.mark.parametrize("name", _tools(__import__("fusion_mcp_server")))
+def test_volumes_are_read_through_the_fast_helper(srv, captured, name):
+    """body.volume is measured again on every read: 3.1 s for one shelled loft,
+    so filleting it took 7.4 s, nearly all of it spent reading volumes."""
+    for code in _generate(srv, captured, name):
+        reads = [ast.unparse(n) for n in ast.walk(ast.parse(code))
+                 if isinstance(n, ast.Attribute) and n.attr == "volume"]
+        assert not reads, reads
+
+
+def test_the_injected_helpers_read_volumes_the_same_way(lst):
+    for fn in ast.parse(lst._HELPER_SOURCE).body:
+        if getattr(fn, "name", "") != "volume_of":
+            assert not [n for n in ast.walk(fn)
+                        if isinstance(n, ast.Attribute) and n.attr == "volume"], ast.unparse(fn)[:80]

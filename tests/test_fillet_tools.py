@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from conftest import volume_of
+
 
 class Collection(list):
     @property
@@ -107,7 +109,7 @@ def run(srv, captured, model, **kw):
     with contextlib.redirect_stdout(out):
         exec(compile(captured[0], "<smart>", "exec"),
              {"adsk": adsk, "_require_design": lambda: design,
-              "find_component": lambda cn: host})
+              "find_component": lambda cn: host, "volume_of": volume_of})
     return out.getvalue()
 
 

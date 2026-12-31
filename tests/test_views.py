@@ -64,7 +64,7 @@ class Camera:
 class Viewport:
     def __init__(self, fail_on=None):
         self._cam, self.saved, self.fail_on = Camera(), [], fail_on
-        self.pending, self.delay = None, 0
+        self.pending, self.delay, self.fitted = None, 0, []
 
     def turn(self, name):
         d, u = Y_UP[name]
@@ -88,6 +88,7 @@ class Viewport:
         # unless isFitView is set too; setting a plain camera cancels it.
         assert not c.isSmoothTransition, "an animated move is captured half way"
         retyped = c.cameraType != self._cam.cameraType
+        self.fitted.append(c.isFitView)
         self._cam, self.pending = c.copy(), None
         self._cam.isSmoothTransition = True
         if retyped:                 # measured live: size and distance are lost
@@ -102,7 +103,7 @@ class Viewport:
             self.pending, self.delay = c.turn_to, 2
 
     def fit(self):
-        pass
+        raise AssertionError("fit() animates for 0.55 s; use camera.isFitView")
 
     def refresh(self):
         pass
@@ -303,3 +304,22 @@ def test_an_incomplete_zoom_is_refused_not_ignored(srv, captured):
     with pytest.raises(RuntimeError, match="zoom needs all"):
         srv.view_model("front", zoom_x_mm=1, zoom_y_mm=2, zoom_z_mm=3)
     assert captured == []
+
+
+# ---------------------------------------------------------------- speed
+
+@pytest.mark.parametrize("projection", ["ortho", "perspective"])
+@pytest.mark.parametrize("shot", [
+    {"orientation": "front"}, {"eye": (8, 4, 20), "target": (8, 4, 0)}])
+def test_a_shot_without_an_extent_is_fitted_by_its_camera(srv, tmp_path, shot, projection):
+    """vp.fit() took 0.55 s of every picture. isFitView gives the same pixels."""
+    vp = Viewport()
+    _, err = run(srv, tmp_path, vp, [Body("Hook")], [dict(shot)], projection, restore=False)
+    assert err is None and vp.fitted[-1] is True
+
+
+def test_a_shot_with_an_extent_is_not_refitted(srv, tmp_path):
+    vp = Viewport()
+    run(srv, tmp_path, vp, [Body("Hook")],
+        [{"eye": (8, 4, 20), "target": (8, 4, 0), "extent": 6.0}], restore=False)
+    assert vp.fitted[-1] is False and vp._cam.extents == (6.0, 4.5)

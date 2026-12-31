@@ -61,6 +61,9 @@ no import needed):
 - `mm(x)` / `cm(x)` — mm→cm for values you pass to the API.
 - `to_mm(x)` / `to_mm2(a)` / `to_mm3(v)` — cm→mm for reporting.
 - `assert_scale(max_mm=2000)` — raise if any body is 10×-too-big (units slip).
+- `volume_of(body)` — one body's volume in cm³. Use it instead of `body.volume`,
+  which is measured again on **every read** and takes seconds on lofted or shelled
+  spline bodies; this gives the same figure in under 1 ms.
 - `total_volume()` — summed cm³ of all bodies; capture **before** a boolean.
 - `report_volume_delta(before, label)` — print the change and **scream if ~0**
   (silent no-op boolean).
@@ -507,9 +510,14 @@ the plane 10× too far and makes subsequent embosses silently no-op.
 
 ### `construction_plane_tangent(angle_deg=0.0, body_index=0, component_name="")`
 Plane tangent to the largest curved face at an angle around its axis. The
-reliable way to place sketches for **multi-sector wraps** on revolved bodies.
-Angle 0 is +X (+Y for a cylinder lying along X), counter-clockwise about the
-cylinder's own axis, wherever that axis is in the body.
+reliable way to place sketches for **multi-sector wraps** on revolved and lofted
+bodies. Angle 0 is +X (+Y for a cylinder lying along X), counter-clockwise about
+the cylinder's own axis, wherever that axis is in the body.
+The face can be of any kind — cylinder, cone, loft — and the tool prints which one
+it used, with its area. (Before 1.10.2 any cylinder won, even a 1 mm hole in a
+large vase.) On other shapes than a cylinder the axis is vertical, through the
+middle of the wall, and the plane touches the wall at half its height; if there is
+no wall at that angle you get an error and nothing is created.
 Echoes world position/normal. The plane is built from a sketch point, so each
 call leaves one **hidden reference sketch** named `mcp_tangent_ref_<angle>deg`;
 the plane depends on it, so don't delete it.
@@ -618,18 +626,24 @@ Check a sweep **path** before sweeping. `ASM_SELF_INTER` on a circular-profile
 sweep blames the profile or taper angle, but the cause is almost always the
 path: if its minimum curvature radius is below the tube radius, the swept body
 self-intersects. Reports minimum curvature radius, where it occurs, and total
-path length. A path of straight segments only is reported as such, with a
-reminder that sharp corners act as zero radius. (Before 1.9.1 it misread
-Fusion's curvature result and reported "could not measure" for every path.)
+path length.
+It also lists every **sharp corner** where two curves meet, with its angle and
+world position. Fusion does not round a corner: it mitres the tube into a hard
+elbow, so fillet the path if you want it smooth. The sweep only *fails* if the
+first or last straight leg is no longer than `r · tan(angle / 2)` — the length the
+mitre needs — and the tool says `WILL FAIL` when that is so. Where three or more
+curves meet, that point is named but not checked.
 
 ### `respline(points_json, sketch_index=-1, curve_index=0, plane="xy", component_name="")`
-Rebuild a fitted spline with a **new** set of fit points — Fusion lets you move
-existing fit points but not add one. Points are given in **world mm** and mapped
-onto the chosen plane using the measured mappings.
-**Limitation, stated honestly:** recreating a curve *breaks* downstream
-references; Fusion has no true in-place respline. The tool reports every
-feature that became unhealthy so you can see the repair surface. The old curve is
-deleted only once Fusion has accepted the new points.
+Give a fitted spline a **new** set of fit points, more or fewer than it has now.
+Points are given in **world mm** and mapped onto the chosen plane using the
+measured mappings.
+The spline is edited **in place**: it stays the same curve, open or closed, so
+the features built on it follow. A fit point held by a constraint, a dimension or
+Fix stays where it is, and the tool tells you which one and how far off it is.
+Only if Fusion refuses the edit is the curve replaced by a new one, which *breaks*
+references to it; the old curve is deleted only once the new points are accepted.
+Either way the tool reports every feature that became unhealthy.
 
 ---
 

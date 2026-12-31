@@ -59,6 +59,12 @@ answered entirely from cached data on the HTTP thread. So even while a geometry
 call churns (or hangs) on the main thread, liveness and cheap document state stay
 responsive. This is what makes "is it busy or dead?" answerable.
 
+**The server keeps that promise on its side.** FastMCP runs a plain tool function
+on its event loop, where one long call would hold up all the others. So each tool
+runs in a worker thread. The status tools (`STATUS_TOOLS`) start at once; all
+other tools queue for one lock, first come first served, so two edits sent
+together cannot reach Fusion in the wrong order.
+
 **A watchdog flags overruns.** A background thread sets `budget_exceeded` on any
 job that runs past its budget. It can't force-kill a hung main thread (Fusion's
 API has no such hook), but the caller gets an immediate, unambiguous signal
@@ -68,7 +74,8 @@ actually landed instead of retrying one that had completed. The thread exits
 when the add-in stops.
 
 **Sync path for convenience.** `POST /exec_sync` enqueues then waits up to
-`wait_s` and returns the envelope — used by `run_fusion_code` for short ops. If
+`wait_s` and returns the envelope — used by `run_fusion_code` for short ops. The
+job wakes the waiting request the moment it ends; nothing polls. If
 the op outlives the wait, it keeps running and stays pollable by job id; the
 response says so and returns partial stdout. The server's HTTP client timeout
 sits above `wait_s`, so the agent always gets a structured envelope, never a

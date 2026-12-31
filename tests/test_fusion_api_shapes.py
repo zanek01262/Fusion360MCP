@@ -8,6 +8,7 @@ all* methods return sequences directly, and inch sizes are decimal-inch
 strings, some labelled ('0.19(#10)')."""
 import contextlib
 import io
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -22,11 +23,31 @@ def run(code, ns):
 
 # ---------------------------------------------------------------- sweep_tube_check
 
+class P(SimpleNamespace):
+    def __init__(self, x, y, z=0.0):
+        super().__init__(x=x, y=y, z=z)
+
+    def distanceTo(self, o):
+        return math.dist((self.x, self.y, self.z), (o.x, o.y, o.z))
+
+
+class Line3D(SimpleNamespace):
+    pass
+
+
 class Evaluator:
     """CurveEvaluator3D as Fusion returns it: getCurvature -> (ok, dir, k/cm)."""
 
-    def __init__(self, curvature_per_cm, length_cm=1.0, fail=False):
+    def __init__(self, curvature_per_cm, length_cm=1.0, fail=False,
+                 at=((0, 0), (9, 9)), dirs=((1, 0), (1, 0))):
         self.k, self.length, self.fail = curvature_per_cm, length_cm, fail
+        self.at, self.dirs = [P(*p) for p in at], [P(*d) for d in dirs]
+
+    def getEndPoints(self):
+        return [True] + self.at
+
+    def getTangent(self, t):                 # along the curve, not a unit vector
+        return [True, self.dirs[0 if t < 0.5 else 1]]
 
     def getParameterExtents(self):
         return True, 0.0, 1.0
@@ -41,9 +62,12 @@ class Evaluator:
 
 
 def sweep_ns(*evaluators):
-    curves = [SimpleNamespace(geometry=SimpleNamespace(evaluator=e)) for e in evaluators]
-    sk = SimpleNamespace(name="Path", sketchCurves=SimpleNamespace(
-        count=len(curves), item=lambda i: curves[i]))
+    curves = [SimpleNamespace(isConstruction=getattr(e, "construction", False),
+                              geometry=(SimpleNamespace if e.k else Line3D)(evaluator=e))
+              for e in evaluators]
+    sk = SimpleNamespace(name="Path", sketchToModelSpace=lambda p: P(p.x, p.y, p.z + 5),
+                         sketchCurves=SimpleNamespace(
+                             count=len(curves), item=lambda i: curves[i]))
     host = SimpleNamespace(sketches=SimpleNamespace(count=1, item=lambda i: sk))
     design = SimpleNamespace(rootComponent=host)
     return {"_require_design": lambda: design, "find_component": lambda cn: host}
@@ -84,10 +108,78 @@ def test_sweep_says_when_only_part_of_the_path_was_checked(srv, captured):
     assert "NOT checked" in out and "straight lines only" not in out
 
 
-def test_sweep_straight_path_warns_about_corners(srv, captured):
-    srv.sweep_tube_check()
-    out = run(captured[0], sweep_ns(Evaluator(0.0), Evaluator(0.0)))
-    assert "no curved segments" in out and "sharp corner" in out
+def line(a, b):
+    d = (b[0] - a[0], b[1] - a[1])
+    return Evaluator(0.0, math.hypot(*d), at=(a, b), dirs=(d, d))
+
+
+def corner(deg, leg_cm=3.0):
+    """A 3 cm line, then one of leg_cm turning left by deg."""
+    a = math.radians(deg)
+    return line((0, 0), (3, 0)), line((3, 0), (3 + leg_cm * math.cos(a), leg_cm * math.sin(a)))
+
+
+def sweep(srv, captured, *evaluators, r=2.0):
+    captured.clear()
+    srv.sweep_tube_check(tube_radius_mm=r)
+    return run(captured[0], sweep_ns(*evaluators))
+
+
+def test_a_straight_joint_is_not_a_corner(srv, captured):
+    """Every path of straight lines used to be told it had sharp corners that
+    WILL self-intersect. Fusion mitres them (live: 2 to 150 degrees all built)."""
+    out = sweep(srv, captured, *corner(0))
+    assert "straight lines only" in out and "corner" not in out and "WILL" not in out
+
+
+@pytest.mark.parametrize("deg", [2, 30, 90, 150])
+def test_a_corner_is_reported_with_its_angle_and_place(srv, captured, deg):
+    out = sweep(srv, captured, *corner(deg))
+    assert "*** WARNING: 1 sharp corner(s)" in out and "WILL" not in out
+    assert "%.1f deg between curves 0 and 1 at (30.00, 0.00, 50.00) mm" % deg in out
+
+
+def test_the_direction_a_line_was_drawn_in_does_not_matter(srv, captured):
+    a, b = corner(90)
+    back = Evaluator(0.0, 3.0, at=(b.at[1].__dict__.values(), b.at[0].__dict__.values()),
+                     dirs=((0, -3), (0, -3)))
+    assert "90.0 deg" in sweep(srv, captured, a, back)
+
+
+def test_a_corner_beside_a_gentle_arc_is_still_found(srv, captured):
+    """Curvature is only measured along curves: this path was 'comfortable'."""
+    arc = Evaluator(0.5, 3.0, at=((3, 3), (1, 5)), dirs=((0, 1), (-1, 0)))
+    out = sweep(srv, captured, *corner(90), arc)
+    assert "1 sharp corner(s)" in out
+    assert "comfortable for a 2.00 mm tube between the sharp corners" in out
+
+
+@pytest.mark.parametrize("deg,leg_mm,fails", [          # each pair as built live, r = 2
+    (90, 1.95, True), (90, 2.05, False), (45, 0.80, True), (45, 0.86, False),
+    (150, 7.30, True), (150, 7.60, False)])
+def test_an_end_leg_too_short_for_its_mitre_is_predicted(srv, captured, deg, leg_mm, fails):
+    out = sweep(srv, captured, *corner(deg, leg_mm / 10))
+    assert ("*** WILL FAIL (ASM_SWEEP_INVALID_RESULT): curve 1" in out) is fails
+
+
+def test_a_short_leg_between_two_corners_is_not_a_failure(srv, captured):
+    # live: an S-bend with a 1.5 mm middle leg sweeps fine at r = 2
+    path = line((0, 0), (3, 0)), line((3, 0), (3, .15)), line((3, .15), (6, .15))
+    out = sweep(srv, captured, *path)
+    assert "2 sharp corner(s)" in out and "WILL" not in out
+
+
+def test_closed_and_construction_curves_have_no_corners(srv, captured):
+    ring = Evaluator(0.1, 60.0, at=((0, 0), (0, 0)))
+    axis = line((3, 0), (3, 9))
+    axis.construction = True
+    out = sweep(srv, captured, line((0, 0), (3, 0)), ring, axis)
+    assert "corner" not in out and "NOTE" not in out
+
+
+def test_a_fork_is_named_not_guessed(srv, captured):
+    out = sweep(srv, captured, *corner(90), line((3, 0), (6, 0)))
+    assert "NOTE: 3 curves meet at one point" in out and "corner(s)" not in out
 
 
 # ---------------------------------------------------------------- modeled threads

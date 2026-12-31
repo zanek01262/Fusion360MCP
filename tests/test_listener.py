@@ -11,6 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from conftest import volume_of
+
 TOKEN = "test-token-123"
 
 
@@ -417,3 +419,93 @@ def test_an_ordinary_fillet_is_within_the_expected_volume(lst, capsys):
     assert ns["fillet_volume_sanity"](2.0, 50.0, -real_mm3 / 1000.0) is True
     assert "volume delta 42.92 mm^3 (expected ~43.00 mm^3" in capsys.readouterr().out
     assert ns["fillet_volume_sanity"](2.0, 50.0, 10 * real_mm3 / 1000.0) is False
+
+
+# ---------------------------------------------------------------- volume
+
+class FastBody:
+    """A design body: the cheap property works, the exact one is slow."""
+
+    def __init__(self, low, exact=None):
+        self.low, self.exact = low, exact
+
+    def getPhysicalProperties(self, accuracy):
+        return SimpleNamespace(volume=self.low)
+
+    @property
+    def volume(self):
+        if self.exact is None:
+            raise AssertionError("read the slow exact volume")
+        return self.exact
+
+
+def test_volume_comes_from_the_fast_property():
+    assert volume_of(FastBody(28.475783602)) == 28.475783602
+
+
+def test_a_temporary_body_falls_back_to_the_exact_volume():
+    """Measured live: the fast property is 0 for a TemporaryBRepManager body."""
+    assert volume_of(FastBody(0.0, exact=1.5)) == 1.5
+
+
+def test_an_unreadable_volume_is_zero():
+    assert volume_of(SimpleNamespace()) == 0.0
+
+
+# ---------------------------------------------------------------- waiting
+
+@pytest.fixture
+def fusion(lst, monkeypatch):
+    """Run each fired job at once on another thread, as Fusion's main thread does."""
+    monkeypatch.setattr(lst, "_cheap_state_snapshot", lambda: {})
+    monkeypatch.setattr(lst, "_fire", lambda jid: threading.Thread(
+        target=lst._dispatch, args=(jid,), daemon=True).start() or True)
+
+
+def sync(port, code, **kw):
+    return call(port, "POST", "/exec_sync", json.dumps(dict(code=code, **kw)), headers=AUTH)[1]
+
+
+def test_a_finished_job_is_answered_at_once(server, lst, fusion):
+    """The result was looked for every 0.1 s, so 20 jobs of 5 ms took over 2 s."""
+    t = time.perf_counter()
+    for i in range(20):
+        d = sync(server, "import time\ntime.sleep(0.005)\nprint(%d)" % i)
+        assert d["status"] == "ok" and d["stdout"] == "%d\n" % i
+    assert time.perf_counter() - t < 1.0
+
+
+def test_the_answer_does_not_wait_for_the_state_snapshot(server, lst, fusion, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(lst, "_cheap_state_snapshot", lambda: release.wait(5) or {})
+    try:
+        t = time.perf_counter()
+        d = sync(server, "print(1)")
+        assert d["status"] == "ok" and d["stdout"] == "1\n" and time.perf_counter() - t < 2
+    finally:
+        release.set()
+
+
+def test_a_failed_job_is_answered_at_once(server, lst, fusion):
+    t = time.perf_counter()
+    assert "ZeroDivisionError" in sync(server, "1/0", wait_s=30)["traceback"]
+    assert time.perf_counter() - t < 2
+
+
+def test_a_job_that_cannot_be_dispatched_does_not_use_up_the_wait(server, lst, monkeypatch):
+    monkeypatch.setattr(lst, "_fire", lambda jid: False)
+    t = time.perf_counter()
+    d = sync(server, "print(1)", wait_s=30)
+    assert d["status"] == "error" and "could not fire" in d["traceback"]
+    assert time.perf_counter() - t < 2
+
+
+@pytest.mark.parametrize("wait", [0.05, 0, -3, float("nan")])
+def test_a_job_still_going_is_reported_when_the_wait_ends(server, lst, monkeypatch, wait):
+    monkeypatch.setattr(lst, "_fire", lambda jid: True)         # Fusion never gets to it
+    d = sync(server, "print(1)", wait_s=wait)
+    assert d["status"] == "queued" and "STILL RUNNING" in d["output"]
+
+
+def test_an_endless_wait_is_accepted(server, lst, fusion):
+    assert sync(server, "print(1)", wait_s=float("inf"))["status"] == "ok"

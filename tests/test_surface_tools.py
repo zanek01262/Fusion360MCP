@@ -10,6 +10,8 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from conftest import volume_of
+
 
 class Collection:
     def __init__(self, items=()):
@@ -67,7 +69,7 @@ def run(code, host, root=None, **adsk_fusion):
         try:
             exec(compile(code, "<gen>", "exec"),
                  {"adsk": adsk, "_require_design": lambda: design,
-                  "find_component": lambda cn: host})
+                  "find_component": lambda cn: host, "volume_of": volume_of})
         except Exception as e:
             err = e
     return out.getvalue(), err
@@ -332,6 +334,92 @@ def test_the_old_spline_survives_rejected_points(srv, captured):
     assert "bad points" in str(err) and [s.name for s in splines] == ["old"]
 
 
+class FitPoint:
+    def __init__(self, x, y, held=False):
+        self.geometry, self.held = Pt(x, y), held
+
+    def move(self, v):
+        g = self.geometry
+        if not self.held:                       # live: a fixed point just stays
+            self.geometry = Pt(g.x + v.x, g.y + v.y, g.z + v.z)
+
+
+class Spline:
+    """As measured live: fit points are kept in order along the curve, and
+    addFitPoint takes a parameter. Here the parameter is the x coordinate."""
+    length, isClosed = 1.0, False
+
+    def __init__(self, *xs, held=()):
+        self.pts = [FitPoint(x, 0.0, x in held) for x in xs]
+        self.geometry = NS(evaluator=NS(
+            getParameterExtents=lambda: (True, float(min(xs)), float(max(xs))),
+            getParameterAtPoint=lambda p: (True, p.x)))
+
+    @property
+    def fitPoints(self):
+        points = Collection(self.pts)
+        for p in self.pts:
+            p.deleteMe = lambda p=p: self.pts.remove(p)
+        return points
+
+    def addFitPoint(self, t):
+        assert all(p.geometry.x != t for p in self.pts), "added on top of another point"
+        self.pts.append(FitPoint(t, 0.0))
+        self.pts.sort(key=lambda p: p.geometry.x)
+
+    def at(self):
+        return [(round(p.geometry.x * 10, 6), round(p.geometry.y * 10, 6)) for p in self.pts]
+
+
+def reshape(srv, captured, spline, points):
+    captured.clear()
+    code = gen(srv, captured, "respline", points_json=str(points))
+    host, splines, log = spline_host()
+    splines.items[:] = [spline]
+    spline.deleteMe = lambda: (log.append("delete old"), splines.items.remove(spline))
+    out, err = run(code, host)
+    return out, err, log, splines.items
+
+
+@pytest.mark.parametrize("points", [
+    [[0, 0], [4, 10], [8, 12], [12, 13], [16, 8], [20, 0]],     # more than it has
+    [[0, 0], [10, 15], [20, 0]], [[0, 5], [20, 5]]])            # as many, fewer
+def test_a_spline_is_reshaped_in_place(srv, captured, points):
+    """The tool said Fusion cannot add a fit point and always built a new curve,
+    which breaks every feature made from the old one. addFitPoint exists."""
+    old = Spline(0, 1, 2)
+    out, err, log, items = reshape(srv, captured, old, points)
+    assert err is None and log == [] and items == [old]          # same curve, nothing new
+    assert old.at() == [tuple(p) for p in points]
+    assert "in place: 3 -> %d fit points" % len(points) in out and "WARNING" not in out
+
+
+def test_a_point_held_by_a_constraint_is_reported(srv, captured):
+    out, err, log, items = reshape(srv, captured, Spline(0, 1, 2, held=(1,)),
+                                   [[0, 0], [10, 20], [20, 0]])
+    assert err is None and "*** WARNING: 1 fit point(s) did not move" in out
+    assert "point 1 is 20.000 mm away from it" in out
+
+
+def test_a_refused_edit_falls_back_to_a_new_curve(srv, captured):
+    old = Spline(0, 1, 2)
+    old.isClosed = True
+
+    def refuse(t):
+        raise RuntimeError("not supported")
+    old.addFitPoint = refuse
+    out, err, log, items = reshape(srv, captured, old, [[0, 0], [5, 5], [10, 5], [20, 0]])
+    assert err is None and log == ["add", "delete old"]
+    assert "could not edit the spline in place (not supported)" in out
+    assert "references to it are broken" in out
+
+
+def test_respline_refuses_a_repeated_point(srv, captured):
+    # live: Fusion accepts it, and the extrude built on the curve then fails
+    res = gen(srv, captured, "respline", points_json="[[0,0],[5,5],[5,5],[9,0]]")
+    assert res.startswith("ERROR: points 1 and 2 are the same") and captured == []
+
+
 @pytest.mark.parametrize("kw", [dict(plane="zx"), dict(curve_index=-1)])
 def test_respline_refuses_what_it_used_to_guess(srv, captured, kw):
     res = gen(srv, captured, "respline", points_json="[[0,0],[5,5]]", **kw)
@@ -342,7 +430,7 @@ def test_respline_refuses_what_it_used_to_guess(srv, captured, kw):
 
 def tangent_point(srv, captured, angle, origin, axis, radius, face_box):
     made = []
-    face = Face(area=1.0, boundingBox=NS(minPoint=Pt(*face_box[0]), maxPoint=Pt(*face_box[1])),
+    face = Face(area=1.0, tempId=1, boundingBox=NS(minPoint=Pt(*face_box[0]), maxPoint=Pt(*face_box[1])),
                 geometry=Cylinder(origin=Pt(*origin), axis=Pt(*axis), radius=radius))
     # a 10 x 10 x 1 plate carrying the cylinder: the body's centre is NOT its axis
     plate = NS(faces=[face], boundingBox=NS(minPoint=Pt(0, 0, 0), maxPoint=Pt(10, 10, 4)))
@@ -368,6 +456,92 @@ def test_tangent_point_goes_round_a_lying_tube(srv, captured):
     box = ((0, 4, 1), (10, 6, 3))
     assert tangent_point(srv, captured, 0, (0, 5, 2), (1, 0, 0), 1.0, box) == (5, 6, 2)
     assert tangent_point(srv, captured, 90, (0, 5, 2), (1, 0, 0), 1.0, box) == (5, 5, 3)
+
+
+class Nurbs(NS):
+    pass
+
+
+def wall(name, centre, radius, area, start=0, sweep=360, z=(0, 6)):
+    """A vertical curved wall going `sweep` degrees round `centre`."""
+    ends = [math.radians(start + sweep * i / 36) for i in range(37)]
+    xs, ys = ([centre[k] + radius * f(a) for a in ends] for k, f in enumerate((math.cos, math.sin)))
+    return Face(name=name, area=area, tempId=name, geometry=Nurbs(), centre=centre, radius=radius,
+                start=start, sweep=sweep, boundingBox=NS(
+                    minPoint=Pt(min(xs), min(ys), z[0]), maxPoint=Pt(max(xs), max(ys), z[1])))
+
+
+def tangent_on(srv, captured, angle, faces, box):
+    """Run the tool on a body made of `faces`; returns the point and face used."""
+    captured.clear()
+    body = NS(faces=faces, boundingBox=NS(minPoint=Pt(*box[0]), maxPoint=Pt(*box[1])))
+    for f in faces:
+        f.body = body
+    made, used, sketches = [], [], []
+
+    def ray(origin, direction, kind, tolerance, visible_only, points):
+        hits = Collection()
+        for f in (f for f in faces if hasattr(f, "sweep")):
+            ox, oy = origin.x - f.centre[0], origin.y - f.centre[1]
+            b = ox * direction.x + oy * direction.y
+            disc = b * b - (ox * ox + oy * oy - f.radius ** 2)
+            for t in ((-b - math.sqrt(disc), -b + math.sqrt(disc)) if disc >= 0 else ()):
+                p = Pt(origin.x + t * direction.x, origin.y + t * direction.y, origin.z)
+                a = math.degrees(math.atan2(p.y - f.centre[1], p.x - f.centre[0]))
+                if t > 0 and (a - f.start) % 360 <= f.sweep:
+                    hits.add(f)
+                    points.add(p)
+        return hits
+    sk = NS(name="s", sketchPoints=NS(add=lambda p: made.append(p) or p))
+    host = NS(bRepBodies=Collection([body]), xYConstructionPlane="XY", findBRepUsingRay=ray,
+              sketches=NS(add=lambda p: sketches.append(p) or sk), constructionPlanes=NS(
+                  createInput=lambda: NS(setByTangentAtPoint=lambda f, p: used.append(f)),
+                  add=lambda ci: NS(geometry=NS(origin=Pt(0, 0, 0), normal=Pt(0, 0, 1)))))
+    out, err = run(gen(srv, captured, "construction_plane_tangent", angle_deg=angle), host,
+                   BRepEntityTypes=NS(BRepFaceEntityType="face"))
+    at = (round(made[0].x, 4), round(made[0].y, 4), round(made[0].z, 4)) if made else None
+    return out, err, at, used, sketches
+
+
+def test_a_big_wall_beats_a_small_hole(srv, captured):
+    """Any cylinder used to win over any other face: on a fluted vase with a
+    1 mm drain hole the plane was made inside the hole."""
+    hole = Face(area=0.03, tempId=9, geometry=Cylinder(origin=Pt(0, 0, 0), axis=Pt(0, 0, 1),
+                radius=0.05), boundingBox=NS(minPoint=Pt(-.05, -.05, 0), maxPoint=Pt(.05, .05, .1)))
+    vase = wall("vase", (0, 0), 3.0, 110.0)
+    out, err, at, used, _ = tangent_on(srv, captured, 90, [hole, vase], ((-3, -3, 0), (3, 3, 6)))
+    assert err is None and used == [vase] and at == (0, 3, 3)
+    assert "using the Nurbs face, area 11000.0 mm^2" in out
+
+
+def test_the_plane_goes_round_the_walls_own_axis(srv, captured):
+    # a vase at x = 12 on a plate that starts at x = -6
+    vase = wall("vase", (12, 0), 3.0, 110.0)
+    for angle, at in ((0, (15, 0, 3)), (180, (9, 0, 3)), (270, (12, -3, 3))):
+        assert tangent_on(srv, captured, angle, [vase], ((-6, -3, 0), (15, 3, 6)))[2] == at
+
+
+def test_the_outside_of_a_shelled_wall_is_used(srv, captured):
+    faces = [wall("in", (0, 0), 2.8, 100.0), wall("out", (0, 0), 3.0, 110.0)]
+    _, _, at, used, _ = tangent_on(srv, captured, 0, faces, ((-3, -3, 0), (3, 3, 6)))
+    assert at == (3, 0, 3) and used == [faces[1]]
+
+
+def test_a_wall_made_of_several_faces_is_followed_all_the_way_round(srv, captured):
+    """The middle of a quarter wall is not its axis, and at 200 degrees the
+    wall is another face than the largest one."""
+    faces = [wall(i, (0, 0), 3.0, 30.0 - i, start=90 * i, sweep=90) for i in range(4)]
+    for angle in (45, 200):
+        _, err, at, used, _ = tangent_on(srv, captured, angle, faces, ((-3, -3, 0), (3, 3, 6)))
+        th = math.radians(angle)
+        assert err is None and at == (round(3 * math.cos(th), 4), round(3 * math.sin(th), 4), 3)
+        assert used == [faces[angle // 90]]
+
+
+def test_no_wall_at_the_angle_is_an_error_and_leaves_nothing(srv, captured):
+    faces = [wall("quarter", (0, 0), 3.0, 30.0, start=0, sweep=90)]
+    _, err, _, _, sketches = tangent_on(srv, captured, 200, faces, ((-3, -3, 0), (3, 3, 6)))
+    assert "no curved face at 200.0 deg" in str(err) and sketches == []
 
 
 # ---------------------------------------------------------------- edges

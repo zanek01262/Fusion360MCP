@@ -1,5 +1,43 @@
 # Changelog
 
+## 1.10.2
+
+Speed, and three wrong answers on organic shapes. Everything below was measured
+or checked in a live Fusion session (build 2707.1.38). Protocol unchanged (3).
+
+### Faster
+- Volumes. `body.volume` measures the exact surfaces again on every read, 3 s for
+  one shelled, fluted loft, and most tools read every body before and after an
+  edit. The new `volume_of(body)` helper reads the same figure in under 1 ms, and
+  all tools use it. `cut_prisms` next to that body: 2.2 s -> 0.1 s.
+- Screenshots. `Viewport.fit()` animates for 0.55 s; the camera now fits itself.
+  Five views: 2.8 s -> 0.5 s, with identical pixels. `set_view`: 0.67 s -> 0.04 s.
+- Every call. The add-in looked for a finished job every 0.1 s; now the job wakes
+  the waiting request. A trivial call: 116 ms -> 30 ms.
+- `ping_fusion`, `heartbeat`, `get_state`, `job_status`, `fusion_help` and
+  `explain_fillet_error` answer while another call waits for a long job. A ping
+  during a 4 s job took 3.6 s, now about 20 ms. Everything else still runs one at
+  a time, in the order it was sent.
+
+### Fixed
+- `sweep_tube_check` missed sharp corners: a 90-degree corner beside one gentle
+  arc was "comfortable". It now lists each corner with its angle and position. It
+  also claimed that a corner WILL self-intersect, which is wrong: Fusion mitres it
+  into a hard elbow. What does fail is an end leg no longer than
+  `r * tan(angle / 2)`, and that is now predicted.
+- `construction_plane_tangent` preferred any cylinder over any other face, so a
+  vase with a 1 mm hole got its plane inside the hole. It now takes the largest
+  curved face of any kind and says which. On lofts and cones the plane is placed
+  on the wall itself; it used to come out tilted and at another angle.
+- `respline` said Fusion cannot add a fit point, and always replaced the curve,
+  which broke every feature built on it. It now edits the curve in place, open or
+  closed, with more or fewer points. Points held by a constraint are reported, a
+  repeated point is refused, and features that were already unhealthy are no
+  longer blamed on the edit.
+
+### Tests
+434 tests (was 330). New: `test_concurrency.py`.
+
 ## 1.10.1
 
 A full review of both files, then a live run in Fusion (build 2705.1.30) that
