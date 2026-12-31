@@ -147,6 +147,27 @@ and scripts are registered differently.
 
 ---
 
+## Updating to a new version
+
+1. Download the new version, or `git pull`, into any folder.
+2. Run the updater from that folder:
+   - **Windows:** double-click `update.bat`
+   - **macOS/Linux:** `./launch.sh update`
+
+   It finds the folder your Claude Desktop config points at and Fusion's add-in folder,
+   and copies `fusion_mcp_server.py`, `fusion_mesh.py` and `MCPListener.py` there. Each file it
+   replaces stays beside the new one as `<file>.<old version>.bak`. It never replaces a
+   newer version, and if a copy fails it puts the old files back.
+3. Restart what it names: the add-in in Fusion (Shift+S → Add-Ins → MCPListener →
+   **Stop → Run**), and Claude Desktop (quit it from its icon next to the clock;
+   closing the window is not enough).
+
+`launch.bat update --dry-run` shows what it would replace and changes nothing. To go
+back, rename the `.bak` files. For a first installation follow parts A to C above: the
+updater only replaces what is already installed.
+
+---
+
 ## Is the server running? (a common confusion)
 
 You **don't** start `fusion_mcp_server.py` yourself, and the launcher does
@@ -155,7 +176,8 @@ You **don't** start `fusion_mcp_server.py` yourself, and the launcher does
 - **Claude Desktop launches the server** automatically (as a hidden background
   child process) whenever it starts, based on the config. It stops when you quit
   Claude Desktop.
-- **The launcher only inspects** your setup — it never leaves anything running.
+- **The launcher only inspects** your setup (`update` also copies files) — it never
+  leaves anything running.
   When `launch.bat` says "press any key" and the window closes, nothing was
   started or stopped.
 - **To know it's running:** ask Claude to "Ping Fusion." If the `fusion360`
@@ -176,9 +198,9 @@ You installed into a different Python than the launcher/Claude uses. Re-run with
 prints which interpreter it's using — match that.
 
 **Preflight says "Claude Desktop config not found."**
-The launcher checks the standard location
-(`%APPDATA%\Claude\claude_desktop_config.json` /
-`~/Library/Application Support/Claude/...`). If yours is elsewhere, that's fine —
+The launcher checks the standard locations
+(`%APPDATA%\Claude\claude_desktop_config.json`, the folders under `%LOCALAPPDATA%` that
+the Windows app uses, `~/Library/Application Support/Claude/...`). If yours is elsewhere, that's fine —
 trust **Settings → Developer → Edit Config** as the source of truth instead. The
 WARN doesn't block anything.
 

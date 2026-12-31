@@ -169,7 +169,7 @@ class Fusion:
                 b.size = v
         return self.tl.put(Named(bodies=made, healthState=1 if said else 0, errorOrWarningMessage=said or ""), undo)
 
-    def run(self, code):
+    def run(self, code, **more):
         adsk = NS(core=NS(Point3D=NS(create=Pt), ObjectCollection=NS(create=Collection),
                           ValueInput=NS(createByReal=lambda v: v, createByString=lambda s: s)),
                   fusion=NS(DesignTypes=NS(ParametricDesignType="param"),
@@ -179,9 +179,9 @@ class Fusion:
                             ThroughAllExtentDefinition=NS(create=lambda: "through")))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            exec(compile(code, "<gen>", "exec"), {
-                "adsk": adsk, "_require_design": lambda: self.design,
-                "find_component": lambda n: self.host, "volume_of": lambda b: b.size})
+            exec(compile(code, "<gen>", "exec"), dict(
+                more, adsk=adsk, _require_design=lambda: self.design,
+                find_component=lambda n: self.host, volume_of=lambda b: b.size))
         return out.getvalue()
 
 
@@ -374,7 +374,7 @@ class Bracket(Named):
                 cx + r * math.cos(2 * math.pi * t), cy + r * math.sin(2 * math.pi * t), z),
                 lambda t: (-math.sin(2 * math.pi * t), math.cos(2 * math.pi * t), 0),
                 (side[i], (-1, 0, 0)), (wall, (0, 0, -1)))      # seen halfway round, at -x
-        self.boundingBox = NS(maxPoint=NS(z=max(z for _x, z in outline) / 10))
+        self.boundingBox = NS(minPoint=Pt(0, 0, 0), maxPoint=Pt(9, 9, max(z for _x, z in outline) / 10))
         self.faces = []
 
     @staticmethod

@@ -30,6 +30,8 @@ About 70 tools Claude can call, grouped as:
   Fusion can't round a joint, `melt_join` blends the parts as a mesh.
 - **Print check** — thin walls, slots that print shut, overhangs, parts in mid-air,
   bed size, and gaps between parts, each with its position.
+- **Your way up** — "top", "front" and "height" mean what you see, in Y-up and Z-up
+  designs alike, and exported parts stand in the slicer as they do in Fusion.
 - **Parametric** — named user parameters so models stay adjustable.
 - **Faces** — sketch and drill on a selected face, not just the base plane.
 - **Assemblies** — components, occurrences, linear copies of hardware, grounding,
@@ -112,9 +114,10 @@ You just keep Fusion open with the add-in running.
 | `MCPListener.py` | The add-in that runs **inside Fusion**. |
 | `fusion_mcp_server.py` | The MCP server **Claude Desktop launches**. |
 | `fusion_mesh.py` | Mesh arithmetic for `print_check` and `melt_join`. Keep it next to `fusion_mcp_server.py`. |
-| `launch.py` / `launch.sh` / `launch.bat` | Preflight health-checker. |
+| `launch.py` / `launch.sh` / `launch.bat` | Preflight health-checker, and the updater. |
+| `update.bat` | Double-click to install a new version over the old one (macOS/Linux: `./launch.sh update`). |
 | `docs/claude_project_instructions.md` | Paste into a Claude Project to teach it the conventions. |
-| `RELEASE_NOTES.md` | Notes for the current release (v1.12.0). |
+| `RELEASE_NOTES.md` | Notes for the current release (v1.13.0). |
 | `CHANGELOG.md` | Full per-version history. |
 | `requirements.txt` | Python dependencies. |
 | `requirements-dev.txt` | Adds `pytest`, for the test suite. |

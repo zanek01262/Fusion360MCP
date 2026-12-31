@@ -1,4 +1,32 @@
-# v1.12.0 — From an outline to a checked print
+# v1.13.0 — Up is up
+
+- **Top means top.** Fusion designs have either Z or Y pointing up. Until now only the
+  screenshots followed that; the tools always took Z. In a Y-up design parts were built
+  lying on their side, and "drill from the top" drilled from the front. Now every tool
+  means what you see on screen. In a Z-up design nothing changes.
+- **Parts stand in the slicer as they do in Fusion**, from `export_stl` and
+  `export_3mf`, and `print_check` judges them that way. When it says another side up
+  prints better, the export takes that too (`up="-z"`).
+- **Updating is one step.** Double-click `update.bat` in the new version's folder (macOS:
+  `./launch.sh update`). It copies the files where they belong, keeps the old ones as
+  backups, and says what to restart.
+- **Checked in a real slicer.** A melted mesh and a 3MF with several parts were loaded
+  and sliced in Bambu Studio: nothing to repair, the right sizes. Parts in a 3MF are now
+  named after their component instead of all being "Body1".
+
+**If you have a Y-up design that an earlier version built, read this.** Its parts lie on
+their side on screen, and are now exported that way too. Ask Claude to run
+`set_up_axis("z")` once in that design: it turns the view, not the parts, and everything
+stands. Or export with `up="z"`, which gives the same file as before. Ask "which way is
+up in this design?" if you are not sure.
+
+Y-up is a setting: Preferences → General → Default modeling orientation. New, empty Y-up
+designs can be switched with `set_up_axis("z")` too; Claude is told to do that before it
+starts to build.
+
+# What 1.12 brought
+
+From an outline to a checked print.
 
 Four additions, all for parts that end up on a 3D printer:
 
@@ -18,7 +46,7 @@ Four additions, all for parts that end up on a 3D printer:
 a design while it stayed where it was. If you built an assembly with an earlier
 version, check where its first part is.
 
-**This version needs one more file and one more library.** See Upgrading below.
+**1.12.0 and later need one more file and one more library.** See Upgrading below.
 
 Limits: `print_check` samples the surface, so "nothing found" is no proof; still look at
 the slicer's preview. A `melt_join` of several branches can take most of a minute.
@@ -92,8 +120,9 @@ the workarounds into tools.
 
 ## Upgrading
 
-Update every file in the table (the versions of the server and the add-in move in
-lockstep):
+Double-click `update.bat` (macOS/Linux: `./launch.sh update`) in the folder of this
+version. It replaces what is installed and says what to restart. Or by hand; the
+versions of the server and the add-in move in lockstep:
 
 | File | Goes to |
 |---|---|
@@ -109,7 +138,7 @@ lockstep):
   token; see the v1.9.0 release notes.
 
 Then run the preflight (`launch.bat` / `./launch.sh`) or ask Claude to
-**"Ping Fusion."** Expect `server v1.12.0 | listener v1.12.0`.
+**"Ping Fusion."** Expect `server v1.13.0 | listener v1.13.0`.
 
 ## Fixes from the review and the live run (1.10.1)
 
@@ -208,9 +237,9 @@ face id shared by two bodies.
 
 ## Known limitations
 
-- **Model-space tools still mean +Z by "top".** `create_box` extrudes along +Z,
-  `drill_hole` cuts from the highest Z and `sketch_on_face('top')` picks max Z,
-  even in a Y-up design. Views follow the design; geometry tools don't yet.
+- **Coordinates are the model's own.** `tapered_tube`, `cut_prisms`, `move_component` and
+  raw code take x, y, z, which in a Y-up design is not [right, back, up].
+- **STEP files keep the model's axes**, so other CAD programs show a Y-up design lying down.
 - **`open_document` / `list_versions` need `app.data` file lookups.** When
   those are broken for a session, open the design in the Fusion UI.
 - **`defineAsFreeMove` and `defineAsOffset` are refused** by the listener; the

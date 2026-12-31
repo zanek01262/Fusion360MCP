@@ -408,7 +408,7 @@ def test_3mf_shares_corner_points_and_keeps_the_name(srv, captured, tmp_path):
 def test_3mf_of_a_design_has_every_visible_body_in_place(srv, captured, tmp_path):
     def occ(body, m, visible=True):
         bodies = [body, Solid("Off too", visible=False)]
-        return SimpleNamespace(isVisible=visible, transform2=SimpleNamespace(asArray=lambda: m),
+        return SimpleNamespace(isVisible=visible, name="Part:1", transform2=SimpleNamespace(asArray=lambda: m),
                                component=SimpleNamespace(bRepBodies=bodies, meshBodies=[]))
     turned = (0, -1, 0, 5, 1, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 1)       # 90 deg about Z; cm
     plain = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)

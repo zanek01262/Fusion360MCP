@@ -294,6 +294,7 @@ def fusion(srv, monkeypatch, tmp_path):
     adsk = NS(fusion=NS(MeshBody=MeshBody, TemporaryBRepManager=NS(get=lambda: temp),
                         BooleanTypes=NS(IntersectionBooleanType=1)))
     design = NS(rootComponent=root)
+    app = NS(measureManager=NS(measureMinimumDistance=between))
 
     def send(code, compact=True):
         sent.append(code)
@@ -305,7 +306,7 @@ def fusion(srv, monkeypatch, tmp_path):
         try:
             with contextlib.redirect_stdout(out):
                 exec(compile(code, "<job>", "exec"), {
-                    "adsk": adsk, "app": NS(measureManager=NS(measureMinimumDistance=between)),
+                    "adsk": adsk, "app": app,
                     "_require_design": lambda: design, "find_component": lambda n: root,
                     "volume_of": lambda b: b.volume})
         except RuntimeError as e:
@@ -313,8 +314,18 @@ def fusion(srv, monkeypatch, tmp_path):
         return "STATUS: OK\n" + out.getvalue()
     monkeypatch.setattr(srv, "_send", send)
     monkeypatch.setattr(srv.tempfile, "tempdir", str(tmp_path))
-    yield NS(root=root, gaps=gaps, sent=sent, send=send)
+    yield NS(root=root, gaps=gaps, sent=sent, send=send, app=app)
     assert not os.listdir(tmp_path), "left behind: %s" % os.listdir(tmp_path)
+
+
+def test_a_print_is_judged_standing_as_in_the_design(srv, fusion):
+    """20 x 20 on the bed and 60 tall where Y is up; lying down if told Z"""
+    fusion.root.bRepBodies.append(Solid("Post", box((0, 0, 0), (20, 60, 20))))
+    assert "20.0 x 60.0 mm on the bed, 20.0 mm tall" in srv.print_check()
+    fusion.app.activeViewport = NS(frontEyeDirection=NS(asArray=lambda: (0.0, 0.0, -1.0)),
+                                   frontUpDirection=NS(asArray=lambda: (0.0, 1.0, 0.0)))
+    assert "20.0 x 20.0 mm on the bed, 60.0 mm tall" in srv.print_check()
+    assert "20.0 x 60.0 mm on the bed, 20.0 mm tall" in srv.print_check(up="z")
 
 
 def test_solids_and_meshes_are_read_from_fusion(srv, fusion):

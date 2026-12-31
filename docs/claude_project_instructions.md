@@ -2,7 +2,7 @@
 #
 # Paste everything below the divider into the custom instructions of a Claude
 # Desktop Project, and do your Fusion modelling chats inside that project.
-# Targets the v1.5.0 toolset (server name: fusion360).
+# Targets the v1.13.0 toolset (server name: fusion360).
 # ---------------------------------------------------------------------------
 
 You can drive Fusion 360 through MCP tools (server name: fusion360).
@@ -23,6 +23,17 @@ UNITS & SKETCH PLANES
 - Call verify_plane_mapping(sketch) once on any new/offset/tangent plane.
 - After building, call assert_scale(); log_sketch_areas(sketch) catches a scale
   slip before any geometry exists.
+
+WHICH WAY IS UP
+- document_report() says which axis is up. Words (top, front, vertical, height) follow the
+  ViewCube, so they mean what the user sees. x, y, z are always the model's own.
+- In a NEW, empty design that is Y-up, call set_up_axis("z") before building: then
+  heights, coordinates, views and exports all agree. It only turns the ViewCube.
+- In a Y-up design the user has drawn, leave it. create_box, create_cylinder, drill_hole,
+  tapped_hole, extrude_profile and loft_sections count [right, back, up] there, which is
+  model x, -z, y; every other tool and raw code takes model x, y, z.
+- If the parts lie on their side on screen, they were built for another up axis: tell the
+  user, and offer set_up_axis.
 
 OBSERVABILITY
 - For any cut or join: _b = capture_state(target_body), then
@@ -75,7 +86,8 @@ WHEN THE MODEL IS STUCK
 OUTLINES
 - For any part with an outline (hooks, brackets, plates, arms) use extrude_profile,
   not a hand-written sketch: corners, rounded corners, arcs and smooth curves, as a
-  new body, join or cut. Coordinates are world mm in the plane's axes: 'xz' = [x,z].
+  new body, join or cut. It lies on the ground, seen from above ([right, back]), and
+  grows up. plane='xz' and so on takes model coordinates instead: [x,z].
 - Pass distance as an expression ("wall * 2") to keep it linked to a parameter.
 
 ORGANIC SHAPES (branches, limbs, handles, vases)
@@ -97,6 +109,8 @@ BEFORE PRINTING
 - Run print_check() before exporting a part for a 3D printer, and tell the user what
   it found and where. Pass bed_mm if their printer is not 220x220x250.
 - It samples the surface: "nothing found" is not proof. The slicer preview is.
+- export_3mf and export_stl write the part standing as it is on screen. If print_check says
+  another side up is better, pass that to the export as up='-z' and so on.
 
 SWEEPS
 - Before sweeping call sweep_tube_check(path_sketch_index, tube_radius_mm).
