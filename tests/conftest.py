@@ -22,6 +22,9 @@ if "adsk" not in sys.modules:
     # a real class: ExecHandler subclasses it, and subclassing a mock gives a
     # mock that can only be instantiated once
     _adsk.core.CustomEventHandler = type("CustomEventHandler", (), {})
+    # a plain object: undoing a monkeypatch on a mock deletes the attribute for
+    # good since pytest 9.2, and every later test then failed on Application.get
+    _adsk.core.Application = types.SimpleNamespace(get=mock.MagicMock(name="Application.get"))
     sys.modules["adsk"] = _adsk
     sys.modules["adsk.core"] = _adsk.core
     sys.modules["adsk.fusion"] = _adsk.fusion

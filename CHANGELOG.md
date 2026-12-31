@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.11.1
+
+### Fixed
+- `export_stl` and `export_3mf` could report EXPORT FAILED for a good file, when the
+  same file was exported twice within one tick of the clock (15 ms, or 2 s on a USB
+  stick). They compared time stamps; now the file they read back is the proof.
+- The test suite works with pytest 9.2, which broke four listener tests.
+
+536 tests. Everything else is as in 1.11.0.
+
 ## 1.11.0
 
 Tools for organic shapes, and exports that hold what was asked for. Everything

@@ -1,4 +1,4 @@
-# v1.11.0 — Organic shapes without hand-written code
+# v1.11.1 — Organic shapes without hand-written code
 
 Branches, handles and vases used to need long scripts of raw Fusion code. Three
 new tools build them and check their own work:
@@ -23,6 +23,9 @@ before the tool says it was exported. Mesh bodies and hidden bodies export as we
 
 **Changed behaviour to know about:** `quality` now has an effect, so an STL may
 have more or fewer triangles than before.
+
+1.11.1 is 1.11.0 plus one fix: exporting the same STL or 3MF twice in quick
+succession no longer reports a failure that did not happen.
 
 # What 1.10.2 brought
 
@@ -74,7 +77,7 @@ Update both files, as with every release (the versions move in lockstep):
   token; see the v1.9.0 release notes.
 
 Then run the preflight (`launch.bat` / `./launch.sh`) or ask Claude to
-**"Ping Fusion."** Expect `server v1.11.0 | listener v1.11.0`.
+**"Ping Fusion."** Expect `server v1.11.1 | listener v1.11.1`.
 
 ## Fixes from the review and the live run (1.10.1)
 

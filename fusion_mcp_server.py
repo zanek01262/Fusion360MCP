@@ -67,7 +67,7 @@ def _compact(text: str) -> str:
 # The one version number. MCPListener.LISTENER_VERSION must match (the
 # listener lives in a separate folder, so it cannot import this);
 # tests/test_versions.py fails the build if any copy drifts.
-SERVER_VERSION = "1.11.0"
+SERVER_VERSION = "1.11.1"
 EXPECTED_PROTOCOL = 3
 
 # Auth token the listener writes at startup (see MCPListener.py). Read fresh on
@@ -649,7 +649,7 @@ def job_status(job_id: str) -> str:
 @mcp.tool()
 def run_fusion_code(code: str) -> str:
     """Execute arbitrary Python inside the running Fusion 360 session.
-    [server v1.11.0 - if this looks old, Claude Desktop is showing a CACHED tool
+    [server v1.11.1 - if this looks old, Claude Desktop is showing a CACHED tool
      schema; fully restart it.]
 
     `adsk`, `app`, `ui` are in scope, plus ~30 injected helpers. Fusion's API is
@@ -2439,15 +2439,24 @@ def _joint_code(ca, cb, motion, axis, use_origin, ax, ay, az, bx, by, bz):
 # ==========================================================================
 # EXPORT
 # ==========================================================================
-def _export_verify(kind: str, indent: int = 0) -> str:
+def _export_verify(kind: str, indent: int = 0, read_back: bool = False) -> str:
     """Generated-code tail shared by the export tools; expects _os, _p, _m0 and
     _ok to be set. CONFIRMED needs the call to succeed AND the file to have
     been written by THIS call: a file left at the same path by an earlier
-    export used to pass the size check even when this export failed."""
+    export used to pass the size check even when this export failed.
+
+    read_back: the tool wrote the file itself and _ok says that it was read back
+    complete. That proves more than the time stamp, which stays the same when two
+    exports fall into one tick of the clock (2 s on a USB stick)."""
     lines = [
+        "_sz = _os.path.getsize(_p) if _os.path.exists(_p) else -1",
+        "_m0, _fresh = None, _ok",
+    ] if read_back else [
         "_sz = _os.path.getsize(_p) if _os.path.exists(_p) else -1",
         "_m1 = _os.stat(_p).st_mtime_ns if _os.path.exists(_p) else None",
         "_fresh = _m1 is not None and _m1 != _m0",
+    ]
+    lines += [
         "if _ok and _sz > 0 and _fresh:",
         "    print('CONFIRMED: exported " + kind + " to %s (%d bytes)' % (_p, _sz))",
         "else:",
@@ -2496,7 +2505,6 @@ _MESH_EXPORT_HEAD = (
     "import os as _os\n"
     "import struct as _struct\n"
     "import zipfile as _zipfile\n"
-    "_m0 = _os.stat(_p).st_mtime_ns if _os.path.exists(_p) else None\n"
     "_ok = False\n"
     "design = _require_design()\n"
     "def _body_called(name):\n"
@@ -2640,7 +2648,7 @@ def export_stl(filepath: str, body_index: int = 0, quality: str = "medium",
         "            f.write('endloop\\nendfacet\\n')\n"
         "        f.write('endsolid mesh\\n')\n"
         "_ok = _finish(len(tri))\n"
-    ) + _export_verify("STL")
+    ) + _export_verify("STL", read_back=True)
     return _send(code)
 
 
@@ -2711,7 +2719,7 @@ def export_3mf(filepath: str, body_name: str = "", quality: str = "high",
         "if not NAME:\n"
         "    print('%d object(s), %d triangles' % (len(items), total))\n"
         "_ok = _finish(total)\n"
-    ) + _export_verify("3MF")
+    ) + _export_verify("3MF", read_back=True)
     return _send(code)
 
 

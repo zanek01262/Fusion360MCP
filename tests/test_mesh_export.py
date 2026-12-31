@@ -383,6 +383,18 @@ def test_quality_and_tolerance_reach_the_mesher(srv, captured, tmp_path, tool, p
                     "0.02": (0.02, 15.0)}
 
 
+@pytest.mark.parametrize("tool,path", [("export_stl", "s.stl"), ("export_3mf", "s.3mf")])
+def test_exporting_again_at_once_is_not_a_failure(srv, captured, tmp_path, monkeypatch, tool, path):
+    """Two exports within one tick of the file clock leave the same time stamp;
+    the second was reported as EXPORT FAILED (seen on GitHub's Windows machines)."""
+    path, real = str(tmp_path / path), os.stat
+    monkeypatch.setattr(os, "stat", lambda p, *a, **kw: SimpleNamespace(st_mtime_ns=5, st_size=real(p).st_size)
+                        if p == path else real(p, *a, **kw))
+    for _ in range(2):
+        out, err = export(srv, captured, tool, export_env([Solid("Hook")], []), path, body_name="Hook")
+        assert err is None and "CONFIRMED" in out and "FAILED" not in out
+
+
 def test_3mf_shares_corner_points_and_keeps_the_name(srv, captured, tmp_path):
     """24 loose corners instead of 8 shared ones is a pile of triangles to a slicer."""
     path = str(tmp_path / "o.3mf")
