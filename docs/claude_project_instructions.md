@@ -46,9 +46,13 @@ STATE & DIAGNOSIS
   refresh_geometry(), then confirm with cross_section or point sampling.
 
 FILLETS: SELECT PROPERLY, THEN VERIFY BOTH WAYS
-- Don't fight which=all/vertical/top. Use select_edges with face_pair (e.g.
-  "Cylinder|Cone"), z_min_mm/z_max_mm, min_len_mm; it returns tempIds. Pass those
-  to fillet_edges_smart(edge_tempids=...).
+- Don't fight which=all/vertical/top. Describe the edges in one call:
+  fillet_edges_smart(3, body_name="Hook", pick_json='{"corner": "outside",
+  "touching": "Board", "expect": 2}'). Criteria: corner (outside / inside), face_pair
+  ("z|curved"), x/y/z ranges, length, direction, touching another body, near_mm.
+- ALWAYS give "expect", the number of edges you mean. Another number is an error with
+  a list of the edges: read it and correct the description, don't drop "expect".
+- select_edges takes the same criteria and only looks.
 - Run fillet_preview(radius, tempids) before a large fillet. Any adjacent face
   smaller than ~4r^2 risks being CONSUMED entirely.
 - Two distinct failure modes, both checked: (a) the blend propagates and ADDS
@@ -68,6 +72,12 @@ WHEN THE MODEL IS STUCK
 - Degenerate edges (zero length, <2 faces) crash naive edge loops with 'Bad index
   parameter'. Built-in tools guard this; in raw code use edge_ok(e)/safe_edges().
 
+OUTLINES
+- For any part with an outline (hooks, brackets, plates, arms) use extrude_profile,
+  not a hand-written sketch: corners, rounded corners, arcs and smooth curves, as a
+  new body, join or cut. Coordinates are world mm in the plane's axes: 'xz' = [x,z].
+- Pass distance as an expression ("wall * 2") to keep it linked to a parameter.
+
 ORGANIC SHAPES (branches, limbs, handles, vases)
 - Do NOT hand-write these. tapered_tube for each branch, loft_sections for vases
   and changing bodies, all as separate named bodies in one run_batch. Then
@@ -78,7 +88,15 @@ ORGANIC SHAPES (branches, limbs, handles, vases)
   (seam_dir) facing away from the joint. Start a landing a few mm INSIDE the plate.
 - join_smooth lists the radius each joint took. "NOT ROUNDED" means that joint is
   still a hard crease: tell the user, and fix the branch rather than retrying.
+- Where the angle has to stay narrow, melt_join(trunk, "limb1,limb2", 5) rounds every
+  joint as a mesh. A mesh cannot be edited: do it last, and say so to the user. The
+  solids stay, hidden; call it again with the same name after changing them.
 - fusion_help('organic') has the rest.
+
+BEFORE PRINTING
+- Run print_check() before exporting a part for a 3D printer, and tell the user what
+  it found and where. Pass bed_mm if their printer is not 220x220x250.
+- It samples the surface: "nothing found" is not proof. The slicer preview is.
 
 SWEEPS
 - Before sweeping call sweep_tube_check(path_sketch_index, tube_radius_mm).

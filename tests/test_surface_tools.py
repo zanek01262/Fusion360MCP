@@ -39,6 +39,9 @@ class Pt:
     def __init__(self, x, y, z=0.0):
         self.x, self.y, self.z = x, y, z
 
+    def asArray(self):
+        return self.x, self.y, self.z
+
     def distanceTo(self, o):
         return math.dist((self.x, self.y, self.z), (o.x, o.y, o.z))
 
@@ -617,17 +620,52 @@ def test_activate_prefers_the_exact_name_and_refuses_a_tie(srv, captured):
     assert gen(srv, captured, "activate_document", name_or_index=" ").startswith("ERROR")
 
 
+class Placed:
+    """An occurrence as Fusion has it: transform2 is a new matrix on every read, and a
+    pinned one ignores what it is set to."""
+
+    def __init__(self, pinned=False, held=False):
+        self.name, self.isGroundToParent, self.held = "A:1", pinned, held
+        self.at, self.rotation = Pt(0, 0, 0), "kept"
+
+    @property
+    def transform2(self):
+        return NS(translation=self.at, rotation=self.rotation)
+
+    @transform2.setter
+    def transform2(self, m):
+        if not self.isGroundToParent and not self.held:
+            self.at, self.rotation = m.translation, m.rotation
+
+
+def move(srv, captured, occ):
+    code = gen(srv, captured, "move_component", component_name="A", x_mm=10, y_mm=0, z_mm=5)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        exec(code, {"_require_design": lambda: NS(rootComponent=None, snapshots=None),
+                    "find_occurrence": lambda n: occ, "adsk": NS(core=NS(Vector3D=NS(create=Pt)))})
+    return out.getvalue()
+
+
 def test_moving_a_part_uses_transform2(srv, captured):
     """Occurrence.transform is retired: it 'returns incorrect results'."""
-    occ = NS(transform2=NS(translation=None, rotation="kept"))
-    code = gen(srv, captured, "move_component", component_name="A", x_mm=10, y_mm=0, z_mm=5)
-    ns = {"_require_design": lambda: NS(rootComponent=None, snapshots=None),
-          "find_occurrence": lambda n: occ,
-          "adsk": NS(core=NS(Vector3D=NS(create=lambda *a: a)))}
-    with contextlib.redirect_stdout(io.StringIO()):
-        exec(code, ns)
-    assert occ.transform2.translation == (1.0, 0.0, 0.5)
-    assert occ.transform2.rotation == "kept" and not hasattr(occ, "transform")
+    occ = Placed()
+    assert move(srv, captured, occ) == "moved A to (10,0,5)mm\n"
+    assert occ.at.asArray() == (1.0, 0.0, 0.5)
+    assert occ.rotation == "kept" and not hasattr(occ, "transform")
+
+
+def test_a_pinned_part_is_released_before_it_is_moved(srv, captured):
+    """Fusion pins the first component; it stayed at 0,0,0 and the tool said 'moved'"""
+    occ = Placed(pinned=True)
+    text = move(srv, captured, occ)
+    assert occ.at.asArray() == (1.0, 0.0, 0.5) and "moved A" in text
+    assert "NOTE: it was pinned to its parent" in text and occ.isGroundToParent is False
+
+
+def test_a_part_that_does_not_move_is_reported(srv, captured):
+    text = move(srv, captured, Placed(held=True))
+    assert "*** NOT APPLIED: A:1 is at (0, 0, 0) mm" in text and "moved" not in text
 
 
 def test_copying_and_listing_parts_use_transform2(srv, captured):

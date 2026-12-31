@@ -1,4 +1,31 @@
-# v1.11.1 — Organic shapes without hand-written code
+# v1.12.0 — From an outline to a checked print
+
+Four additions, all for parts that end up on a 3D printer:
+
+- **`extrude_profile`** draws an outline from lines, rounded corners, arcs and smooth
+  curves, and extrudes it in one call: a new body, a join or a cut.
+- **Fillets land on the edges you mean.** Describe them ("outside corners that touch
+  the board") and say how many you expect. If the number is different, nothing is
+  rounded, and you see what was found.
+- **`print_check`** looks for thin walls, slots that print shut, overhangs, parts in
+  mid-air, parts too big for the bed, and parts too close together. It gives the place
+  of each problem, and says when another side up would print better.
+- **`melt_join`** rounds the joints Fusion can't, such as forks at narrow angles. It
+  melts the parts into one watertight mesh. Your solids are kept, hidden. A mesh can't
+  be edited like a solid, so do this last.
+
+**One fix to know about:** `move_component` reported success for the first component of
+a design while it stayed where it was. If you built an assembly with an earlier
+version, check where its first part is.
+
+**This version needs one more file and one more library.** See Upgrading below.
+
+Limits: `print_check` samples the surface, so "nothing found" is no proof; still look at
+the slicer's preview. A `melt_join` of several branches can take most of a minute.
+
+# What 1.11 brought
+
+Organic shapes without hand-written code.
 
 Branches, handles and vases used to need long scripts of raw Fusion code. Three
 new tools build them and check their own work:
@@ -65,19 +92,24 @@ the workarounds into tools.
 
 ## Upgrading
 
-Update both files, as with every release (the versions move in lockstep):
+Update every file in the table (the versions of the server and the add-in move in
+lockstep):
 
 | File | Goes to |
 |---|---|
 | `fusion_mcp_server.py` | your project folder (whatever `claude_desktop_config.json` points at) → restart Claude Desktop |
+| `fusion_mesh.py` (new in 1.12.0) | the same folder as `fusion_mcp_server.py` |
 | `MCPListener.py` | `%appdata%\Autodesk\Autodesk Fusion 360\API\AddIns\MCPListener\` → Shift+S → MCPListener → **Stop → Run** |
 
-- **From 1.9.x:** same protocol (3), same auth token. Nothing else to do.
+- **From any earlier version:** run `python -m pip install -r requirements.txt` once,
+  with the Python that Claude Desktop starts. It adds `numpy`, which `print_check` and
+  `melt_join` need. All other tools work without it.
+- **From 1.9.x or later:** same protocol (3), same auth token.
 - **From 1.8.x or earlier:** 1.9.0 changed the wire protocol and added an auth
   token; see the v1.9.0 release notes.
 
 Then run the preflight (`launch.bat` / `./launch.sh`) or ask Claude to
-**"Ping Fusion."** Expect `server v1.11.1 | listener v1.11.1`.
+**"Ping Fusion."** Expect `server v1.12.0 | listener v1.12.0`.
 
 ## Fixes from the review and the live run (1.10.1)
 

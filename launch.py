@@ -32,6 +32,7 @@ import subprocess
 LISTENER_URL = "http://127.0.0.1:8765"
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER = os.path.join(HERE, "fusion_mcp_server.py")
+MESH = os.path.join(HERE, "fusion_mesh.py")
 # Written by the listener at startup; see the Security note in MCPListener.py.
 TOKEN_PATH = os.path.join(os.path.expanduser("~"), ".fusion_mcp", "listener_token")
 
@@ -63,7 +64,7 @@ def check_deps():
         print(ok("mcp SDK importable"))
     except Exception as e:
         print(bad("mcp not importable: {}".format(e)))
-        print("       fix: pip install \"mcp[cli]\" requests")
+        print("       fix: pip install \"mcp[cli]\" requests numpy")
         all_ok = False
     try:
         import requests  # noqa: F401
@@ -71,6 +72,16 @@ def check_deps():
     except Exception as e:
         print(bad("requests not importable: {}".format(e)))
         all_ok = False
+    # only two tools need these, so a miss is a warning
+    try:
+        import numpy  # noqa: F401
+        print(ok("numpy importable"))
+    except Exception as e:
+        print(warn("numpy not importable: {} - print_check and melt_join won't work".format(e)))
+        print("       fix: \"{}\" -m pip install -r requirements.txt".format(sys.executable))
+    if not os.path.exists(MESH):
+        print(warn("fusion_mesh.py is missing next to the server - print_check and "
+                   "melt_join won't work"))
     return all_ok
 
 

@@ -39,7 +39,12 @@ ARGS = {
     "cut_prisms": {"prisms": '[{"x":0,"y":0,"z":5,"w":4,"d":4,"h":20}]'},
     "fillet_edges_smart": {"radius_mm": 2, "edge_tempids": "1,2",
                            "component_name": "Lid"},
-    "select_edges": {"face_pair": "Cone", "z_min_mm": 1.0},
+    "select_edges": {"face_pair": "Cone|z", "z_min_mm": 1.0, "corner": "outside", "touching": "Lid",
+                     "near_mm": "1,2,3", "direction": "x", "expect": 2, "body_name": "Box"},
+    "extrude_profile": {"outline_json": '[[0,-9],[20,-9,3],[20,0],{"arc":[[22,5],[20,10]]},'
+                                        '{"curve":[[10,12],[0,10]],"tangent":"end"}]',
+                        "distance": "thick * 2", "holes_json": '[{"circle":[8,5,2]}]',
+                        "offset": 3, "plane": "xz"},
     "fillet_preview": {"radius_mm": 1, "edge_tempids": "3,4",
                        "component_name": "Lid"},
     "force_delete_feature": {"feature_name": "Fillet1"},
@@ -58,6 +63,8 @@ ARGS = {
     "loft_sections": {"sections_json": '[{"at":[0,0,0],"shape":"circle","r":20},'
                                        '{"at":[0,0,30],"shape":"rect","w":30,"h":20,"corner":4}]'},
     "join_smooth": {"target_body": "Trunk", "tool_bodies": "Limb, Twig", "radius_mm": 5},
+    "melt_join": {"target_body": "Trunk", "tool_bodies": "Limb, Twig", "blend_mm": 5},
+    "print_check": {"body_names": "Trunk, Limb"},
     "save_document": {"name": "x", "project_name": "_Project"},
     "list_recent_designs": {"project_name": "_Project"},
     "view_model": {"projection": "ortho", "show": "Cleat hook"},

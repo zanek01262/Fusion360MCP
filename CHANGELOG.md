@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.12.0
+
+From an outline to a checked print, and joints that Fusion can't round. Everything
+was run in a live Fusion session. Protocol unchanged (3). `print_check` and
+`melt_join` need `numpy` and the new file `fusion_mesh.py` next to the server.
+
+### Added
+- `extrude_profile`: draws an outline from lines, rounded corners, arcs and smooth
+  curves (or one circle, rectangle, slot or closed curve, with holes) and extrudes it
+  as a new body, join, cut or intersection. Coordinates are world mm. The distance may
+  be a parameter expression. It refuses an outline that crosses itself, a join that
+  doesn't touch and a cut that misses, and leaves nothing behind.
+- Edge picking. `select_edges` also takes `corner` (outside / inside / smooth), x and y
+  ranges, `direction`, `touching` another body, `near_mm`, `body_name` and `expect`;
+  `face_pair` also takes directions, `flat` and `curved`. `fillet_edges_smart` takes
+  the same criteria as `pick_json`, so one call picks and rounds. If the number of
+  edges is not the expected one, nothing is filleted.
+- `print_check`: thin walls, slots that print shut, overhangs with their reach, parts
+  in mid-air, bed contact and tipping, bed size (also turned), loose pieces, open
+  meshes, and bodies that overlap, touch or are too close. Suggests a better side up.
+- `melt_join`: melts bodies into one mesh with every joint rounded, at any angle. For
+  forks that `join_smooth` has to leave as a crease.
+- `fusion_help('parts')`, and five more entries in `fusion_help('traps')`.
+- `launch.py check` reports missing numpy or `fusion_mesh.py`.
+
+### Fixed
+- `move_component` said "moved" while the part stayed at 0,0,0. Fusion pins the first
+  component of a design to its parent and ignores a new position without a word. The
+  part is released first, and the position is read back.
+
+### Tests
+719 tests (was 536). New: `test_profile_tools.py`, `test_print_check.py`,
+`test_melt_join.py`.
+
 ## 1.11.1
 
 ### Fixed

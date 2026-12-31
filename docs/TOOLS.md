@@ -178,6 +178,43 @@ Tapped hole at (x, y), cut straight down from the **top of body
 
 ---
 
+## Outlines
+
+### `extrude_profile(outline_json, distance, name="Part", operation="new", plane="xy", offset=0, holes_json="", target_body="", symmetric=False, units="mm", component_name="")`
+Draws an outline from lines, arcs and curves and extrudes it. The numbers are world
+coordinates in the plane's own axes (`xy`: `[x,y]`, `xz`: `[x,z]`, `yz`: `[y,z]`), so
+there is no sketch mapping to get wrong. The outline closes itself.
+
+| Step | Meaning |
+|---|---|
+| `[a, b]` | straight to this corner |
+| `[a, b, radius]` | the same, with the corner rounded |
+| `{"arc": [[a,b], [a,b]]}` | an arc: a point on the way, then its end |
+| `{"curve": [[a,b], ...], "tangent": "both"}` | a smooth curve through points. `tangent` (`start`, `end`, `both`) makes it run smoothly into the line before / after it |
+
+Or one whole shape: `{"circle": [a,b,r]}`, `{"rect": [a0,b0,a1,b1], "corner": r}`,
+`{"slot": [a0,b0,a1,b1], "width": w}`, `{"smooth": [[a,b], ...]}` (a closed curve).
+`holes_json` is a list of outlines to leave open.
+
+```
+extrude_profile('[[0,0],[60,0,5],[60,40,5],[0,40]]', 8, name="Plate",
+                holes_json='[{"circle": [30,20,4]}]')
+extrude_profile('{"slot": [10,20,50,20], "width": 6}', "all",
+                operation="cut", target_body="Plate")
+```
+
+- `distance` — a number, an expression such as `"wall * 2"` (stays linked to the
+  parameter), or `"all"` to cut right through. It runs along the third axis, + or -,
+  from `offset`; `symmetric=True` puts half on each side.
+- `operation` — `new`, or `join` / `cut` / `intersect` with `target_body`, which leaves
+  every other body alone.
+- `units` — `mm` or `in`, for all the numbers in the call.
+
+An outline that crosses itself, a join that doesn't touch and a cut that misses are
+refused, and nothing is left behind.
+
+---
+
 ## Face-referenced features
 
 ### `sketch_on_face(component_name="", which="top", body_index=0)`
@@ -216,7 +253,7 @@ Example: `cross_section(axis="z", at_mm=10, span_axis="x")` → reads off wall
 positions along X at Z=10 mm.
 
 
-### `fillet_edges_smart(radius_mm, body_index=0, which="all", min_radius_mm=0.2, edge_tempids="", component_name="")`
+### `fillet_edges_smart(radius_mm, body_index=0, which="all", min_radius_mm=0.2, edge_tempids="", component_name="", body_name="", pick_json="")`
 Fillet that **searches** for a working configuration: for each radius (halving
 down to `min_radius_mm`) it tries tangent-chain on then off, verifies the volume
 delta against `0.215*r^2*L` (a 90° edge), rolls back an overshoot, and reports
@@ -305,7 +342,8 @@ required.
 
 ### `move_component(component_name, x_mm, y_mm, z_mm)`
 Translate one occurrence's origin, **keeping its rotation**. Position BEFORE
-jointing.
+jointing. Fusion pins the first component of a design to its parent, and a pinned
+part ignores its new position; it is released first. The position is read back.
 
 ### `copy_component(component_name, count, dx_mm=0, dy_mm=0, dz_mm=0)`
 Place `count` more occurrences of one definition in a linear pattern, with the
@@ -407,6 +445,28 @@ triangle count and bounding box in mm.
 
 ---
 
+## Print check
+
+### `print_check(body_names="", up="z", bed_mm="220x220x250", max_overhang_deg=45, min_wall_mm=0.8, min_gap_mm=0.2)`
+Will it print? For a filament printer, before anything is exported, and with the
+position of every problem:
+- walls thinner than `min_wall_mm`, and slots that would print shut;
+- overhangs beyond `max_overhang_deg` from upright, with how far they reach out from
+  what carries them, and parts that start in mid-air;
+- too little contact with the bed, or a part that tips over;
+- bodies too big for the bed, also when turned on it;
+- loose pieces and open meshes;
+- bodies that overlap, touch, or are closer than `min_gap_mm` to each other.
+
+If another side up prints better, it says which. Empty `body_names` checks every
+visible body, solids and meshes alike. Each is judged on its own, set down on the bed
+with `up` upwards; gaps are measured where the bodies are now. Changes nothing.
+
+It samples the surface, so it finds problems, but it can't prove there are none. It is
+no replacement for a look at the slicer's preview.
+
+---
+
 ## Document identity & persistence
 
 > **The single most damaging failure class.** Every tool operates on the
@@ -476,6 +536,9 @@ are broken, ask the user to open the design in the Fusion UI.
 features (`fillet_edges`, `shell_body`, `tapped_hole`, `sketch_on_face` +
 `hole_on_face`) → `view_model` → `get_model_state` / `measure_distance` →
 `export_stl` / `export_dxf`.
+
+**Printed part with an outline:** `extrude_profile` (new, then cuts and joins) →
+`fillet_edges_smart(pick_json=...)` → `print_check` → `export_3mf`.
 
 **Assembly:** `create_component` per part → `box_in_component` (or build
 geometry) → `ground_component` base → `move_component` others →
@@ -592,17 +655,25 @@ one timeline feature instead of N.
 `which=all/vertical/top` cannot express what real fillets need — *"the edges
 between surface type A and B, within a z range, longer than L."* These tools do.
 
-### `select_edges(body_index=0, face_pair="", z_min_mm=None, z_max_mm=None, min_len_mm=None, max_len_mm=None, component_name="")`
-Select edges by predicate; returns a comma-separated **tempId list** ready to
-paste into `fillet_edges_smart(edge_tempids=...)`.
-- `face_pair` — substring match on the adjacent surface-type pair, e.g.
-  `"Cylinder|Cone"`, or just `"Cone"` for any edge touching a cone.
-- `z_min_mm` / `z_max_mm` — edge **midpoint** z range (the centre, for a closed
+### `select_edges(body_index=0, face_pair="", z_min_mm=None, z_max_mm=None, min_len_mm=None, max_len_mm=None, component_name="", body_name="", corner="", x_min_mm=None, x_max_mm=None, y_min_mm=None, y_max_mm=None, direction="", touching="", gap_mm=None, near_mm="", expect=None)`
+Picks edges by description and returns a comma-separated **tempId list** for
+`fillet_edges_smart(edge_tempids=...)`, with a line about each edge. An edge has to
+meet every criterion you give.
+- `corner` — `"outside"` (sticks out), `"inside"` (a crease) or `"smooth"` (the faces
+  already flow into each other, so there is nothing to fillet).
+- `face_pair` — the faces on both sides, in any order, e.g. `"cylinder|plane"` or
+  `"z|curved"`; or one of them, `"cone"`. A face is a surface type, `flat`, `curved`,
+  or a direction: `z` is flat and looks up or down, `-z` looks down.
+- `x_min_mm` … `z_max_mm` — range of the edge's **midpoint** (the centre, for a closed
   edge such as a hole's rim).
-- `min_len_mm` / `max_len_mm` — length range.
+- `min_len_mm` / `max_len_mm` — length. `direction` — straight and along `x`, `y`, `z`.
+- `touching` — name of another body the edge lies against for its whole length, within
+  `gap_mm` (default 0.1): "every edge that rests on the board".
+- `near_mm` — `"x,y,z"`: only the nearest edge, or the `expect` nearest.
+- `expect` — how many edges you mean. Any other number is an **ERROR** with a summary
+  of the body's edges. Give it whenever you know it.
 
-`list_edges` now reports the same **surface-type pair** per edge, so you don't
-have to re-implement the classifier.
+`body_name` is safer than `body_index`, which shifts as bodies come and go.
 
 ### `fillet_preview(radius_mm, edge_tempids, body_index=0, component_name="")`
 What a fillet *would* touch, before committing: selected edges, adjacent faces,
@@ -610,9 +681,14 @@ and any face smaller than **~4r²** — the signature of a radius too large for 
 feature it lands on, which is how a fillet silently **consumes** a narrow
 feature (a 1.3 mm rim annulus, say) while the volume delta still looks fine.
 
-### `fillet_edges_smart(radius_mm, body_index=0, which="all", min_radius_mm=0.2, edge_tempids="", component_name="")`
-Pass the same `component_name` you gave `select_edges`, or its tempIds won't
-resolve. Searches radius × tangent-chain and verifies **two** ways:
+### `fillet_edges_smart(radius_mm, body_index=0, which="all", min_radius_mm=0.2, edge_tempids="", component_name="", body_name="", pick_json="")`
+`pick_json` takes the criteria of `select_edges` as an object and does both steps in
+one call:
+`fillet_edges_smart(3, body_name="Hook", pick_json='{"corner": "outside", "touching": "Board", "expect": 2}')`.
+If another number of edges matches, nothing is filleted.
+
+With `edge_tempids`, pass the same `component_name` you gave `select_edges`, or its
+tempIds won't resolve. Searches radius × tangent-chain and verifies **two** ways:
 - **Volume** — delta vs `0.215·r²·L` (a 90° edge), catching a blend that propagated and *added*
   geometry far away.
 - **Topology** — which faces *disappeared*, warning when a face smaller than
@@ -637,8 +713,8 @@ became unhealthy.
 ## Organic shapes
 
 Branches, handles, vases. Build each part as its own named body, then let
-`join_smooth` join them and round the joints. All three tools need a design with
-a timeline, and leave nothing behind when they fail. `fusion_help('organic')` has
+`join_smooth` join them and round the joints, or `melt_join` where Fusion can't. All of
+them need a design with a timeline, and leave nothing behind when they fail. `fusion_help('organic')` has
 the short version of the advice below.
 
 ### `tapered_tube(points_json, start_radius_mm, end_radius_mm=None, name="Tube", seam_dir="", component_name="")`
@@ -705,6 +781,26 @@ What decides whether a fork can be rounded:
 
 Each try costs Fusion about half a second, so a dozen forks can take half a minute.
 
+### `melt_join(target_body, tool_bodies, blend_mm, name="Melted", detail_mm=0, cut_bodies="", hide_originals=True, component_name="")`
+Melts bodies into **one mesh body** whose joints are rounded with radius `blend_mm`.
+For what `join_smooth` leaves as a hard crease: forks at narrow angles, many branches
+meeting in one place, surfaces that only just touch. Try `join_smooth` first, because
+it keeps an editable solid; a mesh is for printing.
+
+- Away from the joints every surface stays where it is. Faces that lie flush, such as
+  undersides, stay flat. A body's own corners and holes are not filled.
+- `cut_bodies` are cut out after the melting and keep sharp edges. Use them for holes
+  that run through a joint.
+- `detail_mm` is the size of the mesh cells; 0 picks one. Finer takes longer: from a
+  few seconds to a minute. Parts thinner than a cell can go missing, and you get a
+  warning with the place.
+- The originals are kept and hidden. Change them and call this again with the same
+  `name` to replace the mesh.
+- Solids and meshes can be melted, also the result of an earlier `melt_join`.
+
+Bodies that don't all touch are refused. The mesh is checked for holes before it is
+imported.
+
 ---
 
 ## Sweeps and splines
@@ -746,7 +842,7 @@ batch — including one whose tool rejects its own arguments — is rejected bef
 anything executes, with that tool's message.
 
 `import_mesh`, `export_f3d`, `export_3mf` and the organic-shape tools are
-batchable too. `stop_on_error=True` stops at
+batchable too, except `melt_join`. `stop_on_error=True` stops at
 the first op that **raises or reports a failure** in its output (`ERROR`, `WARNING`, `***`, `FAILED`, `NOT CREATED`,
 `REFUSED`, `MISMATCH`, `UNCONFIRMED`) — most tools report failure by printing,
 not raising. `False` runs every op and lists the ones that failed or were
@@ -765,6 +861,9 @@ These are now checked rather than assumed:
 | `export_stl` / `export_3mf` | The file is **read back** and holds every triangle → **CONFIRMED**. Warns if a body is not watertight. |
 | `tapered_tube` | Both end radii are **measured** on the finished tube. |
 | `loft_sections` | The loft spans exactly from the first section to the last. |
+| `extrude_profile` | A new body's volume matches outline × distance. A join touched, a cut removed something; otherwise nothing is kept. |
+| `melt_join` | The mesh is watertight and in one piece. Corners too thin for its cells are reported. |
+| `move_component` | The new position is **read back**, else **NOT APPLIED**. |
 | `join_smooth` | The bodies became **one** (Fusion calls a join healthy when they did not), every fillet is healthy, and no small face was swallowed unnoticed. |
 | `export_step` / `export_dxf` | The export call's return value, **and** the file was written by *this* call (its modification time changed) with non-zero size → **CONFIRMED**. A file left at the path by an earlier export no longer passes. |
 | `set_parameter` | The stored expression is **read back** and compared. Fusion silently rejects or clamps expressions it dislikes. |

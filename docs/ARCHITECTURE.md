@@ -30,6 +30,10 @@ Three participants:
    code runs on the main thread; status, stdout, and tracebacks go into a job
    store.
 
+`print_check` and `melt_join` do their arithmetic in the server, not in Fusion: the
+add-in writes the bodies' triangles to a temporary file, `fusion_mesh.py` works on
+them with numpy, and only the finished mesh goes back. Fusion stays usable meanwhile.
+
 ## Why two processes instead of one?
 
 Fusion's Python API can only be called **from inside Fusion's own interpreter**,
@@ -170,6 +174,9 @@ want Claude to see, and return `_send(code)`. Patterns to copy:
 - **Report failure with a marker** (`ERROR`, `WARNING`, `***`) — `run_batch`
   stops on those, and terse mode never hides them.
 - If the tool is a pure geometry/parameter operation, add it to `BATCHABLE`.
+- **Import libraries at the top of the file, never inside a tool.** On Windows a
+  compiled library such as numpy never finishes loading during a tool call, because
+  another thread is waiting on stdin by then. The call simply never answers.
 - Run `python -m pytest`: it compiles every tool's generated code, so a quoting
   or `.format()` slip in a template fails the build instead of failing inside
   Fusion.
@@ -185,5 +192,6 @@ If you change the wire format, bump `PROTOCOL` in `MCPListener.py` **and**
 |------|-----------|------|
 | `MCPListener.py` | Inside Fusion | HTTP listener + main-thread executor |
 | `fusion_mcp_server.py` | Spawned by Claude Desktop | MCP tools → HTTP relay |
+| `fusion_mesh.py` | Loaded by the server | Mesh arithmetic (numpy) for `print_check` and `melt_join` |
 | `launch.py` | Your terminal | Preflight/health checks only |
 | `tests/` | Your terminal / CI | Test suite — needs no Fusion (`python -m pytest`) |

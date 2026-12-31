@@ -9,7 +9,8 @@ It forwards tool calls to the MCPListener add-in running inside Fusion
 and returns stdout / tracebacks.
 
 Run by Claude Desktop via claude_desktop_config.json (see README.md).
-Requires: pip install "mcp[cli]" requests
+Requires: pip install "mcp[cli]" requests numpy
+(numpy and fusion_mesh.py, the file next to this one: print_check and melt_join only)
 
 UNIT CONVENTION
 ---------------
@@ -20,8 +21,10 @@ run_fusion_code / run_fusion_code_safe, remember the API is in CM.
 
 import functools
 import inspect
+import json as _json
 import os
 import re
+import sys
 import tempfile
 import textwrap
 import threading
@@ -30,6 +33,15 @@ import anyio                      # comes with mcp, which is built on it
 import anyio.to_thread
 import requests
 from mcp.server.fastmcp import FastMCP, Image
+
+# print_check and melt_join only; everything else works without it. Loaded here, not on
+# first use: on Windows a library such as numpy never finishes loading in a tool call,
+# as another thread is waiting on stdin by then (seen live: no answer, ever).
+try:
+    import fusion_mesh
+    _MESH_ERROR = None
+except ImportError as _e:
+    fusion_mesh, _MESH_ERROR = None, _e
 
 LISTENER_URL = "http://127.0.0.1:8765"
 # Bounded wait for the sync path. The listener keeps RUNNING the job even if we
@@ -67,7 +79,7 @@ def _compact(text: str) -> str:
 # The one version number. MCPListener.LISTENER_VERSION must match (the
 # listener lives in a separate folder, so it cannot import this);
 # tests/test_versions.py fails the build if any copy drifts.
-SERVER_VERSION = "1.11.1"
+SERVER_VERSION = "1.12.0"
 EXPECTED_PROTOCOL = 3
 
 # Auth token the listener writes at startup (see MCPListener.py). Read fresh on
@@ -249,6 +261,7 @@ BATCHABLE = {
     "joint_at_point", "construction_plane_offset", "construction_plane_tangent",
     "export_step", "export_stl", "export_dxf", "export_f3d", "import_mesh",
     "tapered_tube", "loft_sections", "join_smooth", "export_3mf",
+    "extrude_profile", "fillet_edges_smart",
     "set_view", "run_fusion_code",
 }
 
@@ -649,7 +662,7 @@ def job_status(job_id: str) -> str:
 @mcp.tool()
 def run_fusion_code(code: str) -> str:
     """Execute arbitrary Python inside the running Fusion 360 session.
-    [server v1.11.1 - if this looks old, Claude Desktop is showing a CACHED tool
+    [server v1.12.0 - if this looks old, Claude Desktop is showing a CACHED tool
      schema; fully restart it.]
 
     `adsk`, `app`, `ui` are in scope, plus ~30 injected helpers. Fusion's API is
@@ -2041,7 +2054,6 @@ def capture_views(views_json: str, width: int = 800, height: int = 600,
     show / hide: comma-separated body names, applied to every view and
     restored afterwards (Fusion still marks the document modified).
     COST: each image ~ (width*height)/750 tokens."""
-    import json as _json
     try:
         specs = _json.loads(views_json)
         if not isinstance(specs, list) or not specs:
@@ -2166,7 +2178,9 @@ def move_component(component_name: str, x_mm: float, y_mm: float, z_mm: float) -
     its rotation. component_name: an occurrence name ('Screw:3') to pick one
     copy, or a component name used by exactly one occurrence - an ambiguous
     name is an ERROR listing the occurrence names. Position parts BEFORE
-    jointing; joints override transforms afterward."""
+    jointing; joints override transforms afterward. Fusion pins the first
+    component of a design to its parent; it is released first, and the new
+    position is read back."""
     x, y, z = x_mm / 10.0, y_mm / 10.0, z_mm / 10.0
     code = (
         "design = _require_design()\n"
@@ -2178,6 +2192,11 @@ def move_component(component_name: str, x_mm: float, y_mm: float, z_mm: float) -
         "    # Change ONLY the translation. Building a fresh identity matrix\n"
         "    # silently dropped any rotation the occurrence had.\n"
         "    # transform2: Fusion retired `transform` for returning wrong results.\n"
+        "    # A pinned occurrence ignores its new position without a word: this\n"
+        "    # tool said 'moved' while the part stayed at 0,0,0 (seen live).\n"
+        "    pinned = getattr(target, 'isGroundToParent', False)\n"
+        "    if pinned:\n"
+        "        target.isGroundToParent = False\n"
         "    m = target.transform2\n"
         "    m.translation = adsk.core.Vector3D.create({x}, {y}, {z})\n"
         "    target.transform2 = m\n"
@@ -2186,7 +2205,15 @@ def move_component(component_name: str, x_mm: float, y_mm: float, z_mm: float) -
         "            design.snapshots.add()\n"
         "    except Exception:\n"
         "        pass\n"
-        "    print('moved ' + str({cn!r}) + ' to ({xm},{ym},{zm})mm')\n"
+        "    now = [v * 10 for v in target.transform2.translation.asArray()]\n"
+        "    if max(abs(a - b) for a, b in zip(now, ({xm}, {ym}, {zm}))) > 1e-4:\n"
+        "        print('*** NOT APPLIED: %s is at (%g, %g, %g) mm - is it held by a joint? ***'\n"
+        "              % ((target.name,) + tuple(now)))\n"
+        "    else:\n"
+        "        print('moved ' + str({cn!r}) + ' to ({xm},{ym},{zm})mm')\n"
+        "        if pinned:\n"
+        "            print('NOTE: it was pinned to its parent, as Fusion does with the first '\n"
+        "                  'component, and is now free; ground_component holds it where it is')\n"
     ).format(cn=component_name, x=x, y=y, z=z, xm=x_mm, ym=y_mm, zm=z_mm)
     return _send(code)
 
@@ -2878,6 +2905,241 @@ def import_mesh(filepath: str, name: str, units: str = "mm", replace: bool = Tru
 
 
 # ==========================================================================
+# MESH WORK IN THE SERVER (print_check, melt_join): fusion_mesh.py + numpy
+# ==========================================================================
+def _mesh_math():
+    """fusion_mesh.py, or a RuntimeError that says what is missing."""
+    if fusion_mesh:
+        return fusion_mesh
+    if "fusion_mesh" in str(_MESH_ERROR):
+        raise RuntimeError("fusion_mesh.py is missing - it belongs next to fusion_mcp_server.py in {}. "
+                           "Restart Claude Desktop once it is there"
+                           .format(os.path.dirname(os.path.abspath(__file__))))
+    raise RuntimeError("this tool needs numpy, which is not installed for {} ({}). Install it with: "
+                       "python -m pip install numpy - then restart Claude Desktop"
+                       .format(sys.executable, _MESH_ERROR))
+
+
+# Generated-code fragment. _mcp_dump(path, [(label, body)], extra): triangles of solid
+# and mesh bodies into one file, for fusion_mesh.read_dump(). 300,000 triangles take
+# well under a second this way; as text they would not fit in an answer.
+_DUMP_MESHES = (
+    "import array as _array\n"
+    "import json as _json\n"
+    "def _mcp_dump(path, bodies, extra):\n"
+    "    heads, data = [], []\n"
+    "    for label, b in bodies:\n"
+    "        mesh = adsk.fusion.MeshBody.cast(b)\n"
+    "        if mesh:\n"
+    "            m = b.mesh\n"
+    "            tri = list(m.triangleNodeIndices)\n"
+    "            k = m.quadNodeIndices if m.quadCount else ()\n"
+    "            for i in range(0, len(k), 4):\n"
+    "                tri += [k[i], k[i + 1], k[i + 2], k[i], k[i + 2], k[i + 3]]\n"
+    "            if m.polygonCount:\n"
+    "                k, at = m.polygonNodeIndices, 0\n"
+    "                for n in m.nodeCountPerPolygon:\n"
+    "                    for j in range(1, n - 1):\n"
+    "                        tri += [k[at], k[at + j], k[at + j + 1]]\n"
+    "                    at += n\n"
+    "            normals = None\n"
+    "        else:\n"
+    "            calc = b.meshManager.createMeshCalculator()\n"
+    "            calc.surfaceTolerance = 0.002      # cm\n"
+    "            calc.maxNormalDeviation = 10       # in DEGREES, whatever the API docs say\n"
+    "            m = calc.calculate()\n"
+    "            if m is None:\n"
+    "                raise RuntimeError('Fusion could not mesh %r' % label)\n"
+    "            tri, normals = m.nodeIndices, m.normalVectorsAsDouble\n"
+    "        xyz = m.nodeCoordinatesAsDouble\n"
+    "        heads.append({'name': label, 'kind': 'mesh' if mesh else 'solid', 'normals': bool(normals),\n"
+    "                      'nodes': len(xyz) // 3, 'tris': len(tri) // 3})\n"
+    "        data += [_array.array('d', xyz)] + ([_array.array('d', normals)] if normals else [])\n"
+    "        data.append(_array.array('i', tri))\n"
+    "    with open(path, 'wb') as f:\n"
+    "        f.write(_json.dumps(dict(extra, bodies=heads)).encode('utf-8') + b'\\n')\n"
+    "        for d in data:\n"
+    "            d.tofile(f)\n"
+)
+
+
+def _fetch_meshes(code: str, path: str):
+    """Run code that ends in _mcp_dump(PATH, ...): (error text, None) or ("", dump)."""
+    answer = _send(code, compact=False)
+    if not answer.startswith("STATUS: OK"):
+        return answer, None
+    try:
+        return "", _mesh_math().read_dump(path)
+    except (OSError, ValueError) as e:
+        return "ERROR: could not read the meshes back from Fusion: {}\n{}".format(e, answer), None
+
+
+@mcp.tool()
+def print_check(body_names: str = "", up: str = "z", bed_mm: str = "220x220x250",
+                max_overhang_deg: float = 45.0, min_wall_mm: float = 0.8,
+                min_gap_mm: float = 0.2) -> str:
+    """Will it print? Checks bodies for a filament printer before anything is
+    exported, and says where each problem is: walls thinner than min_wall_mm, slots
+    that would print shut, overhangs beyond max_overhang_deg from upright (with how
+    far they reach out from what carries them), parts that start in mid-air, too
+    little contact with the bed or a part that tips over, bodies that are too big for
+    the bed (also turned on it), loose pieces and open meshes, and bodies that
+    overlap, touch or are closer than min_gap_mm to each other. If another side up
+    prints better, it says which. Changes nothing.
+
+    body_names: comma-separated; empty = every visible body. Each is judged on its
+    own, set down on the bed with `up` upwards ('z', '-z', 'x', '-x', 'y', '-y');
+    gaps are measured where the bodies are now. Solids and meshes both work."""
+    try:
+        bed = [_finite(float(v)) for v in bed_mm.lower().replace(" ", "").split("x")]
+        if len(bed) != 3 or min(bed) <= 0:
+            raise ValueError
+    except ValueError:
+        return "ERROR: bed_mm must be 'width x depth x height' in mm, e.g. '220x220x250'"
+    if up not in ("z", "-z", "x", "-x", "y", "-y"):
+        return "ERROR: up must be 'z', '-z', 'x', '-x', 'y' or '-y'"
+    if not 0 < max_overhang_deg < 90 or not 0 <= min_wall_mm <= 20 or not 0 <= min_gap_mm <= 20:
+        return ("ERROR: max_overhang_deg must be between 0 and 90, and min_wall_mm and min_gap_mm "
+                "from 0 to 20")
+    names = [n.strip() for n in body_names.split(",") if n.strip()]
+    path = os.path.join(tempfile.gettempdir(), "fusion_mcp_{}.bin".format(uuid.uuid4().hex))
+    code = "PATH = {!r}\nNAMES = {!r}\nGAP = {!r}\n".format(path, names, float(min_gap_mm)) + (
+        "design = _require_design()\n"
+    ) + _DUMP_MESHES + (
+        "root = design.rootComponent\n"
+        "found = [(b.name, b) for b in list(root.bRepBodies) + list(root.meshBodies)]\n"
+        "for occ in root.allOccurrences:\n"
+        "    inside = list(occ.bRepBodies)          # where they are in the design\n"
+        "    for m in occ.component.meshBodies:\n"
+        "        inside.append(m.createForAssemblyContext(occ))\n"
+        "    found += [(occ.fullPathName.replace('+', '/') + '/' + b.name, b) for b in inside]\n"
+        "if NAMES:\n"
+        "    pick = []\n"
+        "    for n in NAMES:\n"
+        "        hit = [q for q in found if n in (q[0], q[1].name)]\n"
+        "        if len(hit) != 1:\n"
+        "            raise RuntimeError('%s body is named %r. Bodies: %s' % (\n"
+        "                'more than one' if hit else 'no', n, ', '.join(q[0] for q in (hit or found)[:60])))\n"
+        "        pick += hit\n"
+        "else:\n"
+        "    pick = [q for q in found if q[1].isVisible]\n"
+        "if not 0 < len(pick) <= 60:\n"
+        "    raise RuntimeError('%d visible bodies - name the ones to check in body_names (60 at most)' % len(pick))\n"
+        "number = {}\n"
+        "for n, _b in pick:\n"
+        "    number[n] = number.get(n, 0) + 1\n"
+        "pick = [(n if number[n] == 1 else '%s #%d' % (n, i + 1), b) for i, (n, b) in enumerate(pick)]\n"
+        "temp, pairs = adsk.fusion.TemporaryBRepManager.get(), []\n"
+        "solids = [(n, b, b.boundingBox.minPoint.asArray(), b.boundingBox.maxPoint.asArray())\n"
+        "          for n, b in pick if not adsk.fusion.MeshBody.cast(b)]\n"
+        "for i, (n, b, lo, hi) in enumerate(solids):\n"
+        "    for m, c, lo2, hi2 in solids[i + 1:]:\n"
+        "        if max(max(p - q for p, q in zip(lo, hi2)), max(p - q for p, q in zip(lo2, hi))) * 10 >= GAP + 0.01:\n"
+        "            continue\n"
+        "        r = app.measureManager.measureMinimumDistance(b, c)\n"
+        "        shared, at = 0.0, [(p + q) * 5 for p, q in zip(r.positionOne.asArray(), r.positionTwo.asArray())]\n"
+        "        if r.value < 1e-6:\n"
+        "            both = temp.copy(b)\n"
+        "            try:\n"
+        "                temp.booleanOperation(both, temp.copy(c), adsk.fusion.BooleanTypes.IntersectionBooleanType)\n"
+        "                shared = volume_of(both) * 1000 if both.faces.count else 0.0\n"
+        "                if shared:\n"
+        "                    # (a temporary body reports its centre of mass as 0, 0, 0)\n"
+        "                    at = [(p + q) * 5 for p, q in zip(both.boundingBox.minPoint.asArray(),\n"
+        "                                                      both.boundingBox.maxPoint.asArray())]\n"
+        "            except Exception:\n"
+        "                shared = 0.0        # they touch; how much they overlap is not known\n"
+        "        pairs.append({'a': n, 'b': m, 'gap': r.value * 10, 'at': at,\n"
+        "                      'overlap': shared if shared > 0.001 else 0.0})\n"
+        "_mcp_dump(PATH, pick, {'pairs': pairs})\n"
+        "print('%d body/ies read' % len(pick))\n"
+    )
+    try:
+        mm = _mesh_math()
+        error, dump = _fetch_meshes(code, path)
+        if error:
+            return error
+        return "STATUS: OK\n" + mm.print_check(dump, bed, up, float(max_overhang_deg),
+                                               float(min_wall_mm), float(min_gap_mm))
+    except (RuntimeError, ArithmeticError, ValueError) as e:
+        return "ERROR: {}".format(e)
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
+
+@mcp.tool()
+def melt_join(target_body: str, tool_bodies: str, blend_mm: float, name: str = "Melted",
+              detail_mm: float = 0.0, cut_bodies: str = "", hide_originals: bool = True,
+              component_name: str = "") -> str:
+    """Melt bodies into ONE mesh body whose joints are rounded with radius blend_mm.
+    Works where Fusion cannot round a joint: forks at narrow angles, many branches
+    meeting in one place, surfaces that only just touch. Use join_smooth first - it
+    keeps an editable solid; this result is a mesh for printing.
+
+    Bodies are named (tool_bodies and cut_bodies comma-separated), all in one
+    component, solids or meshes. Away from the joints every surface stays as it is;
+    faces that lie flush, such as undersides, stay flat; a body's own corners and
+    holes are not filled. cut_bodies are cut out after the melting and keep sharp
+    edges - use them for holes that run through a joint.
+
+    detail_mm: size of the mesh cells; 0 picks it (finer = slower: a few seconds to a
+    minute). The originals are kept and hidden, so change them and call this again
+    with the same name to replace the mesh."""
+    target = target_body.strip()
+    tools, cuts = ([b.strip() for b in s.split(",") if b.strip()] for s in (tool_bodies, cut_bodies))
+    everyone = [target] + tools + cuts
+    if not target or not tools:
+        return "ERROR: name the target_body and at least one of tool_bodies"
+    if len(set(everyone)) != len(everyone):
+        return "ERROR: each body can be named only once"
+    if not name.strip() or name.strip() in everyone:
+        return "ERROR: name the result differently from the bodies it is made of"
+    name = name.strip()
+    if not 0 <= blend_mm <= 200:
+        return "ERROR: blend_mm must be from 0 to 200"
+    if detail_mm and not 0.1 <= detail_mm <= 10:
+        return "ERROR: detail_mm must be from 0.1 to 10, or 0 to have it picked"
+    stem = os.path.join(tempfile.gettempdir(), "fusion_mcp_{}".format(uuid.uuid4().hex))
+    head = "CN = {!r}\nNAMES = {!r}\n".format(component_name, everyone) + (
+        "design = _require_design()\n"
+        "host = find_component(CN)   # raises on a miss; never falls back to root\n"
+        "every = list(host.bRepBodies) + list(host.meshBodies)\n"
+        "pick = []\n"
+        "for n in NAMES:\n"
+        "    hit = [b for b in every if b.name == n]\n"
+        "    if len(hit) != 1:\n"
+        "        raise RuntimeError('%s body is named %r in %s. Bodies: %s' % (\n"
+        "            'more than one' if hit else 'no', n, host.name, ', '.join(sorted(b.name for b in every))))\n"
+        "    pick.append((n, hit[0]))\n")
+    try:
+        mm = _mesh_math()
+        error, dump = _fetch_meshes("PATH = {!r}\n".format(stem + ".bin") + head + _DUMP_MESHES + (
+            "_mcp_dump(PATH, pick, {})\nprint('%d bodies read' % len(pick))\n"), stem + ".bin")
+        if error:
+            return error
+        report, stl = mm.melt_report(dump, len(cuts), float(blend_mm), float(detail_mm), stem + ".stl")
+        if not stl:
+            return "ERROR: " + report
+        done = import_mesh(stem + ".stl", name, component_name=component_name)
+        if not done.startswith("STATUS: OK"):
+            return done
+        lines = ["STATUS: OK", report, done.split("\n", 1)[-1].strip()]
+        if hide_originals:
+            hid = _send(head + "for n, b in pick:\n    b.isLightBulbOn = False\n"
+                               "print('hidden')\n")
+            lines.append("the originals are hidden, not deleted" if hid.startswith("STATUS: OK") else
+                         "WARNING: could not hide the originals:\n" + hid)
+        return "\n".join(lines)
+    except (RuntimeError, ArithmeticError, ValueError, MemoryError) as e:
+        return "ERROR: {}".format(str(e) or type(e).__name__)
+    finally:
+        for ext in (".bin", ".stl"):
+            if os.path.exists(stem + ext):
+                os.remove(stem + ext)
+
+
+# ==========================================================================
 # DOCUMENT PERSISTENCE
 # ==========================================================================
 # How long a save waits for the cloud to show it. Fusion uploads
@@ -3210,6 +3472,17 @@ _BY_TEMP_ID = (
     "        return list(b.findByTempId(tid) or [])\n"
     "    except RuntimeError:\n"
     "        return []\n"
+)
+
+# The one solid body of `host` with this name; never a guess.
+_NAMED_BODY = (
+    "def _named(n):\n"
+    "    hit = [b for b in host.bRepBodies if b.name == n]\n"
+    "    if len(hit) != 1:\n"
+    "        raise RuntimeError('%s solid body is named %r in %s. Bodies: %s' % (\n"
+    "            'no' if not hit else 'more than one', n, host.name,\n"
+    "            ', '.join(sorted(b.name for b in host.bRepBodies))))\n"
+    "    return hit[0]\n"
 )
 
 # Generated-code fragment shared by wrap_cut and project_to_surface. Expects
@@ -3585,7 +3858,6 @@ def cut_prisms(prisms: str, body_index: int = 0, component_name: str = "") -> st
 
     Reports volume delta and warns on a no-op.
     """
-    import json as _json
     try:
         items = _json.loads(prisms)
         if not isinstance(items, list) or not items:
@@ -3759,11 +4031,14 @@ def explain_fillet_error(message: str) -> str:
 @mcp.tool()
 def fillet_edges_smart(radius_mm: float, body_index: int = 0,
                        which: str = "all", min_radius_mm: float = 0.2,
-                       edge_tempids: str = "", component_name: str = "") -> str:
+                       edge_tempids: str = "", component_name: str = "",
+                       body_name: str = "", pick_json: str = "") -> str:
     """Fillet that searches for a working configuration AND verifies the result.
 
-    Pass `edge_tempids` (from select_edges/list_edges) for real selection;
-    `which` (all/vertical/top) is a crude fallback. Tries tangent-chain on/off
+    Say which edges with `pick_json`: the criteria of select_edges as an object,
+    e.g. '{"corner": "outside", "face_pair": "z|curved", "expect": 4}'. If another
+    number of edges matches, nothing is filleted. Or pass `edge_tempids` from
+    select_edges; `which` (all/vertical/top) is a crude fallback. Tries tangent-chain on/off
     across descending radii, and after each success checks volume (delta vs
     0.215*r^2*L, a 90-degree edge) AND topology (faces consumed smaller than 4r^2 - an over-large
     radius eats narrow features while volume still looks fine). Overshoots roll
@@ -3772,8 +4047,22 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
     left in the timeline. An edge_tempid that no longer resolves is an ERROR
     and nothing is filleted.
 
-    component_name: the component that owns the body (empty = root) - pass
-    the same one you gave select_edges, or its tempIds will not resolve."""
+    body_name is safer than body_index. component_name: the component that owns
+    the body (empty = root) - pass the same one you gave select_edges, or its
+    tempIds will not resolve."""
+    want = None
+    if pick_json:
+        if edge_tempids:
+            return "ERROR: give pick_json or edge_tempids, not both"
+        try:
+            want = _json.loads(pick_json)
+            if not isinstance(want, dict):
+                raise ValueError("it must be an object, e.g. {\"corner\": \"outside\"}")
+            want = _edge_criteria(want)
+            if not want:
+                raise ValueError("it names no criteria")
+        except ValueError as e:
+            return "ERROR: pick_json: {}".format(e)
     if not edge_tempids and which not in ("all", "vertical", "top"):
         return "ERROR: which must be 'all', 'vertical' or 'top' (got {!r})".format(which)
     if not (radius_mm > 0 and min_radius_mm > 0):
@@ -3792,9 +4081,17 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "design = _require_design()\n"
         "root = design.rootComponent\n"
         "host = find_component({cn!r})\n"
-        "body = host.bRepBodies.item({bi})\n"
+        "BI = {bi}\n"
+        + (_NAMED_BODY.replace("{", "{{").replace("}", "}}") + (
+            "_nb = _named({bn!r})\n"
+            "BI = [b == _nb for b in host.bRepBodies].index(True)\n") if body_name else "") +
+        "body = host.bRepBodies.item(BI)\n"
         "maxz = body.boundingBox.maxPoint.z\n"
         "IDS = [int(t) for t in {ids!r}.replace(' ','').split(',') if t]\n"
+        + ((_PICK_EDGES.replace("{", "{{").replace("}", "}}") +
+            "IDS = [e.tempId for e, _t in _mcp_pick(body, {want!r})]\n"
+            "if not IDS:\n"
+            "    raise RuntimeError('no edge matches - nothing was filleted')\n") if want else "")
         + _BY_TEMP_ID +
         "unresolved = []\n"
         "for tid in IDS:\n"
@@ -3808,7 +4105,7 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "def pick_edges():\n"
         "    col = adsk.core.ObjectCollection.create()\n"
         "    L = 0.0\n"
-        "    b = host.bRepBodies.item({bi})\n"
+        "    b = host.bRepBodies.item(BI)\n"
         "    if IDS:\n"
         "        for tid in IDS:\n"
         "            try:\n"
@@ -3848,7 +4145,7 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "def face_map():\n"
         "    m = {{}}\n"
         "    try:\n"
-        "        b = host.bRepBodies.item({bi})\n"
+        "        b = host.bRepBodies.item(BI)\n"
         "        for f in b.faces:\n"
         "            try:\n"
         "                m[f.entityToken] = f.area * 100.0\n"
@@ -3858,6 +4155,7 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "        pass\n"
         "    return m\n"
         "RADII = {radii!r}     # cm, largest first\n"
+        "log = []       # printed at the end, once it is known what came of it\n"
         "attempt = 0\n"
         "solved = None\n"
         "zero_delta_seen = 0\n"
@@ -3888,14 +4186,14 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "            vol_sane = not (exp_mm3 > 0 and delta_mm3 > 5.0 * exp_mm3)\n"
         "            zero = delta_mm3 < 1e-6\n"
         "            topo_sane = (len(eaten) == 0)\n"
-        "            print('attempt %d: r=%.2fmm chain=%s -> SUCCESS, delta %.2f mm^3 '\n"
+        "            log.append('attempt %d: r=%.2fmm chain=%s -> SUCCESS, delta %.2f mm^3 '\n"
         "                  '(expect ~%.2f), %d face(s) removed'\n"
         "                  % (attempt, r*10, chain, delta_mm3, exp_mm3, len(gone)))\n"
         "            if not vol_sane:\n"
-        "                print('  *** VOLUME OVERSHOOT %.1fx - blend propagated '\n"
+        "                log.append('  *** VOLUME OVERSHOOT %.1fx - blend propagated '\n"
         "                      'beyond the selection ***' % (delta_mm3/exp_mm3))\n"
         "            if not topo_sane:\n"
-        "                print('  *** CONSUMED %d small face(s) (areas %s mm^2, all '\n"
+        "                log.append('  *** CONSUMED %d small face(s) (areas %s mm^2, all '\n"
         "                      '< 4r^2=%.2f) - radius too big for the feature it '\n"
         "                      'landed on; it rounded that feature AWAY even though '\n"
         "                      'the volume delta looked fine ***'\n"
@@ -3903,7 +4201,7 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "                         ', '.join('%.3f' % a for _t, a in eaten[:6]), thresh))\n"
         "            if zero:\n"
         "                zero_delta_seen += 1\n"
-        "                print('  NOTE: ZERO volume change is a RESULT, not a '\n"
+        "                log.append('  NOTE: ZERO volume change is a RESULT, not a '\n"
         "                      'failure - these surfaces already meet tangentially '\n"
         "                      'and need no fillet.')\n"
         "            # a zero-delta fillet used to count as solved: RESOLVED was\n"
@@ -3911,7 +4209,7 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "            if vol_sane and topo_sane and not zero:\n"
         "                solved = (r*10, chain, delta_mm3)\n"
         "                break\n"
-        "            print('  rolling back')\n"
+        "            log.append('  rolling back')\n"
         "            cur = design.timeline.markerPosition\n"
         "            for i in range(cur - 1, marker - 1, -1):\n"
         "                try:\n"
@@ -3919,10 +4217,15 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "                except Exception:\n"
         "                    pass\n"
         "        except Exception as _e:\n"
-        "            print('attempt %d: r=%.2fmm chain=%s -> FAILED: %s'\n"
+        "            log.append('attempt %d: r=%.2fmm chain=%s -> FAILED: %s'\n"
         "                  % (attempt, r*10, chain, str(_e)[:100]))\n"
         "    if solved:\n"
         "        break\n"
+        "for line in log:\n"
+        "    # a radius that did not fit is no failure once a smaller one did, and a\n"
+        "    # batch stops at the first line that says so\n"
+        "    print(line.replace('*** ', '').replace(' ***', '').replace('FAILED', 'did not build')\n"
+        "          if solved else line)\n"
         "if no_edges:\n"
         "    print('ERROR: no edges selected (tempids=%s which=%s) - nothing was filleted'\n"
         "          % (IDS, {w!r}))\n"
@@ -3937,73 +4240,213 @@ def fillet_edges_smart(radius_mm: float, body_index: int = 0,
         "    print('Next: narrow the selection with select_edges (face_pair / z '\n"
         "          'range / min_len), run fillet_preview to spot faces smaller than '\n"
         "          '4r^2, or pass the raw error to explain_fillet_error.')\n"
-    ).format(bi=body_index, w=which, radii=radii, ids=edge_tempids,
+    ).format(bi=body_index, w=which, radii=radii, ids=edge_tempids, bn=body_name, want=want,
              cn=component_name)
     return _send(code)
+
+
+_SURFACES = ("plane", "cylinder", "cone", "sphere", "torus", "nurbssurface",
+             "ellipticalcylinder", "ellipticalcone")
+_PICK_RANGES = ("x_min_mm", "x_max_mm", "y_min_mm", "y_max_mm", "z_min_mm", "z_max_mm",
+                "min_len_mm", "max_len_mm")
+_PICK_KEYS = _PICK_RANGES + ("face_pair", "corner", "direction", "touching", "gap_mm",
+                             "near_mm", "expect")
+
+
+def _edge_criteria(given: dict) -> dict:
+    """Check what select_edges and fillet_edges_smart(pick_json) were asked for.
+    Raises ValueError with a message for the caller. Returns only what was set."""
+    odd = sorted(set(given) - set(_PICK_KEYS))
+    if odd:
+        raise ValueError("unknown edge criteria {}; use {}".format(odd, ", ".join(_PICK_KEYS)))
+    want = {k: v for k, v in given.items() if v is not None and v != ""}
+    for k in _PICK_RANGES + ("gap_mm",):
+        if k in want:
+            want[k] = _finite(want[k])
+    if "face_pair" in want:
+        toks = [w.strip().lower() for w in str(want["face_pair"]).split("|")]
+        for w in toks:
+            if w not in ("flat", "curved") and w.lstrip("+-") not in ("x", "y", "z") and (
+                    not w or not any(w in s for s in _SURFACES)):
+                raise ValueError(
+                    "face_pair {!r}: a face is 'flat', 'curved', a direction such as 'z' or '-z' "
+                    "(a flat face looking that way), or one of {}".format(w, ", ".join(_SURFACES)))
+        if len(toks) > 2:
+            raise ValueError("face_pair takes one or two faces, e.g. 'z|curved'")
+        want["face_pair"] = toks
+    if want.get("corner", "inside") not in ("inside", "outside", "smooth"):
+        raise ValueError("corner must be 'inside', 'outside' or 'smooth'")
+    if want.get("direction", "x") not in ("x", "y", "z"):
+        raise ValueError("direction must be 'x', 'y' or 'z'")
+    if "near_mm" in want:
+        v = want["near_mm"]
+        try:
+            want["near_mm"] = _vec([float(c) for c in v.split(",")] if isinstance(v, str) else v,
+                                   3, "near_mm")
+        except ValueError:
+            raise ValueError("near_mm must be 'x,y,z' in mm (got {!r})".format(v))
+    if "expect" in want and (isinstance(want["expect"], bool) or not isinstance(want["expect"], int)
+                             or want["expect"] < 1):
+        raise ValueError("expect must be a whole number of edges, 1 or more")
+    if "gap_mm" in want and "touching" not in want:
+        raise ValueError("gap_mm belongs to touching")
+    return want
+
+
+# _mcp_pick(body, criteria) -> [(edge, description)], longest first (or nearest
+# first). Raises when `expect` is given and another number of edges matches:
+# picking 9 edges where 6 were meant used to go unnoticed until the fillet was in.
+_PICK_EDGES = _EDGE_MID + (
+    "import math\n"
+    "def _mcp_corner(e, at):\n"
+    "    # 'outside', 'inside' or 'smooth'. Fusion's convexEdges counts smooth\n"
+    "    # edges as convex, so the angle between the faces is measured here.\n"
+    "    if e.coEdges.count != 2:\n"
+    "        return ''\n"
+    "    p = adsk.core.Point3D.create(*at)\n"
+    "    t = e.evaluator.getTangent(e.evaluator.getParameterAtPoint(p)[1])[1]\n"
+    "    a, b = e.coEdges.item(0), e.coEdges.item(1)\n"
+    "    n = a.loop.face.evaluator.getNormalAtPoint(p)[1]\n"
+    "    m = b.loop.face.evaluator.getNormalAtPoint(p)[1]\n"
+    "    if n.dotProduct(m) > math.cos(math.radians(3.0)):\n"
+    "        return 'smooth'\n"
+    "    s = n.crossProduct(t).dotProduct(m) * (-1 if a.isOpposedToEdge else 1)\n"
+    "    return 'inside' if s > 0 else 'outside'\n"
+    "def _mcp_on_curve(e):\n"
+    "    # the middle of the edge itself; _mcp_edge_mid gives a closed edge's centre\n"
+    "    ev = e.evaluator\n"
+    "    _ok, a, b = ev.getParameterExtents()\n"
+    "    return ev.getPointAtParameter((a + b) / 2.0)[1].asArray()\n"
+    "def _mcp_face_is(f, w):\n"
+    "    kind = type(f.geometry).__name__.lower()\n"
+    "    if w in ('flat', 'curved'):\n"
+    "        return (kind == 'plane') == (w == 'flat')\n"
+    "    if w[-1] in 'xyz' and w.lstrip('+-') in ('x', 'y', 'z'):\n"
+    "        if kind != 'plane':\n"
+    "            return False\n"
+    "        d = f.evaluator.getNormalAtPoint(f.pointOnFace)[1].asArray()['xyz'.index(w[-1])]\n"
+    "        return (abs(d) if len(w) == 1 else d if w[0] == '+' else -d) > 0.9999\n"
+    "    return w in kind\n"
+    "def _mcp_pick(body, C):\n"
+    "    other = None\n"
+    "    if 'touching' in C:\n"
+    "        other = [b for b in host.bRepBodies if b.name == C['touching']]\n"
+    "        if len(other) != 1 or other[0].name == body.name:\n"
+    "            raise RuntimeError('touching: %d other bodies are named %r. Bodies: %s' % (\n"
+    "                0 if len(other) == 1 else len(other), C['touching'],\n"
+    "                ', '.join(sorted(b.name for b in host.bRepBodies))))\n"
+    "        other = other[0]\n"
+    "    gap = C.get('gap_mm', 0.1) / 10.0\n"
+    "    measure = lambda p, q: app.measureManager.measureMinimumDistance(p, q)\n"
+    "    hits, kinds, skipped = [], {}, 0\n"
+    "    for e in body.edges:\n"
+    "        try:\n"
+    "            if e.faces.count < 2 or e.length * 10 < 1e-4:\n"
+    "                skipped += 1\n"
+    "                continue\n"
+    "            L, mid = e.length * 10.0, [v * 10.0 for v in _mcp_edge_mid(e)]\n"
+    "            f, g = e.faces.item(0), e.faces.item(1)\n"
+    "            pair = '|'.join(sorted(type(q.geometry).__name__ for q in (f, g)))\n"
+    "            try:\n"
+    "                corner = _mcp_corner(e, _mcp_on_curve(e))\n"
+    "            except Exception:\n"
+    "                corner = ''\n"
+    "        except Exception:\n"
+    "            skipped += 1\n"
+    "            continue\n"
+    "        kinds[(corner or 'unknown', pair)] = kinds.get((corner or 'unknown', pair), 0) + 1\n"
+    "        w = C.get('face_pair')\n"
+    "        if w and not (any(_mcp_face_is(q, w[0]) for q in (f, g)) if len(w) == 1 else\n"
+    "                      (_mcp_face_is(f, w[0]) and _mcp_face_is(g, w[1])) or\n"
+    "                      (_mcp_face_is(f, w[1]) and _mcp_face_is(g, w[0]))):\n"
+    "            continue\n"
+    "        if C.get('corner', corner) != corner:\n"
+    "            continue\n"
+    "        if any(v < C.get(k + '_min_mm', v) or v > C.get(k + '_max_mm', v)\n"
+    "               for k, v in zip('xyz', mid)):\n"
+    "            continue\n"
+    "        if L < C.get('min_len_mm', L) or L > C.get('max_len_mm', L):\n"
+    "            continue\n"
+    "        if 'direction' in C:\n"
+    "            if type(e.geometry).__name__ != 'Line3D':\n"
+    "                continue\n"
+    "            _ok, a, b = e.evaluator.getEndPoints()\n"
+    "            i = 'xyz'.index(C['direction'])\n"
+    "            if abs(a.asArray()[i] - b.asArray()[i]) * 10.0 < L * 0.9999:\n"
+    "                continue\n"
+    "        if other is not None:\n"
+    "            # along its whole length, not just where it ends\n"
+    "            ev = e.evaluator\n"
+    "            _ok, a, b = ev.getParameterExtents()\n"
+    "            if any(measure(ev.getPointAtParameter(a + (b - a) * q)[1], other).value > gap\n"
+    "                   for q in (0.5, 0.03, 0.97, 0.25, 0.75)):\n"
+    "                continue\n"
+    "        hits.append([-L, e, 'tempId=%d len=%.2fmm mid=(%.2f, %.2f, %.2f) %s  %s' % (\n"
+    "            (e.tempId, L) + tuple(mid) + (corner, pair))])\n"
+    "    n = C.get('expect')\n"
+    "    if 'near_mm' in C:\n"
+    "        p = adsk.core.Point3D.create(*[v / 10.0 for v in C['near_mm']])\n"
+    "        for h in hits:\n"
+    "            h[0] = measure(p, h[1]).value\n"
+    "            h[2] += '  %.2f mm away' % (h[0] * 10.0)\n"
+    "    hits.sort(key=lambda h: h[0])\n"
+    "    if 'near_mm' in C:\n"
+    "        hits = hits[:n or 1]\n"
+    "    for h in hits:\n"
+    "        print(h[2])\n"
+    "    print('matched %d edge(s) (%d degenerate skipped)' % (len(hits), skipped))\n"
+    "    if (n is not None and len(hits) != n) or not hits:\n"
+    "        print('the edges of %r: %s' % (body.name, '; '.join(\n"
+    "            '%d %s %s' % (c, k[0], k[1]) for k, c in sorted(kinds.items()))))\n"
+    "    if n is not None and len(hits) != n:\n"
+    "        raise RuntimeError('expected %d edge(s), found %d - nothing was changed' % (n, len(hits)))\n"
+    "    return [(h[1], h[2]) for h in hits]\n"
+)
 
 
 @mcp.tool()
 def select_edges(body_index: int = 0, face_pair: str = "", z_min_mm: float = None,
                  z_max_mm: float = None, min_len_mm: float = None,
-                 max_len_mm: float = None, component_name: str = "") -> str:
-    """Select edges by PREDICATE and return their tempIds - the selector real
-    fillets need. `which=all/vertical/top` cannot express "the edges between
-    surface type A and B, within a z range, longer than L", which is the shape
-    of essentially every real fillet.
+                 max_len_mm: float = None, component_name: str = "",
+                 body_name: str = "", corner: str = "", x_min_mm: float = None,
+                 x_max_mm: float = None, y_min_mm: float = None, y_max_mm: float = None,
+                 direction: str = "", touching: str = "", gap_mm: float = None,
+                 near_mm: str = "", expect: int = None) -> str:
+    """Pick edges by description and return their tempIds for
+    fillet_edges_smart(edge_tempids=...), with a line about each edge. An edge has
+    to meet every criterion given. fillet_edges_smart(pick_json=...) takes the same
+    criteria and does both in one call.
 
-    face_pair: substring match against the adjacent surface-type pair, e.g.
-      "Cylinder|Cone", or just "Cone" to match any edge touching a cone.
-    z_min_mm / z_max_mm: edge MIDPOINT z range (a closed edge's centre).
-    min_len_mm / max_len_mm: edge length range.
-
-    Returns a comma-separated tempId list you can paste straight into
-    fillet_edges_smart(edge_tempids=...), plus a per-edge listing. Degenerate
-    edges (zero length / <2 faces) are skipped."""
-    code = (
+    corner: 'outside' (sticks out), 'inside' (a crease) or 'smooth' (the faces
+      already flow into each other - no fillet needed).
+    face_pair: the faces on both sides, in any order, e.g. 'cylinder|plane',
+      'z|curved'; or one of them, 'cone'. A face is a surface type, 'flat',
+      'curved', or a direction: 'z' = flat and looking up or down, '-z' = down.
+    x/y/z_min_mm, _max_mm: range of the edge's MIDPOINT (a closed edge's centre).
+    min_len_mm / max_len_mm: length. direction: straight and along 'x', 'y' or 'z'.
+    touching: name of another body the edge lies against for its whole length,
+      within gap_mm (default 0.1) - e.g. every edge that rests on the board.
+    near_mm: 'x,y,z': only the nearest edge, or the `expect` nearest.
+    expect: how many edges you mean. Any other number is an ERROR, with a summary
+      of the body's edges. Always give it when you know it.
+    body_name is safer than body_index, which shifts as bodies come and go."""
+    try:
+        want = _edge_criteria(dict(
+            face_pair=face_pair, corner=corner, direction=direction, touching=touching,
+            gap_mm=gap_mm, near_mm=near_mm, expect=expect, x_min_mm=x_min_mm, x_max_mm=x_max_mm,
+            y_min_mm=y_min_mm, y_max_mm=y_max_mm, z_min_mm=z_min_mm, z_max_mm=z_max_mm,
+            min_len_mm=min_len_mm, max_len_mm=max_len_mm))
+    except ValueError as e:
+        return "ERROR: {}".format(e)
+    code = ("CN = {!r}\nBN = {!r}\nBI = {!r}\nWANT = {!r}\n".format(
+        component_name, body_name, body_index, want) + (
         "design = _require_design()\n"
-        "root = design.rootComponent\n"
-        "cn = {cn!r}\n"
-        "host = find_component(cn)   # raises on a miss; never falls back to root\n"
-        "body = host.bRepBodies.item({bi})\n"
-        "want_pair = {fp!r}\n"
-        "zmin = {zmin!r}\n"
-        "zmax = {zmax!r}\n"
-        "lmin = {lmin!r}\n"
-        "lmax = {lmax!r}\n"
-        + _EDGE_MID +
-        "hits = []\n"
-        "skipped = 0\n"
-        "for e in body.edges:\n"
-        "    try:\n"
-        "        if e.faces.count < 2 or e.length*10 < 1e-4:\n"
-        "            skipped += 1\n"
-        "            continue\n"
-        "        L = e.length * 10.0\n"
-        "        mz = _mcp_edge_mid(e)[2] * 10.0\n"
-        "        fa = type(e.faces.item(0).geometry).__name__\n"
-        "        fb = type(e.faces.item(1).geometry).__name__\n"
-        "        pair = '|'.join(sorted((fa, fb)))\n"
-        "        if want_pair and want_pair.lower() not in pair.lower():\n"
-        "            continue\n"
-        "        if zmin is not None and mz < zmin:\n"
-        "            continue\n"
-        "        if zmax is not None and mz > zmax:\n"
-        "            continue\n"
-        "        if lmin is not None and L < lmin:\n"
-        "            continue\n"
-        "        if lmax is not None and L > lmax:\n"
-        "            continue\n"
-        "        hits.append((e.tempId, L, mz, pair))\n"
-        "    except Exception:\n"
-        "        skipped += 1\n"
-        "hits.sort(key=lambda r: -r[1])\n"
-        "for h in hits:\n"
-        "    print('tempId=%d len=%.2fmm mid_z=%.2fmm  %s' % h)\n"
-        "print('--')\n"
-        "print('matched %d edge(s) (%d degenerate skipped)' % (len(hits), skipped))\n"
-        "print('edge_tempids=' + ','.join(str(h[0]) for h in hits))\n"
-    ).format(cn=component_name, bi=body_index, fp=face_pair,
-             zmin=z_min_mm, zmax=z_max_mm, lmin=min_len_mm, lmax=max_len_mm)
+        "host = find_component(CN)   # raises on a miss; never falls back to root\n"
+    ) + _NAMED_BODY + _PICK_EDGES + (
+        "body = _named(BN) if BN else host.bRepBodies.item(BI)\n"
+        "hits = _mcp_pick(body, WANT)\n"
+        "print('edge_tempids=' + ','.join(str(e.tempId) for e, _t in hits))\n"
+    ))
     return _send(code, compact=False)
 
 
@@ -4271,7 +4714,6 @@ def respline(points_json: str, sketch_index: int = -1, curve_index: int = 0,
     is, and is reported. Only if Fusion refuses the edit is the curve replaced by
     a new one, which breaks references to it. Reports which features became
     unhealthy."""
-    import json as _json
     try:
         pts = _json.loads(points_json)
         assert isinstance(pts, list) and len(pts) >= 2
@@ -4488,7 +4930,6 @@ def tapered_tube(points_json: str, start_radius_mm: float, end_radius_mm: float 
 
     Reports the measured end radii and the tightest bend. On failure nothing is
     left behind."""
-    import json as _json
     try:
         pts = _json.loads(points_json)
         if not isinstance(pts, list) or len(pts) < 2:
@@ -4740,7 +5181,6 @@ def loft_sections(sections_json: str, name: str = "Loft", axis: str = "z",
     per step: fluted 90/flutes degrees, ellipse 45, rect 33, polygon 135/corners,
     smooth 30. A bigger step is refused, because Fusion would flatten the pattern
     or twist it backwards; add sections in between instead."""
-    import json as _json
     ax = axis.strip().lower()
     if ax not in _LOFT_AXES:
         return "ERROR: axis must be 'x', 'y' or 'z' (got {!r})".format(axis)
@@ -4961,14 +5401,7 @@ def join_smooth(target_body: str, tool_bodies: str, radius_mm: float,
         return "ERROR: min_radius_mm is too small for that radius_mm; it would try {} sizes".format(len(radii))
     code = (
         "CN = {!r}\nTARGET = {!r}\nTOOLS = {!r}\nRADII = {!r}     # mm, largest first\n"
-    ).format(component_name, target, tools, radii) + _ORGANIC_HEAD + (
-        "def _named(n):\n"
-        "    hit = [b for b in host.bRepBodies if b.name == n]\n"
-        "    if len(hit) != 1:\n"
-        "        raise RuntimeError('%s solid body is named %r in %s. Bodies: %s' % (\n"
-        "            'no' if not hit else 'more than one', n, host.name,\n"
-        "            ', '.join(sorted(b.name for b in host.bRepBodies))))\n"
-        "    return hit[0]\n"
+    ).format(component_name, target, tools, radii) + _ORGANIC_HEAD + _NAMED_BODY + (
         "parts = [(n, _named(n)) for n in [TARGET] + TOOLS]\n"
         "# Copies from before the join: they tell afterwards which body each face\n"
         "# came from, and so which edges are joints.\n"
@@ -5165,6 +5598,352 @@ def join_smooth(target_body: str, tool_bodies: str, radius_mm: float,
     return _send(code, compact=False)
 
 
+# plane: (which world axes a and b are, which axis the solid grows along, name)
+_OUTLINE_PLANES = {"xy": (0, 1, 2, "xYConstructionPlane"), "xz": (0, 2, 1, "xZConstructionPlane"),
+                   "yz": (1, 2, 0, "yZConstructionPlane")}
+
+
+def _outline(spec, scale: float = 1.0) -> dict:
+    """An outline as the caller writes it -> {"circle": (centre, r)}, {"closed":
+    points} for one smooth closed curve, or {"v": corners, "s": segments}, where
+    segment i runs from corner i to the next one: ("line",), ("arc", middle) or
+    ("curve", points between, tangent at its start, tangent at its end). In mm."""
+    import math as _m
+
+    def pt(v, what="a point"):
+        return tuple(c * scale for c in _vec(v, 2, what))
+
+    def size(v, what):
+        v = _finite(v) * scale
+        if v < 0.01:
+            raise ValueError("{} must be at least 0.01 mm".format(what))
+        return v
+    if isinstance(spec, dict):
+        shape = next((k for k in ("circle", "rect", "slot", "smooth") if k in spec), None)
+        extra = {"rect": {"corner"}, "slot": {"width"}}.get(shape, set())
+        if shape is None or set(spec) - {shape} - extra:
+            raise ValueError("a whole shape is one of {{\"circle\": [a,b,r]}}, {{\"rect\": [a0,b0,a1,b1], "
+                             "\"corner\": r}}, {{\"slot\": [a0,b0,a1,b1], \"width\": w}}, "
+                             "{{\"smooth\": [[a,b],...]}} (got {})".format(sorted(spec)))
+        if shape == "circle":
+            a, b, r = _vec(spec["circle"], 3, "circle")
+            return {"circle": (pt([a, b]), size(r, "the radius"))}
+        if shape == "smooth":
+            ps = [pt(p) for p in spec["smooth"]]
+            if len(ps) > 1 and _m.dist(ps[0], ps[-1]) < 1e-6:
+                ps.pop()                        # it closes itself
+            if len(ps) < 3:
+                raise ValueError("smooth needs at least 3 points")
+            return {"closed": ps}
+        a0, b0, a1, b1 = _vec(spec[shape], 4, shape)
+        if shape == "rect":
+            r = _finite(spec.get("corner", 0))
+            return _outline([[a0, b0, r], [a1, b0, r], [a1, b1, r], [a0, b1, r]], scale)
+        w, n = _finite(spec.get("width", 0)) / 2, _m.dist((a0, b0), (a1, b1))
+        if w <= 0 or n <= 0:
+            raise ValueError("a slot needs a width and two different ends")
+        u, v = (a1 - a0) / n * w, (b1 - b0) / n * w
+        return _outline([[a0 + v, b0 - u], [a1 + v, b1 - u],
+                         {"arc": [[a1 + u, b1 + v], [a1 - v, b1 + u]]}, [a0 - v, b0 + u],
+                         {"arc": [[a0 - u, b0 - v], [a0 + v, b0 - u]]}], scale)
+    if not isinstance(spec, list) or not 2 <= len(spec) <= 2000:
+        raise ValueError("an outline is a list of 2 to 2000 steps, or a whole shape")
+    pts, radii, how = [], [], []                # how[i]: the way INTO corner i
+    for i, it in enumerate(spec):
+        what = "step {}".format(i)
+        if isinstance(it, list):
+            if len(it) not in (2, 3):
+                raise ValueError("{}: a corner is [a, b] or [a, b, radius]".format(what))
+            pts.append(pt(it[:2], what))
+            radii.append(_finite(it[2]) * scale if len(it) == 3 else 0.0)
+            how.append(("line",))
+        elif isinstance(it, dict) and set(it) == {"arc"} and i:
+            if not isinstance(it["arc"], list) or len(it["arc"]) != 2:
+                raise ValueError("{}: arc is [[a,b] on the way, [a,b] at the end]".format(what))
+            mid, end = (pt(q, what) for q in it["arc"])
+            pts.append(end)
+            radii.append(0.0)
+            how.append(("arc", mid))
+        elif isinstance(it, dict) and "curve" in it and not set(it) - {"curve", "tangent"} and i:
+            ps = [pt(q, what) for q in it["curve"]]
+            tan = it.get("tangent", "")
+            if len(ps) < 2 or tan not in ("", "start", "end", "both"):
+                raise ValueError("{}: curve needs 2 or more points, and tangent is 'start', "
+                                 "'end' or 'both'".format(what))
+            pts.append(ps[-1])
+            radii.append(0.0)
+            how.append(("curve", ps[:-1], tan in ("start", "both"), tan in ("end", "both")))
+        else:
+            raise ValueError("{}: a step is [a, b], [a, b, radius], {{\"arc\": [[a,b],[a,b]]}} or "
+                             "{{\"curve\": [[a,b],...]}}; the first one is a corner".format(what))
+    if _m.dist(pts[0], pts[-1]) < 1e-6:         # it came back by itself
+        how[0] = how.pop()
+        radii[0] = max(radii[0], radii.pop())
+        pts.pop()
+    n = len(pts)
+    if n < 2 or (n == 2 and how[0] == how[1] == ("line",)):
+        raise ValueError("the outline encloses nothing")
+    for i in range(n):
+        if _m.dist(pts[i - 1], pts[i]) < 1e-6:
+            raise ValueError("two steps in a row end at the same point ({:g}, {:g})".format(*pts[i]))
+    # round the corners: a tangent arc between two straight lines
+    cut, arcs = [0.0] * n, [None] * n
+    for i, r in enumerate(radii):
+        if r < 0 or (r and not (how[i][0] == how[(i + 1) % n][0] == "line")):
+            raise ValueError("a corner radius must be positive and between two straight lines")
+        if r:
+            p, a, b = pts[i], pts[i - 1], pts[(i + 1) % n]
+            u, v = ([(q - o) / _m.dist(p, e) for q, o in zip(e, p)] for e in (a, b))
+            half = _m.acos(max(-1.0, min(1.0, u[0] * v[0] + u[1] * v[1]))) / 2
+            if half > _m.pi / 2 - 1e-4:
+                continue                        # straight on: nothing to round
+            if half < 1e-3:
+                raise ValueError("the corner at ({:g}, {:g}) folds back on itself".format(*p))
+            cut[i] = r / _m.tan(half)
+            s = [c + d for c, d in zip(u, v)]
+            k = (r / _m.sin(half) - r) / _m.hypot(*s)
+            arcs[i] = tuple([o + d * cut[i] for o, d in zip(p, w)] for w in (u, v)) + (
+                [o + d * k for o, d in zip(p, s)],)
+    for i in range(n):
+        gap = _m.dist(pts[i - 1], pts[i]) - cut[i - 1] - cut[i]
+        if gap < -1e-6:
+            raise ValueError("the corner radii at ({:g}, {:g}) and ({:g}, {:g}) need {:.2f} mm more "
+                             "than the side between them has".format(*(pts[i - 1] + pts[i] + (-gap,))))
+    v, s = [], []
+    for i in range(n):
+        if arcs[i]:
+            v += [tuple(arcs[i][0]), tuple(arcs[i][1])]
+            s.append(("arc", tuple(arcs[i][2])))
+        else:
+            v.append(pts[i])
+        s.append(how[(i + 1) % n])
+    # radii that use up a whole side leave a line of no length: drop it
+    keep = [i for i in range(len(v)) if not (s[i] == ("line",)
+                                            and _m.dist(v[i], v[(i + 1) % len(v)]) < 1e-6)]
+    return {"v": [v[i] for i in keep], "s": [s[i] for i in keep]}
+
+
+@mcp.tool()
+def extrude_profile(outline_json: str, distance: float | str, name: str = "Part",
+                    operation: str = "new", plane: str = "xy", offset: float = 0.0,
+                    holes_json: str = "", target_body: str = "", symmetric: bool = False,
+                    units: str = "mm", component_name: str = "") -> str:
+    """Draw an outline from lines, arcs and curves and extrude it: the start of
+    most parts. The result is measured, and nothing is kept if it is not right.
+
+    outline_json: the steps around the shape, in the plane's own axes ('xy': [x,y],
+    'xz': [x,z], 'yz': [y,z]). It starts with a corner and closes itself.
+      [a, b]                     straight to this corner
+      [a, b, radius]             the same, with the corner rounded
+      {"arc": [[a,b], [a,b]]}    an arc: a point on the way, then its end
+      {"curve": [[a,b], ...]}    a smooth curve through points, up to its end; add
+                                 "tangent": "start", "end" or "both" to make it run
+                                 smoothly into the line before / after it
+    or one whole shape: {"circle": [a,b,r]}, {"rect": [a0,b0,a1,b1], "corner": r},
+    {"slot": [a0,b0,a1,b1], "width": w}, {"smooth": [[a,b],...]} (a closed curve).
+    holes_json: a list of outlines to leave open.
+
+    distance: a number, an expression such as "hook_width" or "wall * 2" (stays
+      linked to the parameter), or "all" to cut right through. It runs along the
+      third axis, + or -, starting at `offset`; symmetric=True: half to each side.
+    operation: 'new' body called `name`; or 'join', 'cut', 'intersect' with
+      target_body, which leaves every other body alone.
+    units: 'mm' or 'in', for all the numbers here."""
+    if operation not in ("new", "join", "cut", "intersect"):
+        return "ERROR: operation must be 'new', 'join', 'cut' or 'intersect'"
+    if (operation == "new") == bool(target_body):
+        return ("ERROR: a new body takes no target_body" if target_body else
+                "ERROR: {} needs target_body, the name of the body to change".format(operation))
+    if plane.lower() not in _OUTLINE_PLANES:
+        return "ERROR: plane must be 'xy', 'xz' or 'yz' (got {!r})".format(plane)
+    if units not in ("mm", "in"):
+        return "ERROR: units must be 'mm' or 'in'"
+    scale = 25.4 if units == "in" else 1.0
+    ia, ib, up, base = _OUTLINE_PLANES[plane.lower()]
+    loops = []
+    try:
+        specs = [("outline_json", _json.loads(outline_json))]
+        if holes_json:
+            holes = _json.loads(holes_json)
+            if not isinstance(holes, list) or len(holes) > 500:
+                raise ValueError("holes_json must be a list of up to 500 outlines")
+            specs += [("hole {}".format(i), h) for i, h in enumerate(holes)]
+        for what, spec in specs:
+            try:
+                loops.append(_outline(spec, scale))
+            except (ValueError, TypeError) as e:
+                raise ValueError("{}: {}".format(what, e))
+        offset = _finite(offset) * scale
+        dist = distance.strip() if isinstance(distance, str) else distance
+        try:
+            dist = float(dist)
+        except ValueError:
+            pass
+        if not isinstance(dist, str):
+            dist = _finite(dist) * scale
+            if abs(dist) < 0.001:
+                raise ValueError("distance must not be 0")
+        elif not dist:
+            raise ValueError("distance is empty")
+        if dist == "all" and operation != "cut":
+            raise ValueError("distance 'all' is for cuts")
+    except (ValueError, TypeError) as e:
+        return "ERROR: {}".format(e)
+
+    def world(q):
+        w = [0.0, 0.0, 0.0]
+        w[ia], w[ib] = q
+        return tuple(w)
+    for lp in loops:
+        if "circle" in lp:
+            lp["circle"] = (world(lp["circle"][0]), lp["circle"][1])
+        elif "closed" in lp:
+            lp["closed"] = [world(q) for q in lp["closed"]]
+        else:
+            lp["v"] = [world(q) for q in lp["v"]]
+            lp["s"] = [("arc", world(s[1])) if s[0] == "arc" else
+                       ("curve", [world(q) for q in s[1]], s[2], s[3]) if s[0] == "curve" else s
+                       for s in lp["s"]]
+    code = (
+        "CN = {!r}\nLOOPS = {!r}\nDIST = {!r}\nNAME = {!r}\nOP = {!r}\nTARGET = {!r}\n"
+        "OFFSET = {!r}\nUP = {!r}\nSYMMETRIC = {!r}\n"
+    ).format(component_name, loops, dist, name.strip() or "Part", operation, target_body.strip(),
+             offset, up, bool(symmetric)) + _ORGANIC_HEAD + _NAMED_BODY + (
+        "target = _named(TARGET) if TARGET else None\n"
+        "if isinstance(DIST, str) and DIST != 'all' and not design.unitsManager.isValidExpression(DIST, 'mm'):\n"
+        "    raise RuntimeError('distance %r is neither a number nor an expression Fusion knows. '\n"
+        "                       'Parameters: %s' % (DIST, ', '.join(\n"
+        "                       p.name for p in design.userParameters) or 'none'))\n"
+        "def _draw(sk):\n"
+        "    def flat(p):\n"
+        "        q = sk.modelToSketchSpace(_pt(*[v / 10.0 for v in p]))\n"
+        "        if abs(q.z) > 1e-6:\n"
+        "            raise RuntimeError('the outline is not on its plane')\n"
+        "        q.z = 0\n"
+        "        return q\n"
+        "    def curve(items):\n"
+        "        col = adsk.core.ObjectCollection.create()\n"
+        "        for q in items:\n"
+        "            col.add(q)\n"
+        "        return cs.sketchFittedSplines.add(col)\n"
+        "    cs, smooth, held = sk.sketchCurves, [], []\n"
+        "    sk.isComputeDeferred = True\n"
+        "    for loop in LOOPS:\n"
+        "        if 'circle' in loop:\n"
+        "            cs.sketchCircles.addByCenterRadius(flat(loop['circle'][0]), loop['circle'][1] / 10.0)\n"
+        "            continue\n"
+        "        if 'closed' in loop:\n"
+        "            curve([flat(p) for p in loop['closed']]).isClosed = True\n"
+        "            continue\n"
+        "        # shared corner points: ends that merely lie on each other can leave the\n"
+        "        # outline open\n"
+        "        at = [sk.sketchPoints.add(flat(p)) for p in loop['v']]\n"
+        "        held += at\n"
+        "        drawn = []\n"
+        "        for i, s in enumerate(loop['s']):\n"
+        "            a, b = at[i], at[(i + 1) % len(at)]\n"
+        "            if s[0] == 'line':\n"
+        "                drawn.append(cs.sketchLines.addByTwoPoints(a, b))\n"
+        "            elif s[0] == 'arc':\n"
+        "                drawn.append(cs.sketchArcs.addByThreePoints(a, flat(s[1]), b))\n"
+        "            else:\n"
+        "                c = curve([a] + [flat(p) for p in s[1]] + [b])\n"
+        "                held += list(c.fitPoints)\n"
+        "                drawn.append(c)\n"
+        "        for i, s in enumerate(loop['s']):\n"
+        "            if s[0] == 'curve':\n"
+        "                smooth += [(drawn[i], drawn[i - 1])] if s[2] else []\n"
+        "                smooth += [(drawn[i], drawn[(i + 1) % len(drawn)])] if s[3] else []\n"
+        "    sk.isComputeDeferred = False\n"
+        "    # hold every point, so that nothing moves when the ends are made tangent\n"
+        "    for p in held:\n"
+        "        p.isFixed = True\n"
+        "    for c, d in smooth:\n"
+        "        sk.geometricConstraints.addTangent(c, d)\n"
+        "    n = len(LOOPS)\n"
+        "    full = [p for p in sk.profiles if p.profileLoops.count == n]\n"
+        "    if sk.profiles.count != n or len(full) != 1:\n"
+        "        raise RuntimeError('the outline encloses %d areas instead of %d - does it cross '\n"
+        "                           'itself%s?' % (sk.profiles.count, n, ', or does a hole reach over '\n"
+        "                           'its edge or another hole' if n > 1 else ''))\n"
+        "    return full[0]\n"
+        "ext = None\n"
+        "try:\n"
+        "    n0 = host.bRepBodies.count\n"
+        "    names0 = [b.name for b in host.bRepBodies]\n"
+        "    v0 = volume_of(target) if target else 0.0\n"
+        "    sk = host.sketches.add(host." + base + ")\n"
+        "    sk.name = 'Outline_' + NAME\n"
+        "    prof = _draw(sk)\n"
+        "    area = prof.areaProperties().area\n"
+        "    ops = adsk.fusion.FeatureOperations\n"
+        "    ein = host.features.extrudeFeatures.createInput(prof, {\n"
+        "        'new': ops.NewBodyFeatureOperation, 'join': ops.JoinFeatureOperation,\n"
+        "        'cut': ops.CutFeatureOperation, 'intersect': ops.IntersectFeatureOperation}[OP])\n"
+        "    if OFFSET:\n"
+        "        ein.startExtent = adsk.fusion.OffsetStartDefinition.create(_real(OFFSET / 10.0))\n"
+        "    if DIST == 'all':\n"
+        "        # setAllExtent(Symmetric) cuts one side of the plane only, and is healthy\n"
+        "        every = adsk.fusion.ThroughAllExtentDefinition.create\n"
+        "        ein.setTwoSidesExtent(every(), every())\n"
+        "    else:\n"
+        "        far = (adsk.core.ValueInput.createByString(DIST) if isinstance(DIST, str)\n"
+        "               else _real(DIST / 10.0))\n"
+        "        if SYMMETRIC:\n"
+        "            ein.setSymmetricExtent(far, True)\n"
+        "        else:\n"
+        "            ein.setDistanceExtent(False, far)\n"
+        "    if target:\n"
+        "        ein.participantBodies = [target]\n"
+        "    ext = host.features.extrudeFeatures.add(ein)\n"
+        "    ext.name = NAME\n"
+        "    more = host.bRepBodies.count - n0\n"
+        "    if OP == 'new':\n"
+        "        if ext.healthState != 0 or more != 1:\n"
+        "            raise RuntimeError(_why(ext.errorOrWarningMessage) or 'no single body came out')\n"
+        "        body = ext.bodies.item(0)\n"
+        "        body.name = NAME\n"
+        "        tall = (abs(DIST) / 10.0 if not isinstance(DIST, str) else\n"
+        "                abs(design.unitsManager.evaluateExpression(DIST, 'mm')))\n"
+        "        if abs(volume_of(body) - area * tall) > 1e-3 * area * tall:\n"
+        "            raise RuntimeError('the body has %.1f mm^3 where the outline gives %.1f'\n"
+        "                               % (volume_of(body) * 1000, area * tall * 1000))\n"
+        "    else:\n"
+        "        body = _named(TARGET)\n"
+        "        # a cut can leave several pieces; what is gone is what none of them has\n"
+        "        mine = [b for b in host.bRepBodies if b.name == TARGET or b.name not in names0]\n"
+        "        change = sum(volume_of(b) for b in mine) - v0\n"
+        "        if OP == 'join' and (more or body.lumps.count != 1):\n"
+        "            # healthy to Fusion, which leaves the new part as a loose body\n"
+        "            raise RuntimeError('the outline does not touch %r, so there is nothing to '\n"
+        "                               'join it to' % TARGET)\n"
+        "        if OP != 'join' and not more and abs(change) < 1e-9:\n"
+        "            raise RuntimeError('the outline does not reach into %r: nothing would be cut' % TARGET)\n"
+        "        if ext.healthState != 0:\n"
+        "            raise RuntimeError(_why(ext.errorOrWarningMessage))\n"
+        "except Exception as _e:\n"
+        "    _gave_up('could not extrude %r' % NAME, _e)\n"
+        "    ext = None\n"
+        "if ext:\n"
+        "    sk.isVisible = False\n"
+        "    lo, hi = [q.asArray() for q in (body.boundingBox.minPoint, body.boundingBox.maxPoint)]\n"
+        "    if OP == 'new':\n"
+        "        print('new body %r: %.1f mm^3' % (body.name, volume_of(body) * 1000))\n"
+        "    else:\n"
+        "        print('%s %r: %r changed by %+.1f mm^3, now %.1f mm^3'\n"
+        "              % (OP, NAME, body.name, change * 1000, volume_of(body) * 1000))\n"
+        "        if OP == 'join' and abs(change) < 1e-9:\n"
+        "            print('*** WARNING: %r lies completely inside %r - joining it changed nothing ***'\n"
+        "                  % (NAME, TARGET))\n"
+        "        if more > 0:\n"
+        "            print('NOTE: this split %r into %d bodies: %s' % (TARGET, more + 1, ', '.join(\n"
+        "                  '%r %.1f mm^3' % (b.name, volume_of(b) * 1000) for b in mine)))\n"
+        "    print('  x %.2f..%.2f  y %.2f..%.2f  z %.2f..%.2f, %d faces' % (tuple(\n"
+        "          v * 10 for ab in zip(lo, hi) for v in ab) + (body.faces.count,)))\n"
+    )
+    return _send(code, compact=False)
+
+
 @mcp.tool()
 def run_batch(operations_json: str, stop_on_error: bool = True) -> str:
     """Execute SEVERAL tool operations in ONE round trip and ONE Fusion job.
@@ -5188,7 +5967,6 @@ def run_batch(operations_json: str, stop_on_error: bool = True) -> str:
 
     Use for any sequence of 3+ known operations. Not for steps whose arguments
     depend on the result of an earlier step - those genuinely need round trips."""
-    import json as _json
     try:
         ops = _json.loads(operations_json)
         if not isinstance(ops, list) or not ops:
@@ -5295,10 +6073,10 @@ def run_batch(operations_json: str, stop_on_error: bool = True) -> str:
 @mcp.tool()
 def fusion_help(topic: str = "topics") -> str:
     """On-demand reference, so the detail does not sit in every tool schema on
-    every request. Topics: 'helpers', 'planes', 'organic', 'traps', 'workflow',
-    'topics'."""
+    every request. Topics: 'helpers', 'planes', 'parts', 'organic', 'traps',
+    'workflow', 'topics'."""
     T = {
-"topics": "Topics: helpers | planes | organic | traps | workflow",
+"topics": "Topics: helpers | planes | parts | organic | traps | workflow",
 "helpers": """Injected into run_fusion_code / run_fusion_code_safe (no import):
 UNITS      mm(x) cm(x) to_mm(x) to_mm2(a) to_mm3(v)
 POINTS     P_xy(x,y) P_xz(x,z) P_yz(y,z)   <- world mm in, sketch point out
@@ -5321,13 +6099,30 @@ The YZ row is sketch X -> world -Z, NOT world Y. A wrong mapping produces a body
 with a correct bounding box and correct profile area, so it stays invisible for
 several operations. On an offset/tangent plane call verify_plane_mapping(sketch)
 or sketch_axis_map() - local axes rarely match world.""",
+"parts": """Parts, from tools that check themselves:
+1. extrude_profile for anything with an outline: corners [a,b], rounded corners
+   [a,b,radius], arcs, smooth curves, or one circle / rect / slot. The numbers are
+   world coordinates ('xz' takes [x,z]), so there is no sketch mapping to get wrong.
+   distance may be an expression ("wall * 2") or "all" for a cut right through.
+2. fillet_edges_smart(3, body_name="Hook", pick_json='{"corner": "outside",
+   "touching": "Board", "expect": 2}'). Always say how many edges you expect: another
+   number is an error with a list of the edges, and nothing is filleted.
+   select_edges takes the same criteria and only looks.
+3. print_check() before exporting: walls, slots, overhangs, bed size, gaps between
+   parts, and which side up prints best. It changes nothing.
+4. export_3mf, or export_stl(tolerance_mm=0.02).""",
 "organic": """Organic shapes, from tools that check themselves:
 1. tapered_tube per branch, each its own named body. loft_sections for vases,
    handles and bodies that change shape. Batch them with run_batch.
 2. join_smooth(trunk, "limb1,limb2,...", 5) joins the branches and rounds every
    fork; then join_smooth(plate, trunk, 10) for the landing. Joints between tubes
    take 3-6 mm, landings on a flat face 8-12 mm.
-3. shell_body to hollow; export_3mf or export_stl(tolerance_mm=0.02) to print.
+3. A joint that stays NOT ROUNDED: melt_join(trunk, "limb1,limb2", 5) melts the
+   bodies into one mesh with every joint rounded, at any angle. A mesh cannot be
+   edited, so it comes last; the bodies stay, hidden, and a second call with the same
+   name replaces the mesh. Holes through a joint go in as cut_bodies.
+4. shell_body to hollow (before melting); print_check; export_3mf or
+   export_stl(tolerance_mm=0.02) to print.
 What decides whether a fork can be rounded:
 - the branch leaves its parent at 50-60 degrees; at 15-35 little or nothing fits
 - its start radius is at most 0.78 of the parent's radius there
@@ -5340,6 +6135,13 @@ Lofts: sections in order; twist in steps of at most a quarter of the pattern's
 repeat (8 flutes repeat every 45 degrees: 11.25), or flutes fade between sections.
 Overlapping struts look best evenly tapered; bulges along them read as lumps.""",
 "traps": """API traps on this build:
+- Fusion pins the first component to its parent (isGroundToParent). Setting its
+  transform2 is then ignored without a word: clear the flag first, read back after.
+- An extrude's positive direction is +z on XY, +y on XZ, +x on YZ.
+- An extrude that cuts nothing is only a warning (healthState 1), and a cut can
+  leave one body in two pieces: compare volumes and count the bodies.
+- BRepBody.convexEdges also lists smooth edges, where nothing sticks out. Compare the two face normals at the edge.
+- A temporary body reports its centre of mass as 0,0,0.
 - A sweep's taperAngle is rounded to the digits of the user's angle preference
   (0.1 deg) when the sweep is created, in any form, and when .value is set. Set
   sweep.taperAngle.expression afterwards to get the exact angle.
@@ -5376,6 +6178,9 @@ Overlapping struts look best evenly tapered; bulges along them read as lumps."""
   shelled spline bodies. Use the volume_of(body) helper: same figure, ~0 ms.
 - Viewport.fit() animates for ~0.55 s. Setting isFitView = True on the camera you
   assign fits it at once.
+- setAllExtent(SymmetricExtentDirection) cuts ONE side of the sketch plane only,
+  and reports healthy. For a cut right through use setTwoSidesExtent(
+  ThroughAllExtentDefinition.create(), ThroughAllExtentDefinition.create()).
 - ExtrudeFeatureInput.setSymmetricExtent(dist, True): dist is the TOTAL
   length, split half each side - not the distance per side.
 - Toggling body visibility (isLightBulbOn) marks the document modified, and
