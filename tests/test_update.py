@@ -76,7 +76,7 @@ def test_a_second_run_changes_nothing(pc, capsys):
     capsys.readouterr()
     assert pc.run() == 0
     out = capsys.readouterr().out
-    assert out.count("already this version") == 2 and "Nothing to restart" in out
+    assert out.count("already this version") == 2 and "Nothing was replaced" in out
     assert sorted(os.listdir(pc.claude)) == before
     pc.running = "1.12.0"           # copied earlier, but the add-in was never restarted
     pc.run()

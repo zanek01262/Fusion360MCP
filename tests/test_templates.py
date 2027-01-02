@@ -3,6 +3,8 @@ code is seen by a linter, so compile every one of them here - with plausible
 arguments - and check for patterns known to be wrong on Fusion's API."""
 import ast
 import inspect
+import os
+import tempfile
 
 import pytest
 
@@ -15,7 +17,8 @@ ARGS = {
     "set_parameter": {"name": "w", "value_mm": 12.5},
     "create_box": {"length_mm": 10, "width_mm": 10, "height_mm": 10},
     "create_cylinder": {"diameter_mm": 10, "height_mm": 10},
-    "drill_hole": {"diameter_mm": 3, "x_mm": 1, "y_mm": 1, "depth_mm": 5},
+    "drill_hole": {"diameter_mm": 3, "x_mm": 1, "y_mm": 1, "depth_mm": 5, "body_name": "Lid {1}",
+                   "head_diameter_mm": 6, "head_depth_mm": 2},
     "tapped_hole": {"thread_size": "M3", "x_mm": 1, "y_mm": 1, "depth_mm": 5,
                     "tap_drill_only": False},
     "hole_on_face": {"diameter_mm": 3, "u_mm": 0, "v_mm": 0, "depth_mm": 5},
@@ -44,7 +47,9 @@ ARGS = {
     "extrude_profile": {"outline_json": '[[0,-9],[20,-9,3],[20,0],{"arc":[[22,5],[20,10]]},'
                                         '{"curve":[[10,12],[0,10]],"tangent":"end"}]',
                         "distance": "thick * 2", "holes_json": '[{"circle":[8,5,2]}]',
-                        "offset": 3, "plane": "xz"},
+                        "offset": "thick", "plane": "xz", "repeat_json": "[[30,0],[0,30]]"},
+    "export_plate": {"filepath": os.path.join(tempfile.gettempdir(), "a.3mf"),
+                     "parts_json": '{"Lid": {"up": "-z", "copies": 2}}'},
     "fillet_preview": {"radius_mm": 1, "edge_tempids": "3,4",
                        "component_name": "Lid"},
     "force_delete_feature": {"feature_name": "Fillet1"},

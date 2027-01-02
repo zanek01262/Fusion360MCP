@@ -440,7 +440,8 @@ def cmd_update(dry_run=False):
                      "       closing the window is not enough) and open it again")
     for s in steps:
         print("  - " + s)
-    print("  Nothing to restart." if not steps else "  Then ask Claude to ping Fusion: "
+    print("  Nothing was replaced. If ping_fusion still shows an older version, quit Claude Desktop\n"
+          "  (its icon next to the clock -> Quit) and open it again." if not steps else "  Then ask Claude to ping Fusion: "
           "both versions should be {}.".format(new))
     print()
     return 0

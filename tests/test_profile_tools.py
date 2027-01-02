@@ -99,7 +99,8 @@ class Fusion:
     """works(input, area) may change bodies; it returns the feature's warning or None"""
     FLAT = {"xY": lambda p: (p.x, p.y, p.z), "xZ": lambda p: (p.x, -p.z, p.y), "yZ": lambda p: (-p.z, p.y, p.x)}
 
-    def __init__(self, bodies=(), works=None, areas=None):
+    def __init__(self, bodies=(), works=None, areas=None, copies=1, beside=False):
+        self.copies, self.beside = copies, beside      # beside: the hole lies outside of the outline
         self.tl, self.drawn, self.sketch, self.ein = Timeline(), [], None, None
         self.bodies = Collection(Body(n, v) for n, v in bodies)
         self.works, self.areas, self.tangent = works, areas, []
@@ -123,9 +124,15 @@ class Fusion:
                 through(*[(q.x, q.y) for q in c.pts])[:-1] if c.kind == "arc" else
                 [(q.x, q.y) for q in (c.pts if c.isClosed else c.pts[:-1])])]
             round_ = [math.pi * c.pts[1] ** 2 for c in self.drawn if c.kind == "circle"]
+            if self.copies > 1:     # only whole shapes of one circle each, or of one in another
+                each = len(round_) // self.copies
+                whole = [2 * max(round_[i:i + each]) - sum(round_[i:i + each]) for i in range(0, len(round_), each)]
+                n = self.areas or len(round_)
+                return Collection([NS(profileLoops=NS(count=each if i < len(whole) else 1), areaProperties=lambda i=i: NS(
+                    area=whole[i])) for i in range(n)])
             whole = area(pts) - sum(round_) if pts else 2 * max(round_) - sum(round_)
             n = self.areas or 1 + len(round_) - (not pts)
-            return Collection([NS(profileLoops=NS(count=n if i == 0 else 1),
+            return Collection([NS(profileLoops=NS(count=n if i == 0 and not self.beside else 1),
                                   areaProperties=lambda: NS(area=whole)) for i in range(n)])
 
         class Sketch(Named):
@@ -153,13 +160,14 @@ class Fusion:
         made = Collection()
         tall = ein.extent[1]
         tall = 1.2 if isinstance(tall, str) and tall != "through" else tall
-        area_ = ein.prof.areaProperties().area
+        profs = ein.prof if isinstance(ein.prof, list) else [ein.prof]
+        area_ = sum(p.areaProperties().area for p in profs)
         said = None
         if self.works:
             said = self.works(self, ein, area_)
         elif ein.op == "new":
-            made.append(Body("Body9", area_ * abs(tall)))
-            self.bodies.append(made[0])
+            made += [Body("Body%d" % (9 + i), p.areaProperties().area * abs(tall)) for i, p in enumerate(profs)]
+            self.bodies += made
         else:
             self.bodies[0].size += area_ * abs(tall) * (1 if ein.op == "join" else -1)
 
@@ -251,6 +259,52 @@ def test_an_expression_stays_linked(srv, captured):
     assert f.ein.extent == ("one", pytest.approx(1.25))
 
 
+def test_an_offset_follows_a_parameter_too(srv, captured):
+    """a lid started at 32 mm, and the box grew into it when its height was changed"""
+    f = Fusion()
+    extrude(srv, captured, f, '{"rect": [0,0,20,10]}', 3, offset="wall * 4")
+    assert f.ein.startExtent == "wall * 4" and f.ein.extent == ("one", pytest.approx(0.3))
+    f = Fusion()
+    with pytest.raises(RuntimeError, match="offset 'hight' is neither a number nor"):
+        extrude(srv, captured, f, '{"rect": [0,0,20,10]}', 3, offset="hight")
+    assert not f.tl
+    for zero in (0, "0", 0.0):
+        f = Fusion()
+        extrude(srv, captured, f, '{"rect": [0,0,20,10]}', 3, offset=zero)
+        assert f.ein.startExtent is None
+
+
+def test_copies_in_one_feature(srv, captured):
+    f = Fusion([("Box", 50.0)], copies=3)
+    text = extrude(srv, captured, f, '{"circle": [7,7,4]}', 10, holes_json='[{"circle": [7,7,1]}]',
+                   repeat_json="[[76,0],[0,46]]", operation="join", target_body="Box")
+    assert [(round(c.pts[0].x, 6), round(c.pts[0].y, 6)) for c in f.drawn] == [
+        (0.7, 0.7), (0.7, 0.7), (8.3, 0.7), (8.3, 0.7), (0.7, 5.3), (0.7, 5.3)]
+    assert len(f.ein.prof) == 3 and "'Box' changed by %+.1f mm^3" % (3 * 15 * math.pi * 10) in text
+    assert "join 'Join_Box' x 3" in text and f.sketch.name == "Outline_Join_Box"
+
+
+def test_copies_that_are_bodies_of_their_own(srv, captured):
+    f = Fusion(copies=3)
+    text = extrude(srv, captured, f, '{"circle": [0,0,0.1]}', 1, name="Peg", units="in", repeat_json="[[1,0],[2,0]]")
+    assert [b.name for b in f.bodies] == ["Peg", "Peg 2", "Peg 3"]
+    assert "3 new bodies, 'Peg', 'Peg 2', 'Peg 3': %.1f mm^3 each" % (math.pi * 2.54 ** 2 * 25.4) in text
+    assert [round(c.pts[0].x, 6) for c in f.drawn] == [0, 2.54, 5.08]
+    f = Fusion(copies=2, areas=3)
+    text = extrude(srv, captured, f, '{"circle": [0,0,3]}', 4, repeat_json="[[5,0]]")
+    assert "encloses 3 areas instead of 2 - does it cross itself, or do two copies overlap?" in text and not f.tl
+
+
+def test_a_cut_without_a_name_is_named_after_its_body(srv, captured):
+    for op in ("cut", "join"):
+        f = Fusion([("Plate", 10.0)])
+        text = extrude(srv, captured, f, '{"rect": [0,0,20,10]}', 5, operation=op, target_body="Plate")
+        assert "%s '%s_Plate': 'Plate' changed" % (op, op.capitalize()) in text and f.tl[-1].name == op.capitalize() + "_Plate"
+    f = Fusion()
+    extrude(srv, captured, f, '{"rect": [0,0,20,10]}', 5)
+    assert f.bodies[0].name == "Part"
+
+
 def test_a_cut_right_through_goes_both_ways(srv, captured):
     """setAllExtent cut only one side of the sketch plane and called itself healthy"""
     f = Fusion([("Plate", 10.0), ("Lid", 5.0)], lambda f, e, a: setattr(f.bodies[0], "size", 9.0))
@@ -296,6 +350,12 @@ def test_an_outline_that_crosses_itself(srv, captured):
     assert "ERROR" in text and "encloses 2 areas instead of 1 - does it cross itself?" in text and not f.tl
 
 
+def test_a_hole_beside_the_outline(srv, captured):
+    f = Fusion(beside=True)
+    text = extrude(srv, captured, f, '{"rect": [0,0,20,10]}', 5, holes_json='[{"circle": [40,5,2]}]')
+    assert "ERROR" in text and "does a hole reach over its edge" in text and not f.tl
+
+
 def test_a_body_with_the_wrong_volume_is_not_kept(srv, captured):
     f = Fusion(works=lambda f, e, a: f.bodies.append(Body("Body1", 0.1)))
     f.host.features.extrudeFeatures.add = lambda e, add=f.extrude: (
@@ -312,6 +372,12 @@ def test_a_body_with_the_wrong_volume_is_not_kept(srv, captured):
     (("[[0,0],[1,0],[1,1]]", 5), {"units": "cm"}, "units must be"), (("[[0,0],[1,0],[1,1]]", 0), {}, "must not be 0"),
     (("[[0,0],[1,0],[1,1]]", "all"), {}, "for cuts"), (("[[0,0],[1,0],[1,1]]", " "), {}, "distance is empty"),
     (("[[0,0],[1,0],[1,1]]", 5), {"holes_json": '{"circle":[0,0,1]}'}, "must be a list"),
+    (("[[0,0],[1,0],[1,1]]", 5), {"offset": ""}, "offset is empty"),
+    (("[[0,0],[1,0],[1,1]]", 5), {"offset": float("nan")}, "not a usable number"),
+    (("[[0,0],[1,0],[1,1]]", 5), {"repeat_json": "[]"}, "must be a list of up to 500"),
+    (("[[0,0],[1,0],[1,1]]", 5), {"repeat_json": "[[5,0],[5,0]]"}, "two copies would lie on each other"),
+    (("[[0,0],[1,0],[1,1]]", 5), {"repeat_json": "[[0,0]]"}, "two copies would lie on each other"),
+    (("[[0,0],[1,0],[1,1]]", 5), {"repeat_json": "[[5,0,1]]"}, "a move in repeat_json"),
     (("[[0,0],[1,0],[1,1]]", 5), {"holes_json": "[[[0,0]]]"}, "hole 0:")])
 def test_bad_arguments_never_reach_fusion(srv, captured, a, kw, says):
     text = srv.extrude_profile(*a, **kw)

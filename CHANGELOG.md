@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.14.0
+
+From modelling a screw-lid box, a coat hook and an older shelf in a live Fusion session,
+and fixing what got in the way. The exported plates were also sliced in Bambu Studio.
+Protocol unchanged (3).
+
+### Added
+- `export_plate`: one 3MF that is ready to slice, with every part turned onto its best
+  side and laid out on the bed. Copies per part; more files when one plate is not enough.
+- `new_document`: an empty design with Z up, whatever Fusion's setting is;
+  `assembly=True` for one that can hold several components.
+- `extrude_profile`: `repeat_json` for copies in the same feature, and `offset` may be a
+  parameter expression, as `distance` could already.
+- `drill_hole`: `head_diameter_mm` (countersink) and `head_depth_mm` (counterbore).
+- `body_name` in `drill_hole`, `tapped_hole`, `shell_body`, `sketch_on_face`,
+  `measure_distance`, `cross_section`, `list_faces`, `list_edges` and `cut_prisms`.
+
+### Changed
+- `print_check`: a lid that rests on its box is no longer called a bad fit, and the
+  clearance beside the contact is measured. Bridges up to 10 mm are a note, not a warning.
+  A bump that holds a flat side off the bed is named with its place. Advice on the best
+  side is also given for parts that fit the bed on no side.
+- `join_smooth` reports an end that comes out on the far side of what it joins.
+- `set_parameter` names features that stop working with the new value.
+- `list_recent_designs` shows the last changed first, with dates. It was alphabetical.
+- `open_document` and `document_report` say how to stand up a design that was built lying
+  on its side before 1.13.0.
+- Cuts and joins without a name are called `Cut_Box`, not `Part`.
+- A batch that stops no longer adds a traceback of its own last line.
+
+### Fixed
+- Holes from `drill_hole` and `tapped_hole` stayed at their height when a parameter made
+  the body taller, and were lost without a word. Their plane now lies on the body's top.
+- `launch.py update` said "Nothing to restart" when nothing was replaced, also if Claude
+  Desktop had not been restarted since the last update.
+
+### Tests
+891 tests (was 789). New: `test_export_plate.py`.
+
 ## 1.13.0
 
 The tools know which way is up, parts stand in the slicer as they do in Fusion, and

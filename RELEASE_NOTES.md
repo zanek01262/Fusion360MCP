@@ -1,4 +1,33 @@
-# v1.13.0 — Up is up
+# v1.14.0 — From the design to the plate
+
+Three real parts were modelled with 1.13.0: a box with a screw-on lid, a coat hook, and a
+shelf from an older version. This release fixes what got in the way.
+
+- **Parts come out ready to print.** `export_plate` turns every part onto the side it
+  prints best on and lays them out on your bed, in one 3MF. "Four boxes and five lids"
+  works too; what doesn't fit goes onto a second plate.
+- **A new design starts the right way up.** `new_document` opens an empty design with Z
+  up, whatever your Fusion setting is.
+- **Parts stay together when you change a size.** Make the box taller, and the lid goes
+  up with it (`offset="box_h"`), and so do holes drilled into its top. Before, holes
+  stayed at the old height and disappeared. If a new value does break a feature, you
+  are told which.
+- **Less repeating.** Four posts or six vents are one step, and holes can have room for a
+  screw head, countersunk or flat.
+- **Print advice that fits real parts.** A lid resting on its box is no longer called a
+  bad fit: you get the clearance instead. Small holes in a wall are no warning. And if a
+  stem pokes out of the back of its plate, both `join_smooth` and `print_check` say where.
+
+**Changed behaviour to know about:** `list_recent_designs` now really lists the last
+changed designs first. Cuts without a name are called `Cut_Box` in the timeline instead
+of `Part`. Holes that exist already stay as they are; only new ones follow the top.
+
+Limits: `export_plate` lays parts out by the rectangle around them, so your slicer's own
+arranging may pack odd shapes closer. Holes in a rounded top still don't follow it.
+
+# What 1.13 brought
+
+Up is up.
 
 - **Top means top.** Fusion designs have either Z or Y pointing up. Until now only the
   screenshots followed that; the tools always took Z. In a Y-up design parts were built
@@ -131,14 +160,14 @@ versions of the server and the add-in move in lockstep:
 | `MCPListener.py` | `%appdata%\Autodesk\Autodesk Fusion 360\API\AddIns\MCPListener\` → Shift+S → MCPListener → **Stop → Run** |
 
 - **From any earlier version:** run `python -m pip install -r requirements.txt` once,
-  with the Python that Claude Desktop starts. It adds `numpy`, which `print_check` and
-  `melt_join` need. All other tools work without it.
+  with the Python that Claude Desktop starts. It adds `numpy`, which `print_check`,
+  `export_plate` and `melt_join` need. All other tools work without it.
 - **From 1.9.x or later:** same protocol (3), same auth token.
 - **From 1.8.x or earlier:** 1.9.0 changed the wire protocol and added an auth
   token; see the v1.9.0 release notes.
 
 Then run the preflight (`launch.bat` / `./launch.sh`) or ask Claude to
-**"Ping Fusion."** Expect `server v1.13.0 | listener v1.13.0`.
+**"Ping Fusion."** Expect `server v1.14.0 | listener v1.14.0`.
 
 ## Fixes from the review and the live run (1.10.1)
 
