@@ -79,7 +79,7 @@ def _compact(text: str) -> str:
 # The one version number. MCPListener.LISTENER_VERSION must match (the
 # listener lives in a separate folder, so it cannot import this);
 # tests/test_versions.py fails the build if any copy drifts.
-SERVER_VERSION = "1.13.0"
+SERVER_VERSION = "1.14.0"
 EXPECTED_PROTOCOL = 3
 
 # Auth token the listener writes at startup (see MCPListener.py). Read fresh on
@@ -447,6 +447,11 @@ def get_state() -> str:
         return "CONNECTION ERROR: {}".format(e)
 
 
+# Said of a design with parts in which another axis than Z is up.
+_LYING = ("If the parts lie on their side on screen (view_model shows it), they were built for Z up, as "
+          "versions before 1.13.0 did everywhere: set_up_axis(\"z\") stands them up, without moving them.")
+
+
 @mcp.tool()
 def document_report() -> str:
     """AUTHORITATIVE live read of document identity - run before ANY save, clear
@@ -456,7 +461,7 @@ def document_report() -> str:
     isModified read independently, lineage, version, and whether app.data was
     reachable, and which way is up in the active design. Ends with a verdict that distinguishes 'never saved' from 'cannot
     tell' - conflating those is what creates duplicate documents."""
-    code = _UP_AXIS + (
+    code = _UP_AXIS + "_LYING = {!r}\n".format(_LYING) + (
         "app_ = app\n"
         "def ident(d):\n"
         "    o = {}\n"
@@ -529,6 +534,8 @@ def document_report() -> str:
         "        print('     Everything else, and your own code, takes model x, y, z.')\n"
         "        if not _d.rootComponent.bRepBodies.count and not _d.rootComponent.occurrences.count:\n"
         "            print('     Nothing is built yet: set_up_axis(\"z\") now makes the two the same.')\n"
+        "        else:\n"
+        "            print('     ' + _LYING)\n"
         "print('--')\n"
         "try:\n"
         "    n = app_.documents.count\n"
@@ -674,7 +681,7 @@ def job_status(job_id: str) -> str:
 @mcp.tool()
 def run_fusion_code(code: str) -> str:
     """Execute arbitrary Python inside the running Fusion 360 session.
-    [server v1.13.0 - if this looks old, Claude Desktop is showing a CACHED tool
+    [server v1.14.0 - if this looks old, Claude Desktop is showing a CACHED tool
      schema; fully restart it.]
 
     `adsk`, `app`, `ui` are in scope, plus ~30 injected helpers. Fusion's API is
@@ -910,9 +917,22 @@ def clear_document(background: bool = True) -> str:
 def set_parameter(name: str, value_mm: float) -> str:
     """Set (or create) a user parameter by name, in millimeters. Driving a
     model with named parameters lets the dimensions be tweaked later without
-    rebuilding. Build parametric-first whenever a value might change."""
+    rebuilding. Build parametric-first whenever a value might change. Warns when a
+    feature stops working with the new value."""
     code = (
         "design = _require_design()\n"
+        "def _sick():\n"
+        "    # features with a warning or an error: a cut that misses its body is only that\n"
+        "    out = {{}}\n"
+        "    for i in range(design.timeline.count if design.designType else 0):\n"
+        "        try:\n"
+        "            t = design.timeline.item(i)\n"
+        "            if t.healthState in (1, 2):\n"
+        "                out[t.name] = ' '.join((t.errorOrWarningMessage or '').split())[:120]\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    return out\n"
+        "_ill = _sick()\n"
         "ups = design.userParameters\n"
         "expr = '{v} mm'\n"
         "p = ups.itemByName({n!r})\n"
@@ -944,6 +964,11 @@ def set_parameter(name: str, value_mm: float) -> str:
         "              % (expr, got, val_mm if val_mm is not None else float('nan')))\n"
         "    if _was is not None and _was != got:\n"
         "        print('  (was %r)' % _was)\n"
+        "    _new = [(k, m) for k, m in _sick().items() if k not in _ill]\n"
+        "    if _new:\n"
+        "        print('*** WARNING: with this value %d feature(s) no longer work: %s. Check the part, or '\n"
+        "              'set the old value again. ***' % (len(_new), '; '.join(\n"
+        "              '%s (%s)' % q if q[1] else q[0] for q in _new[:6])))\n"
     ).format(v=value_mm, n=name)
     return _send(code)
 
@@ -1027,6 +1052,41 @@ _UP_AXIS = (
 )
 
 
+# Generated-code fragment: turn the view so that UP is up. Expects _UP_AXIS.
+_TURN_UP = (
+    "vp = app.activeViewport\n"
+    "was = _mcp_letter(_mcp_sides()[2])\n"
+    "r, b, u = _mcp_plan(UP)\n"
+    "if was != UP:\n"
+    "    kind = vp.camera.cameraType\n"
+    "    def _look(**new):\n"
+    "        cam = vp.camera\n"
+    "        cam.isSmoothTransition = False\n"
+    "        for k, v in new.items():\n"
+    "            setattr(cam, k, v)\n"
+    "        vp.camera = cam\n"
+    "        adsk.doEvents()\n"
+    "    # a camera type set together with a new eye loses the eye (measured)\n"
+    "    _look(cameraType=adsk.core.CameraTypes.OrthographicCameraType)\n"
+    "    _look(target=adsk.core.Point3D.create(0, 0, 0),\n"
+    "          eye=adsk.core.Point3D.create(*[-50.0 * c for c in b]),\n"
+    "          upVector=adsk.core.Vector3D.create(*u))\n"
+    "    vp.setCurrentAsFront()\n"
+    "    adsk.doEvents()\n"
+    "    _look(cameraType=kind)\n"
+    "    _look(viewOrientation=adsk.core.ViewOrientations.IsoTopRightViewOrientation, isFitView=True)\n"
+    "    vp.setCurrentAsHome(True)\n"
+    "now = _mcp_letter(_mcp_sides()[2])\n"
+    "if now != UP:\n"
+    "    print('*** NOT APPLIED: %s is still up. In Fusion, right-click the ViewCube and use '\n"
+    "          'Set current view as > Top. ***' % now.upper())\n"
+    "elif was == UP:\n"
+    "    print('%s was up already - nothing changed' % UP.upper())\n"
+    "else:\n"
+    "    print('%s is up now (it was %s). Nothing in the model moved.' % (UP.upper(), was.upper()))\n"
+)
+
+
 @mcp.tool()
 def set_up_axis(up: str = "z") -> str:
     """Make z, y or x the up direction of the active design: turns the ViewCube, the
@@ -1040,39 +1100,54 @@ def set_up_axis(up: str = "z") -> str:
     up = up.strip().lower()
     if up not in UP_AXES:
         return "ERROR: up must be one of {} (got {!r})".format(", ".join(UP_AXES), up)
-    return _send("UP = {!r}\n".format(up) + _UP_AXIS + (
+    return _send("UP = {!r}\n".format(up) + _UP_AXIS + "design = _require_design()\n" + _TURN_UP)
+
+
+@mcp.tool()
+def new_document(up: str = "z", assembly: bool = False) -> str:
+    """Start a new, empty design and make it the active one. Open documents stay open
+    and untouched. It gets Z up, whatever Fusion's own setting for new designs is, so
+    that coordinates, views and exports all agree; or the `up` you name.
+
+    assembly=True: a design that can hold several components (create_component,
+    joints). Without it everything goes into one part, which can have many bodies.
+    Nothing is saved until save_document."""
+    up = up.strip().lower()
+    if up not in UP_AXES:
+        return "ERROR: up must be one of {} (got {!r})".format(", ".join(UP_AXES), up)
+    return _send("UP, ASSEMBLY = {!r}, {!r}\n".format(up, bool(assembly)) + _UP_AXIS + (
+        "n0 = app.documents.count\n"
+        "doc = app.documents.add(adsk.core.DocumentTypes.FusionDesignDocumentType)\n"
+        "doc.activate()\n"
+        "adsk.doEvents()\n"
         "design = _require_design()\n"
-        "vp = app.activeViewport\n"
-        "was = _mcp_letter(_mcp_sides()[2])\n"
-        "r, b, u = _mcp_plan(UP)\n"
-        "if was != UP:\n"
-        "    kind = vp.camera.cameraType\n"
-        "    def _look(**new):\n"
-        "        cam = vp.camera\n"
-        "        cam.isSmoothTransition = False\n"
-        "        for k, v in new.items():\n"
-        "            setattr(cam, k, v)\n"
-        "        vp.camera = cam\n"
-        "        adsk.doEvents()\n"
-        "    # a camera type set together with a new eye loses the eye (measured)\n"
-        "    _look(cameraType=adsk.core.CameraTypes.OrthographicCameraType)\n"
-        "    _look(target=adsk.core.Point3D.create(0, 0, 0),\n"
-        "          eye=adsk.core.Point3D.create(*[-50.0 * c for c in b]),\n"
-        "          upVector=adsk.core.Vector3D.create(*u))\n"
-        "    vp.setCurrentAsFront()\n"
-        "    adsk.doEvents()\n"
-        "    _look(cameraType=kind)\n"
-        "    _look(viewOrientation=adsk.core.ViewOrientations.IsoTopRightViewOrientation, isFitView=True)\n"
-        "    vp.setCurrentAsHome(True)\n"
-        "now = _mcp_letter(_mcp_sides()[2])\n"
-        "if now != UP:\n"
-        "    print('*** NOT APPLIED: %s is still up. In Fusion, right-click the ViewCube and use '\n"
-        "          'Set current view as > Top. ***' % now.upper())\n"
-        "elif was == UP:\n"
-        "    print('%s was up already - nothing changed' % UP.upper())\n"
-        "else:\n"
-        "    print('%s is up now (it was %s). Nothing in the model moved.' % (UP.upper(), was.upper()))\n"
-    ))
+        "if app.documents.count <= n0 or design.rootComponent.bRepBodies.count:\n"
+        "    raise RuntimeError('Fusion did not open a new design - see document_report()')\n"
+        "print('new design %r is active now; %d document(s) are open' % (doc.name, app.documents.count))\n"
+        "if ASSEMBLY:\n"
+        "    try:\n"
+        "        design.designIntent = adsk.fusion.DesignIntentTypes.AssemblyDesignIntentType\n"
+        "        print('it can hold several components')\n"
+        "    except AttributeError:\n"
+        "        pass        # an older Fusion, where every design can\n"
+        "    except Exception as _e:\n"
+        "        print('*** WARNING: it could not be made an assembly: %s ***' % str(_e)[:150])\n"
+    ) + _TURN_UP)
+
+
+def _body_line(host: str, index: int, name: str, var: str = "body") -> str:
+    """Generated code that puts one body of `host` into `var`: by name if there is one."""
+    if name.strip():
+        pick, what = "[b for b in {}.bRepBodies if b.name == {!r}]".format(host, name.strip()), repr(name.strip())
+    else:
+        pick, what = "list({}.bRepBodies)[{}:{}]".format(host, max(0, int(index)), max(0, int(index)) + 1), \
+            "number {}".format(int(index))
+    return ("_hit = {p}\n"
+            "if len(_hit) != 1:\n"
+            "    raise RuntimeError('%s solid body %s in %s. Bodies: %s' % (\n"
+            "        'no' if not _hit else 'more than one', {w!r}, {h}.name,\n"
+            "        ', '.join('%d %r' % (i, b.name) for i, b in enumerate({h}.bRepBodies)) or 'none'))\n"
+            "{v} = _hit[0]\n").format(p=pick, w=what, h=host, v=var)
 
 
 # ==========================================================================
@@ -1139,15 +1214,26 @@ _TOP_DOWN_SKETCH = _UP_AXIS + (
     "_top = max(_mcp_dot(body.boundingBox.minPoint, _u), _mcp_dot(body.boundingBox.maxPoint, _u))\n"
     "_level = -_top * _down      # the same height as a coordinate on that axis\n"
     "_where = '%s=%.2f mm' % ('xyz'[_mcp_axis(_u)], _level * 10)\n"
-    "_pname = 'mcp_hole_plane_%s%gmm' % ('xyz'[_mcp_axis(_u)], round(_level * 10, 4))\n"
+    "_pname = 'mcp_hole_plane_%s_%s%gmm' % (body.name, 'xyz'[_mcp_axis(_u)], round(_level * 10, 4))\n"
     "_pl = root.constructionPlanes.itemByName(_pname)\n"
+    "if _pl and abs(_mcp_dot(_pl.geometry.origin, _u) - _top) > 1e-5:\n"
+    "    _pl = None          # a changed parameter has moved it since\n"
     "if _pl is None:\n"
+    "    # on the body's flat top, so that the hole goes along when a parameter moves it:\n"
+    "    # at a fixed height it stayed behind, and the hole was gone without a word\n"
+    "    _flat = [f for f in body.faces if adsk.core.Plane.cast(f.geometry)\n"
+    "             and abs(_mcp_dot(f.boundingBox.minPoint, _u) - _top) < 1e-5\n"
+    "             and abs(_mcp_dot(f.boundingBox.maxPoint, _u) - _top) < 1e-5]\n"
     "    _ci = root.constructionPlanes.createInput()\n"
-    "    _ci.setByOffset(_mcp_plane(root, _u), adsk.core.ValueInput.createByReal(_level))\n"
+    "    if _flat:\n"
+    "        _ci.setByOffset(max(_flat, key=lambda f: f.area), adsk.core.ValueInput.createByReal(0))\n"
+    "    else:\n"
+    "        _ci.setByOffset(_mcp_plane(root, _u), adsk.core.ValueInput.createByReal(_level))\n"
     "    _pl = root.constructionPlanes.add(_ci)\n"
     "    _pl.name = _pname\n"
     "    _pl.isLightBulbOn = False   # a drilling reference, not geometry\n"
     "sk = root.sketches.add(_pl)\n"
+    "_down = -1 if _mcp_dot(_pl.geometry.normal, _u) > 0 else 1    # an extrude runs along the normal\n"
     "def _at(a, b):\n"
     "    return sk.modelToSketchSpace(adsk.core.Point3D.create(*_mcp_xyz(_f, (a, b, _top))))\n"
 )
@@ -1155,24 +1241,50 @@ _TOP_DOWN_SKETCH = _UP_AXIS + (
 
 @mcp.tool()
 def drill_hole(diameter_mm: float, x_mm: float, y_mm: float,
-               depth_mm: float, body_index: int = 0) -> str:
+               depth_mm: float, body_index: int = 0, body_name: str = "",
+               head_diameter_mm: float = 0.0, head_depth_mm: float = 0.0) -> str:
     """Cut a circular hole straight down at (x, y), depth_mm deep measured from
-    the TOP of body `body_index` (its highest point). Down is down in the design's
-    ViewCube; x_mm and y_mm count right and back from the origin, which is model X
-    and Y in a Z-up design and X and -Z in a Y-up one. Only that body is cut -
-    other bodies the hole passes through are left alone. The drilling plane is
-    a hidden construction plane named mcp_hole_plane_z<height>mm, reused by
-    later holes at the same height. For holes on other faces use
-    sketch_on_face + hole_on_face."""
+    the TOP of the body (its highest point; body_name is safer than body_index). Down
+    is down in the design's ViewCube; x_mm and y_mm count right and back from the
+    origin, which is model X and Y in a Z-up design and X and -Z in a Y-up one. Only
+    that body is cut - other bodies the hole passes through are left alone.
+
+    head_diameter_mm: room for a screw head at the top, a 90-degree countersink; with
+    head_depth_mm a flat-bottomed counterbore that deep.
+
+    The drilling plane is a hidden construction plane, mcp_hole_plane_<body>_z<height>mm,
+    on the body's flat top: the hole goes along when a parameter moves that. For holes
+    on other faces use sketch_on_face + hole_on_face."""
+    if head_diameter_mm and head_diameter_mm <= diameter_mm or head_depth_mm < 0 or (
+            head_depth_mm and not head_diameter_mm):
+        return ("ERROR: head_diameter_mm must be larger than diameter_mm, and head_depth_mm needs "
+                "head_diameter_mm")
     R, D = diameter_mm / 20.0, depth_mm / 10.0
     x, y = x_mm / 10.0, y_mm / 10.0
-    code = (
+    head = "" if not head_diameter_mm else (
+        "HEAD, SUNK, HOLE = {!r}, {!r}, {!r}\n".format(head_diameter_mm / 20.0, head_depth_mm / 10.0, R) + (
+            "sk = root.sketches.add(_pl)\n"
+            "sk.sketchCurves.sketchCircles.addByCenterRadius(_at(X, Y), HEAD)\n"
+            "inp = ext.createInput(sk.profiles.item(0), adsk.fusion.FeatureOperations.CutFeatureOperation)\n"
+            "_real = adsk.core.ValueInput.createByReal\n"
+            "inp.setOneSideExtent(\n"
+            "    adsk.fusion.DistanceExtentDefinition.create(_real(SUNK or HEAD - HOLE)),\n"
+            "    adsk.fusion.ExtentDirections.PositiveExtentDirection if _down > 0\n"
+            "    else adsk.fusion.ExtentDirections.NegativeExtentDirection,\n"
+            "    adsk.core.ValueInput.createByString('0 deg' if SUNK else '-45 deg'))\n"
+            "inp.participantBodies = [body]\n"
+            "_v = volume_of(body)\n"
+            "ext.add(inp).name = 'ScrewHead'\n"
+            "print('%s for the head: %g mm wide, %g mm deep | volume delta: %+.4f cm^3' % (\n"
+            "      'counterbore' if SUNK else 'countersink', HEAD * 20, (SUNK or HEAD - HOLE) * 10,\n"
+            "      volume_of(body) - _v))\n"))
+    code = "X, Y = {!r}, {!r}\n".format(x, y) + (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
-        "body = root.bRepBodies.item({bi})\n"
+        "{body}"
         "_before = sum(volume_of(b) for b in root.bRepBodies)\n"
         + _TOP_DOWN_SKETCH +
-        "sk.sketchCurves.sketchCircles.addByCenterRadius(_at({x}, {y}), {R})\n"
+        "sk.sketchCurves.sketchCircles.addByCenterRadius(_at(X, Y), {R})\n"
         "prof = sk.profiles.item(0)\n"
         "ext = root.features.extrudeFeatures\n"
         "inp = ext.createInput(prof, adsk.fusion.FeatureOperations.CutFeatureOperation)\n"
@@ -1188,7 +1300,7 @@ def drill_hole(diameter_mm: float, x_mm: float, y_mm: float,
         "_mcp_told(_f)\n"
         "if abs(_delta) < 1e-7:\n"
         "    print('WARNING: volume delta ~ZERO - the cut had NO effect (missed the body or wrong depth/location).')\n"
-    ).format(x=x, y=y, R=R, D=D, xm=x_mm, ym=y_mm, bi=body_index, dpm=depth_mm)
+    ).format(body=_body_line("root", body_index, body_name), R=R, D=D, xm=x_mm, ym=y_mm, dpm=depth_mm) + head
     return _send(code)
 
 
@@ -1256,14 +1368,15 @@ def fillet_edges(radius_mm: float, body_index: int = 0, which: str = "all") -> s
 
 
 @mcp.tool()
-def shell_body(thickness_mm: float, body_index: int = 0, open_top: bool = True) -> str:
+def shell_body(thickness_mm: float, body_index: int = 0, open_top: bool = True,
+               body_name: str = "") -> str:
     """Hollow a body to a wall thickness. open_top=True removes the top face to
     make an open enclosure (top as the ViewCube shows it); False makes a fully closed hollow body."""
     T = thickness_mm / 10.0
     code = (_UP_AXIS +
         "design = _require_design()\n"
         "root = design.rootComponent\n"
-        "body = root.bRepBodies.item({bi})\n"
+        "{body}"
         "_before = volume_of(body)\n"
         "shells = root.features.shellFeatures\n"
         "faces = adsk.core.ObjectCollection.create()\n"
@@ -1275,7 +1388,7 @@ def shell_body(thickness_mm: float, body_index: int = 0, open_top: bool = True) 
         "inp = shells.createInput(faces)\n"
         "inp.insideThickness = adsk.core.ValueInput.createByReal({T})\n"
         "shells.add(inp)\n"
-        "_body2 = root.bRepBodies.item({bi})\n"
+        "{body2}"
         "_after = volume_of(_body2)\n"
         "_delta = _after - _before\n"
         "_sliv = 0\n"
@@ -1290,7 +1403,8 @@ def shell_body(thickness_mm: float, body_index: int = 0, open_top: bool = True) 
         "    print('WARNING: volume delta ~ZERO - shell had NO effect (thickness too large for the body?).')\n"
         "if _sliv:\n"
         "    print('WARNING: ' + str(_sliv) + ' sliver face(s) - shell may have produced bad geometry.')\n"
-    ).format(bi=body_index, ot=open_top, T=T, tmm=thickness_mm)
+    ).format(body=_body_line("root", body_index, body_name), ot=open_top, T=T, tmm=thickness_mm,
+             body2=_body_line("root", body_index, body_name, "_body2"))
     return _send(code)
 
 
@@ -1364,9 +1478,9 @@ def _tap_drill(thread_size: str):
 @mcp.tool()
 def tapped_hole(thread_size: str, x_mm: float, y_mm: float, depth_mm: float,
                 body_index: int = 0, tap_drill_only: bool = True,
-                tap_drill_mm: float = None) -> str:
+                tap_drill_mm: float = None, body_name: str = "") -> str:
     """Create a tapped hole at (x, y), cutting straight down from the TOP of
-    body `body_index` (its highest point); only that body is cut. x_mm and y_mm
+    the body (its highest point; body_name is safer than body_index); only that body is cut. x_mm and y_mm
     count right and back from the origin, as in drill_hole.
 
     thread_size: e.g. 'M3', 'M4x0.7', 'M8x1' (fine pitch), '#6-32', '10-32',
@@ -1395,7 +1509,7 @@ def tapped_hole(thread_size: str, x_mm: float, y_mm: float, depth_mm: float,
     code = (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
-        "body = root.bRepBodies.item({bi})\n"
+        "{body}"
         "_ts = {ts!r}\n"
         "_before = sum(volume_of(b) for b in root.bRepBodies)\n"
         + _TOP_DOWN_SKETCH +
@@ -1413,7 +1527,7 @@ def tapped_hole(thread_size: str, x_mm: float, y_mm: float, depth_mm: float,
         "_mcp_told(_f)\n"
         "if abs(_delta) < 1e-7:\n"
         "    print('WARNING: volume delta ~ZERO - tap-drill cut had NO effect (missed body / wrong location / depth).')\n"
-    ).format(bi=body_index, x=x, y=y, R=drill, D=D, ts=canon, dmm=drill_mm,
+    ).format(body=_body_line("root", body_index, body_name), x=x, y=y, R=drill, D=D, ts=canon, dmm=drill_mm,
              xm=x_mm, ym=y_mm, dpm=depth_mm)
     if not tap_drill_only:
         code += _modeled_thread_code(canon, kind, size, pitch)
@@ -1515,7 +1629,7 @@ _SIDES = ("top", "bottom", "front", "back", "left", "right")
 
 @mcp.tool()
 def sketch_on_face(component_name: str = "", which: str = "top",
-                   body_index: int = 0) -> str:
+                   body_index: int = 0, body_name: str = "") -> str:
     """Select an existing face (by orientation) and stash it for the next
     face-referenced operation. which: top/bottom/front/back/left/right, as the
     design's ViewCube shows them: the face whose centre lies furthest that way.
@@ -1528,14 +1642,14 @@ def sketch_on_face(component_name: str = "", which: str = "top",
         "root = design.rootComponent\n"
         "cn = {cn!r}\n"
         "host = find_component(cn)   # raises on a miss; never falls back to root\n"
-        "body = host.bRepBodies.item({bi})\n"
+        "{body}"
         "_v = _mcp_side({w!r})\n"
         "best = max(body.faces, key=lambda f: _mcp_dot(f.centroid, _v))\n"
         "import __main__ as _m\n"
         "_m._mcp_face = best\n"
         "c = best.centroid\n"
         "print('selected ' + str({w!r}) + ' face: centroid=({{:.2f}},{{:.2f}},{{:.2f}})cm area={{:.3f}}'.format(c.x,c.y,c.z,best.area))\n"
-    ).format(cn=component_name, bi=body_index, w=which)
+    ).format(cn=component_name, body=_body_line("host", body_index, body_name), w=which)
     return _send(code)
 
 
@@ -1664,7 +1778,8 @@ def get_model_state() -> str:
 
 
 @mcp.tool()
-def measure_distance(which_a: str, which_b: str, body_index: int = 0) -> str:
+def measure_distance(which_a: str, which_b: str, body_index: int = 0,
+                     body_name: str = "") -> str:
     """Measure true distance (mm) between two reference faces of a body, each
     selected by orientation: top/bottom/front/back/left/right, as the ViewCube
     shows them. Centroid to centroid. More trustworthy than the bounding box for verifying features."""
@@ -1675,7 +1790,7 @@ def measure_distance(which_a: str, which_b: str, body_index: int = 0) -> str:
         "import math\n"
         "design = _require_design()\n"
         "root = design.rootComponent\n"
-        "body = root.bRepBodies.item({bi})\n"
+        "{body}"
         "def pick(which):\n"
         "    v = _mcp_side(which)\n"
         "    return max(body.faces, key=lambda f: _mcp_dot(f.centroid, v))\n"
@@ -1683,14 +1798,14 @@ def measure_distance(which_a: str, which_b: str, body_index: int = 0) -> str:
         "ca,cb=fa.centroid,fb.centroid\n"
         "d=math.sqrt((ca.x-cb.x)**2+(ca.y-cb.y)**2+(ca.z-cb.z)**2)*10\n"
         "print('distance ' + str({a!r}) + '<->' + str({b!r}) + ' = {{:.3f}} mm'.format(d))\n"
-    ).format(bi=body_index, a=which_a, b=which_b)
+    ).format(body=_body_line("root", body_index, body_name), a=which_a, b=which_b)
     return _send(code, compact=False)
 
 
 @mcp.tool()
 def cross_section(body_index: int = 0, axis: str = "z", at_mm: float = None,
                   span_axis: str = "x", samples: int = 41,
-                  at_a_mm: float = None, at_b_mm: float = None) -> str:
+                  at_a_mm: float = None, at_b_mm: float = None, body_name: str = "") -> str:
     """Scan a line of points through a body, printing an ASCII solid/void row
     (#=solid .=void) plus the mm coordinates of every boundary. The fastest way
     to check wall thickness, trapped voids or a missed cut without a screenshot.
@@ -1709,7 +1824,7 @@ def cross_section(body_index: int = 0, axis: str = "z", at_mm: float = None,
     code = (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
-        "body = root.bRepBodies.item({bi})\n"
+        "{body}"
         "bb = body.boundingBox\n"
         "mn, mx = bb.minPoint, bb.maxPoint\n"
         "ax = {ax!r}\n"
@@ -1782,13 +1897,13 @@ def cross_section(body_index: int = 0, axis: str = "z", at_mm: float = None,
         "    except Exception:\n"
         "        pass\n"
         "print('(%d kernel queries)' % _queries[0])\n"
-    ).format(bi=body_index, ax=axis, sp=span_axis, at=at_expr, n=max(5, samples),
+    ).format(body=_body_line("root", body_index, body_name), ax=axis, sp=span_axis, at=at_expr, n=max(5, samples),
              pins=[at_a_mm, at_b_mm])
     return _send(code, compact=False)
 
 
 @mcp.tool()
-def list_faces(body_index: int = 0, max_faces: int = 40) -> str:
+def list_faces(body_index: int = 0, max_faces: int = 40, body_name: str = "") -> str:
     """List a body's faces with a stable tempId, centroid (mm), area (mm^2), and
     surface type. The tempId lets you re-select the same face on a later call
     (pass it to face-targeted raw code via body.findByTempId). Essential for
@@ -1796,7 +1911,7 @@ def list_faces(body_index: int = 0, max_faces: int = 40) -> str:
     code = (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
-        "body = root.bRepBodies.item(%d)\n"
+        "%s"
         "rows = []\n"
         "_cap = 4000   # bound kernel area/centroid queries on dense bodies\n"
         "_seen = 0\n"
@@ -1818,7 +1933,7 @@ def list_faces(body_index: int = 0, max_faces: int = 40) -> str:
         "print('faces of ' + body.name + ' (' + str(body.faces.count) + ' total'\n"
         "      + (', measured first ' + str(_cap) if _seen > _cap else '') + '):')\n"
         "print('\\n'.join(lines))\n"
-    ) % (body_index, max_faces)
+    ) % (_body_line("root", body_index, body_name), max_faces)
     return _send(code, compact=False)
 
 
@@ -1839,7 +1954,7 @@ _EDGE_MID = (
 
 
 @mcp.tool()
-def list_edges(body_index: int = 0, max_edges: int = 40) -> str:
+def list_edges(body_index: int = 0, max_edges: int = 40, body_name: str = "") -> str:
     """List a body's edges with a stable tempId, length (mm), midpoint (mm; the
     centre, for a closed edge such as a hole's rim), and the ADJACENT SURFACE-TYPE PAIR (e.g. Cylinder|Cone) - which is how you
     actually target a fillet. Sorted longest first. Degenerate edges (zero
@@ -1848,7 +1963,7 @@ def list_edges(body_index: int = 0, max_edges: int = 40) -> str:
     code = (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
-        "body = root.bRepBodies.item(%d)\n"
+        "%s"
         + _EDGE_MID +
         "rows = []\n"
         "skipped = 0\n"
@@ -1875,7 +1990,7 @@ def list_edges(body_index: int = 0, max_edges: int = 40) -> str:
         "print('edges of ' + body.name + ' (' + str(body.edges.count) + ' total, '\n"
         "      + str(skipped) + ' degenerate skipped):')\n"
         "print('\\n'.join(lines))\n"
-    ) % (body_index, max_edges)
+    ) % (_body_line("root", body_index, body_name), max_edges)
     return _send(code, compact=False)
 
 
@@ -2241,7 +2356,7 @@ def create_component(name: str) -> str:
     """Create a new empty component placed as an occurrence at the assembly
     origin. Returns its fullPathName. One component per distinct part.
     Needs an Assembly design: Fusion refuses a second component in a Part
-    design ("add this Part to an Assembly")."""
+    design ("add this Part to an Assembly"). new_document(assembly=True) starts one."""
     code = (
         "design = _require_design()\n"
         "root = design.rootComponent\n"
@@ -3093,7 +3208,7 @@ def _mesh_math():
 _DUMP_MESHES = (
     "import array as _array\n"
     "import json as _json\n"
-    "def _mcp_dump(path, bodies, extra):\n"
+    "def _mcp_dump(path, bodies, extra, tol=0.02, angle=10):\n"
     "    heads, data = [], []\n"
     "    for label, b in bodies:\n"
     "        mesh = adsk.fusion.MeshBody.cast(b)\n"
@@ -3112,14 +3227,14 @@ _DUMP_MESHES = (
     "            normals = None\n"
     "        else:\n"
     "            calc = b.meshManager.createMeshCalculator()\n"
-    "            calc.surfaceTolerance = 0.002      # cm\n"
-    "            calc.maxNormalDeviation = 10       # in DEGREES, whatever the API docs say\n"
+    "            calc.surfaceTolerance = tol / 10.0\n"
+    "            calc.maxNormalDeviation = angle    # in DEGREES, whatever the API docs say\n"
     "            m = calc.calculate()\n"
     "            if m is None:\n"
     "                raise RuntimeError('Fusion could not mesh %r' % label)\n"
     "            tri, normals = m.nodeIndices, m.normalVectorsAsDouble\n"
     "        xyz = m.nodeCoordinatesAsDouble\n"
-    "        heads.append({'name': label, 'kind': 'mesh' if mesh else 'solid', 'normals': bool(normals),\n"
+    "        heads.append({'name': label, 'body': b.name, 'kind': 'mesh' if mesh else 'solid', 'normals': bool(normals),\n"
     "                      'nodes': len(xyz) // 3, 'tris': len(tri) // 3})\n"
     "        data += [_array.array('d', xyz)] + ([_array.array('d', normals)] if normals else [])\n"
     "        data.append(_array.array('i', tri))\n"
@@ -3128,6 +3243,46 @@ _DUMP_MESHES = (
     "        for d in data:\n"
     "            d.tofile(f)\n"
 )
+
+
+# Generated-code fragment: pick = [(label, body)], the bodies NAMES lists or, without
+# names, every visible one, where they stand in the design. Labels are unique.
+_PICK_BODIES = (
+    "root = design.rootComponent\n"
+    "found = [(b.name, b) for b in list(root.bRepBodies) + list(root.meshBodies)]\n"
+    "for occ in root.allOccurrences:\n"
+    "    inside = list(occ.bRepBodies)          # where they are in the design\n"
+    "    for m in occ.component.meshBodies:\n"
+    "        inside.append(m.createForAssemblyContext(occ))\n"
+    "    found += [(occ.fullPathName.replace('+', '/') + '/' + b.name, b) for b in inside]\n"
+    "if NAMES:\n"
+    "    pick = []\n"
+    "    for n in NAMES:\n"
+    "        hit = [q for q in found if n in (q[0], q[1].name)]\n"
+    "        if len(hit) != 1:\n"
+    "            raise RuntimeError('%s body is named %r. Bodies: %s' % (\n"
+    "                'more than one' if hit else 'no', n, ', '.join(q[0] for q in (hit or found)[:60])))\n"
+    "        pick += hit\n"
+    "else:\n"
+    "    pick = [q for q in found if q[1].isVisible]\n"
+    "if not 0 < len(pick) <= 60:\n"
+    "    raise RuntimeError('%d visible bodies - name the ones to check in body_names (60 at most)' % len(pick))\n"
+    "number = {}\n"
+    "for n, _b in pick:\n"
+    "    number[n] = number.get(n, 0) + 1\n"
+    "pick = [(n if number[n] == 1 else '%s #%d' % (n, i + 1), b) for i, (n, b) in enumerate(pick)]\n"
+)
+
+
+def _bed(text: str) -> list:
+    """Width, depth and height from '220x220x250'."""
+    try:
+        bed = [_finite(float(v)) for v in text.lower().replace(" ", "").split("x")]
+        if len(bed) == 3 and min(bed) > 0:
+            return bed
+    except ValueError:
+        pass
+    raise ValueError("bed_mm must be 'width x depth x height' in mm, e.g. '220x220x250'")
 
 
 def _fetch_meshes(code: str, path: str):
@@ -3151,19 +3306,18 @@ def print_check(body_names: str = "", up: str = "", bed_mm: str = "220x220x250",
     far they reach out from what carries them), parts that start in mid-air, too
     little contact with the bed or a part that tips over, bodies that are too big for
     the bed (also turned on it), loose pieces and open meshes, and bodies that
-    overlap, touch or are closer than min_gap_mm to each other. If another side up
-    prints better, it says which. Changes nothing.
+    overlap, touch or are closer than min_gap_mm to each other, with the clearance
+    between parts that rest on each other. If another side up prints better, it says
+    which. Changes nothing.
 
     body_names: comma-separated; empty = every visible body. Each is judged on its
     own, set down on the bed as it stands in the design, which is how export_stl and
     export_3mf write it, or with `up` upwards ('z', '-z', 'x', '-x', 'y', '-y');
     gaps are measured where the bodies are now. Solids and meshes both work."""
     try:
-        bed = [_finite(float(v)) for v in bed_mm.lower().replace(" ", "").split("x")]
-        if len(bed) != 3 or min(bed) <= 0:
-            raise ValueError
-    except ValueError:
-        return "ERROR: bed_mm must be 'width x depth x height' in mm, e.g. '220x220x250'"
+        bed = _bed(bed_mm)
+    except ValueError as e:
+        return "ERROR: {}".format(e)
     if up and up not in UP_AXES:
         return "ERROR: up must be 'z', '-z', 'x', '-x', 'y' or '-y', or empty"
     if not 0 < max_overhang_deg < 90 or not 0 <= min_wall_mm <= 20 or not 0 <= min_gap_mm <= 20:
@@ -3173,30 +3327,7 @@ def print_check(body_names: str = "", up: str = "", bed_mm: str = "220x220x250",
     path = os.path.join(tempfile.gettempdir(), "fusion_mcp_{}.bin".format(uuid.uuid4().hex))
     code = "PATH = {!r}\nNAMES = {!r}\nGAP = {!r}\n".format(path, names, float(min_gap_mm)) + (
         "design = _require_design()\n"
-    ) + _DUMP_MESHES + _UP_AXIS + (
-        "root = design.rootComponent\n"
-        "found = [(b.name, b) for b in list(root.bRepBodies) + list(root.meshBodies)]\n"
-        "for occ in root.allOccurrences:\n"
-        "    inside = list(occ.bRepBodies)          # where they are in the design\n"
-        "    for m in occ.component.meshBodies:\n"
-        "        inside.append(m.createForAssemblyContext(occ))\n"
-        "    found += [(occ.fullPathName.replace('+', '/') + '/' + b.name, b) for b in inside]\n"
-        "if NAMES:\n"
-        "    pick = []\n"
-        "    for n in NAMES:\n"
-        "        hit = [q for q in found if n in (q[0], q[1].name)]\n"
-        "        if len(hit) != 1:\n"
-        "            raise RuntimeError('%s body is named %r. Bodies: %s' % (\n"
-        "                'more than one' if hit else 'no', n, ', '.join(q[0] for q in (hit or found)[:60])))\n"
-        "        pick += hit\n"
-        "else:\n"
-        "    pick = [q for q in found if q[1].isVisible]\n"
-        "if not 0 < len(pick) <= 60:\n"
-        "    raise RuntimeError('%d visible bodies - name the ones to check in body_names (60 at most)' % len(pick))\n"
-        "number = {}\n"
-        "for n, _b in pick:\n"
-        "    number[n] = number.get(n, 0) + 1\n"
-        "pick = [(n if number[n] == 1 else '%s #%d' % (n, i + 1), b) for i, (n, b) in enumerate(pick)]\n"
+    ) + _DUMP_MESHES + _UP_AXIS + _PICK_BODIES + (
         "temp, pairs = adsk.fusion.TemporaryBRepManager.get(), []\n"
         "solids = [(n, b, b.boundingBox.minPoint.asArray(), b.boundingBox.maxPoint.asArray())\n"
         "          for n, b in pick if not adsk.fusion.MeshBody.cast(b)]\n"
@@ -3230,6 +3361,63 @@ def print_check(body_names: str = "", up: str = "", bed_mm: str = "220x220x250",
         return "STATUS: OK\n" + mm.print_check(dump, bed, up or dump["up"], float(max_overhang_deg),
                                                float(min_wall_mm), float(min_gap_mm))
     except (RuntimeError, ArithmeticError, ValueError) as e:
+        return "ERROR: {}".format(e)
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
+
+@mcp.tool()
+def export_plate(filepath: str, body_names: str = "", parts_json: str = "",
+                 bed_mm: str = "220x220x250", gap_mm: float = 5.0, quality: str = "high") -> str:
+    """Write a 3MF that is ready to slice: every part turned onto the side it prints
+    best on (by print_check's rule), set down on the bed and laid out with gap_mm in
+    between, wherever the parts are in the design. What does not fit on one plate goes
+    into more files: name_1.3mf, name_2.3mf... Nothing in the design moves. Use this for
+    a box and its lid, or for many parts; export_3mf keeps the parts where they are.
+
+    body_names: comma-separated; empty = every visible body.
+    parts_json: for some parts, the side to print upwards and how many, e.g.
+      '{"Lid": {"up": "-z"}, "Key": {"copies": 8}}'.
+    quality: as in export_3mf. Says for each part which side is up; CONFIRMED for each
+    file that was written whole."""
+    bad, _settings = _mesh_settings(filepath, ".3mf", quality, None, "")
+    if bad:
+        return bad
+    try:
+        bed = _bed(bed_mm)
+        parts = _json.loads(parts_json) if parts_json.strip() else {}
+        if not isinstance(parts, dict):
+            raise ValueError("parts_json must be an object: {\"Lid\": {\"up\": \"-z\"}}")
+        for n, q in parts.items():
+            if not isinstance(q, dict) or not q or set(q) - {"up", "copies"}:
+                raise ValueError("parts_json: {!r} takes \"up\" and \"copies\"".format(n))
+            if q.get("up", "z") not in UP_AXES:
+                raise ValueError("parts_json: up of {!r} must be one of {}".format(n, ", ".join(UP_AXES)))
+            c = q.get("copies", 1)
+            if isinstance(c, bool) or not isinstance(c, int) or not 1 <= c <= 150:
+                raise ValueError("parts_json: copies of {!r} must be 1 to 150".format(n))
+    except ValueError as e:
+        return "ERROR: {}".format(e)
+    if not 0 <= gap_mm <= 100:
+        return "ERROR: gap_mm must be from 0 to 100"
+    if not os.path.isdir(os.path.dirname(filepath)):
+        return "ERROR: filepath must be absolute, in a folder that exists (got {!r})".format(filepath)
+    names = [n.strip() for n in body_names.split(",") if n.strip()]
+    path = os.path.join(tempfile.gettempdir(), "fusion_mcp_{}.bin".format(uuid.uuid4().hex))
+    code = "PATH = {!r}\nNAMES = {!r}\nTOL, ANGLE = {!r}\n".format(path, names, _REFINEMENTS[quality]) + (
+        "design = _require_design()\n"
+    ) + _DUMP_MESHES + _UP_AXIS + _PICK_BODIES + (
+        "_mcp_dump(PATH, pick, {'up': _mcp_letter(_mcp_sides()[2])}, TOL, ANGLE)\n"
+        "print('%d body/ies read' % len(pick))\n"
+    )
+    try:
+        mm = _mesh_math()
+        error, dump = _fetch_meshes(code, path)
+        if error:
+            return error
+        return "STATUS: OK\n" + mm.export_plates(dump, filepath, bed, 45.0, float(gap_mm), parts)
+    except (RuntimeError, ArithmeticError, ValueError, OSError) as e:
         return "ERROR: {}".format(e)
     finally:
         if os.path.exists(path):
@@ -3547,8 +3735,8 @@ def save_document(name: str = "", create_new: bool = False,
 
 @mcp.tool()
 def list_recent_designs(limit: int = 15, project_name: str = "") -> str:
-    """List designs in a project's root folder (name :: id): project_name, else
-    the active project, else the hub project with the most designs when the
+    """List the designs in a project's root folder, last changed first (date  name ::
+    id): project_name, else the active project, else the hub project with the most designs when the
     active-project lookup fails (the output says which). Use the id with
     open_document to resume earlier work, or with list_versions."""
     code = ("WANT_PROJECT = {!r}\nLIMIT = {!r}\n".format(project_name, limit)
@@ -3557,11 +3745,21 @@ def list_recent_designs(limit: int = 15, project_name: str = "") -> str:
         "    proj, how = _mcp_project(WANT_PROJECT)\n"
         "    print('project: ' + how)\n"
         "    items = proj.rootFolder.dataFiles\n"
-        "    lines = []\n"
-        "    for i in range(min(LIMIT, items.count)):\n"
+        "    import datetime as _dt\n"
+        "    rows = []\n"
+        "    for i in range(min(1000, items.count)):\n"
         "        f = items.item(i)\n"
-        "        lines.append(f.name + '  ::  ' + f.id)\n"
+        "        try:\n"
+        "            when = int(f.dateModified)\n"
+        "        except Exception:\n"
+        "            when = 0            # an older Fusion: as the folder lists them\n"
+        "        rows.append((-when, i, f))\n"
+        "    rows.sort(key=lambda r: r[:2])\n"
+        "    lines = [(_dt.datetime.fromtimestamp(-w).strftime('%Y-%m-%d  ') if w else '')\n"
+        "             + f.name + '  ::  ' + f.id for w, _i, f in rows[:LIMIT]]\n"
         "    print('\\n'.join(lines) if lines else 'no designs in that project root')\n"
+        "    if len(rows) > LIMIT:\n"
+        "        print('(%d more - raise limit to see them)' % (len(rows) - LIMIT))\n"
         "except Exception as _e:\n"
         "    print('ERROR: ' + str(_e))\n"
     ))
@@ -3614,7 +3812,7 @@ def open_document(design_id: str) -> str:
     """Open a design by its id token (from list_recent_designs) for editing.
     NOTE: this CHANGES the active document - subsequent clear_document /
     save_document act on THIS document. Confirm with get_state() afterward."""
-    code = (
+    code = _UP_AXIS + "_LYING = {!r}\n".format(_LYING) + (
         "try:\n"
         "    df = app.data.findFileById({did!r})\n"
         "    if df is None:\n"
@@ -3623,6 +3821,10 @@ def open_document(design_id: str) -> str:
         "        d = app.documents.open(df)\n"
         "        lin = d.dataFile.id if (d and d.dataFile) else '(?)'\n"
         "        print('opened: ' + df.name + '  lineage=' + str(lin) + '  (now the ACTIVE document)')\n"
+        "        _d = adsk.fusion.Design.cast(app.activeProduct)\n"
+        "        _n = _mcp_letter(_mcp_sides()[2]) if _d else 'z'\n"
+        "        if _n != 'z':\n"
+        "            print('NOTE: ' + _n.upper() + ' is up in this design, not Z. ' + _LYING)\n"
         "except Exception as _e:\n"
         "    print('ERROR opening: ' + str(_e))\n"
     ).format(did=design_id)
@@ -4015,7 +4217,8 @@ def sketch_axis_map(sketch_index: int = -1, component_name: str = "") -> str:
 
 
 @mcp.tool()
-def cut_prisms(prisms: str, body_index: int = 0, component_name: str = "") -> str:
+def cut_prisms(prisms: str, body_index: int = 0, component_name: str = "",
+               body_name: str = "") -> str:
     """Cut MANY rectangular prisms out of a body in ONE timeline feature using
     TemporaryBRepManager. Far more robust than repeated sketch+extrude cuts: it
     needs no construction planes and no face tempIds (both of which are fragile
@@ -4052,7 +4255,7 @@ def cut_prisms(prisms: str, body_index: int = 0, component_name: str = "") -> st
         "root = design.rootComponent\n"
         "cn = {cn!r}\n"
         "host = find_component(cn)   # raises on a miss; never falls back to root\n"
-        "body = host.bRepBodies.item({bi})\n"
+        "{body}"
         "def _vol():\n"
         "    # every body of the component: a cut can split the target in two\n"
         "    return sum(volume_of(b) for b in host.bRepBodies)\n"
@@ -4113,7 +4316,7 @@ def cut_prisms(prisms: str, body_index: int = 0, component_name: str = "") -> st
         "    if abs(_delta) < 1e-9:\n"
         "        print('WARNING: volume delta ~ZERO - cutters may not intersect '\n"
         "              'the body (check coordinates and units).')\n"
-    ).format(cn=component_name, bi=body_index, cut=cutters)
+    ).format(cn=component_name, body=_body_line("host", body_index, body_name), cut=cutters)
     return _send(code)
 
 
@@ -5591,6 +5794,27 @@ def join_smooth(target_body: str, tool_bodies: str, radius_mm: float,
         "_on = adsk.fusion.PointContainment.PointOnPointContainment\n"
         "n_before = host.bRepBodies.count\n"
         "v_parts = sum(volume_of(b) for _n, b in parts)\n"
+        "# A tube that starts too close to the far side of what it joins comes out there.\n"
+        "# Fusion joins it all the same: a lump on the back of a wall plate.\n"
+        "ends_out = []       # [tool, lowest and highest corner (cm), mm^3, a point on it]\n"
+        "try:\n"
+        "    for i, (n, c) in enumerate(was[1:], 1):\n"
+        "        rest, whole = _temp.copy(c), volume_of(c)\n"
+        "        for k, (_m, o) in enumerate(was):\n"
+        "            if k != i and all(_room[k][0][q] <= _room[i][1][q] and _room[i][0][q] <= _room[k][1][q]\n"
+        "                              for q in range(3)):\n"
+        "                _temp.booleanOperation(rest, _temp.copy(o), adsk.fusion.BooleanTypes.DifferenceBooleanType)\n"
+        "        lumps = list(rest.lumps) if rest.lumps.count > 1 else []\n"
+        "        for lump in lumps:\n"
+        "            lo, hi = lump.boundingBox.minPoint.asArray(), lump.boundingBox.maxPoint.asArray()\n"
+        "            skin = [f for f in lump.faces if c.pointContainment(f.pointOnFace) == _on]\n"
+        "            size = volume_of(lump)\n"
+        "            if skin and 1e-5 < size < 0.05 * whole:\n"
+        "                ends_out.append((n, lo, hi, size * 1000, max(skin, key=lambda f: f.area).pointOnFace))\n"
+        "except Exception:\n"
+        "    ends_out = []       # only a check: the join does not depend on it\n"
+        "def _at_an_end(spot):\n"
+        "    return any(all(l * 10 - 0.5 <= v <= h * 10 + 0.5 for l, v, h in zip(e[1], spot, e[2])) for e in ends_out)\n"
         "joined = False\n"
         "try:\n"
         "    col = adsk.core.ObjectCollection.create()\n"
@@ -5753,7 +5977,8 @@ def join_smooth(target_body: str, tool_bodies: str, radius_mm: float,
         "                '; it absorbed a face of %.3g mm^2' % max(took[2]) if took[2] else '')))\n"
         "        else:\n"
         "            failed.append((lab, spot))\n"
-        "            if ',' not in lab:      # several pairs are tried one by one next\n"
+        "            # several pairs are tried one by one next; an end that sticks out is told below\n"
+        "            if ',' not in lab and not _at_an_end(spot):\n"
         "                print('*** %s: NOT ROUNDED near (%.1f, %.1f, %.1f), nothing down to %.4g mm '\n"
         "                      'fits. Last reason: %s ***' % ((lab,) + spot + (RADII[-1], err)))\n"
         "                if gap is not None and gap < 50:\n"
@@ -5766,6 +5991,14 @@ def join_smooth(target_body: str, tool_bodies: str, radius_mm: float,
         "                          'tapered_tube(seam_dir=...).' % (edges, short))\n"
         "        todo = _todo()\n"
         "    b = _named(TARGET)\n"
+        "    for n, lo, hi, size, p in ends_out:\n"
+        "        if b.pointContainment(p) == adsk.fusion.PointContainment.PointOutsidePointContainment:\n"
+        "            continue        # the rounding took it in\n"
+        "        print('*** %r comes out on the far side of what it joins, near (%.1f, %.1f, %.1f): a lump of '\n"
+        "              '%.2g mm^3, %.1f x %.1f x %.1f mm. If that side has to be flat, cut it off there, or undo '\n"
+        "              'the join and start %r further from it. ***' % ((n,) + tuple(\n"
+        "              (l + h) * 5 for l, h in zip(lo, hi)) + (size,) + tuple(\n"
+        "              (h - l) * 10 for l, h in zip(lo, hi)) + (n,)))\n"
         "    if RADII and not n_joints:\n"
         "        print('*** WARNING: no edge between the bodies was found to round ***')\n"
         "    elif RADII:\n"
@@ -5904,9 +6137,9 @@ def _outline(spec, scale: float = 1.0) -> dict:
 
 @mcp.tool()
 def extrude_profile(outline_json: str, distance: float | str, name: str = "Part",
-                    operation: str = "new", plane: str = "ground", offset: float = 0.0,
+                    operation: str = "new", plane: str = "ground", offset: float | str = 0.0,
                     holes_json: str = "", target_body: str = "", symmetric: bool = False,
-                    units: str = "mm", component_name: str = "") -> str:
+                    units: str = "mm", component_name: str = "", repeat_json: str = "") -> str:
     """Draw an outline from lines, arcs and curves and extrude it: the start of
     most parts. The result is measured, and nothing is kept if it is not right.
 
@@ -5924,10 +6157,13 @@ def extrude_profile(outline_json: str, distance: float | str, name: str = "Part"
     or one whole shape: {"circle": [a,b,r]}, {"rect": [a0,b0,a1,b1], "corner": r},
     {"slot": [a0,b0,a1,b1], "width": w}, {"smooth": [[a,b],...]} (a closed curve).
     holes_json: a list of outlines to leave open.
+    repeat_json: more copies of all that, each moved by [a,b], in the same feature:
+      posts, vents, a pattern of holes. '[[76,0],[0,46],[76,46]]' makes four.
 
     distance: a number, an expression such as "hook_width" or "wall * 2" (stays
       linked to the parameter), or "all" to cut right through. It runs up (on a
-      model plane: along the third axis), + or -, starting at `offset`; symmetric=True: half to each side.
+      model plane: along the third axis), + or -, starting at `offset` (a number or an
+      expression); symmetric=True: half to each side.
     operation: 'new' body called `name`; or 'join', 'cut', 'intersect' with
       target_body, which leaves every other body alone.
     units: 'mm' or 'in', for all the numbers here."""
@@ -5955,51 +6191,70 @@ def extrude_profile(outline_json: str, distance: float | str, name: str = "Part"
                 loops.append(_outline(spec, scale))
             except (ValueError, TypeError) as e:
                 raise ValueError("{}: {}".format(what, e))
-        offset = _finite(offset) * scale
-        dist = distance.strip() if isinstance(distance, str) else distance
-        try:
-            dist = float(dist)
-        except ValueError:
-            pass
-        if not isinstance(dist, str):
-            dist = _finite(dist) * scale
-            if abs(dist) < 0.001:
-                raise ValueError("distance must not be 0")
-        elif not dist:
-            raise ValueError("distance is empty")
+        def length(v, what):
+            # a number in mm, or an expression for Fusion
+            try:
+                return _finite(float(v)) * scale
+            except ValueError:
+                if not isinstance(v, str):
+                    raise
+                if not v.strip():
+                    raise ValueError(what + " is empty")
+                return v.strip()
+        offset, dist = length(offset, "offset"), length(distance, "distance")
+        if not isinstance(dist, str) and abs(dist) < 0.001:
+            raise ValueError("distance must not be 0")
+        shifts = [(0.0, 0.0)]
+        if repeat_json.strip():
+            more = _json.loads(repeat_json)
+            if not isinstance(more, list) or not 0 < len(more) <= 500:
+                raise ValueError("repeat_json must be a list of up to 500 moves, [[a, b], ...]")
+            shifts += [tuple(c * scale for c in _vec(q, 2, "a move in repeat_json")) for q in more]
+            if len(set(shifts)) != len(shifts):
+                raise ValueError("repeat_json: two copies would lie on each other ([0, 0] is the outline "
+                                 "itself)")
         if dist == "all" and operation != "cut":
             raise ValueError("distance 'all' is for cuts")
     except (ValueError, TypeError) as e:
         return "ERROR: {}".format(e)
 
-    def world(q):
-        w = [0.0, 0.0, 0.0]
-        w[ia], w[ib] = q
-        return tuple(w)
-    for lp in loops:
+    def placed(lp, da, db):
+        def world(q):
+            w = [0.0, 0.0, 0.0]
+            w[ia], w[ib] = q[0] + da, q[1] + db
+            return tuple(w)
         if "circle" in lp:
-            lp["circle"] = (world(lp["circle"][0]), lp["circle"][1])
-        elif "closed" in lp:
-            lp["closed"] = [world(q) for q in lp["closed"]]
-        else:
-            lp["v"] = [world(q) for q in lp["v"]]
-            lp["s"] = [("arc", world(s[1])) if s[0] == "arc" else
-                       ("curve", [world(q) for q in s[1]], s[2], s[3]) if s[0] == "curve" else s
-                       for s in lp["s"]]
+            return {"circle": (world(lp["circle"][0]), lp["circle"][1])}
+        if "closed" in lp:
+            return {"closed": [world(q) for q in lp["closed"]]}
+        return {"v": [world(q) for q in lp["v"]],
+                "s": [("arc", world(s[1])) if s[0] == "arc" else
+                      ("curve", [world(q) for q in s[1]], s[2], s[3]) if s[0] == "curve" else s
+                      for s in lp["s"]]}
+    loops = [placed(lp, da, db) for da, db in shifts for lp in loops]
+    name = name.strip() or "Part"
+    if operation != "new" and name == "Part":
+        name = "{}_{}".format(operation.capitalize(), target_body.strip())
     code = (
         "CN = {!r}\nLOOPS = {!r}\nDIST = {!r}\nNAME = {!r}\nOP = {!r}\nTARGET = {!r}\n"
-        "OFFSET = {!r}\nUP = {!r}\nSYMMETRIC = {!r}\nPLAN = {!r}\n"
-    ).format(component_name, loops, dist, name.strip() or "Part", operation, target_body.strip(),
-             offset, up, bool(symmetric), plane.lower() == "ground"
+        "OFFSET = {!r}\nUP = {!r}\nSYMMETRIC = {!r}\nPLAN = {!r}\nCOPIES = {!r}\n"
+    ).format(component_name, loops, dist, name, operation, target_body.strip(),
+             offset, up, bool(symmetric), plane.lower() == "ground", len(shifts)
              ) + _ORGANIC_HEAD + _NAMED_BODY + _UP_AXIS + (
         "_f = _mcp_plan() if PLAN else tuple(tuple(int(i == k) for i in range(3)) for k in range(3))\n"
         "_along = _f[2] if PLAN else _f[UP]\n"
         "SIGN = sum(_along)          # -1 only where up is a minus axis\n"
         "target = _named(TARGET) if TARGET else None\n"
-        "if isinstance(DIST, str) and DIST != 'all' and not design.unitsManager.isValidExpression(DIST, 'mm'):\n"
-        "    raise RuntimeError('distance %r is neither a number nor an expression Fusion knows. '\n"
-        "                       'Parameters: %s' % (DIST, ', '.join(\n"
-        "                       p.name for p in design.userParameters) or 'none'))\n"
+        "for _what, _v in (('distance', DIST), ('offset', OFFSET)):\n"
+        "    if isinstance(_v, str) and (_what, _v) != ('distance', 'all') and (\n"
+        "            not design.unitsManager.isValidExpression(_v, 'mm')):\n"
+        "        raise RuntimeError('%s %r is neither a number nor an expression Fusion knows. '\n"
+        "                           'Parameters: %s' % (_what, _v, ', '.join(\n"
+        "                           p.name for p in design.userParameters) or 'none'))\n"
+        "def _run(v, way):\n"
+        "    # a length along the model axis, still linked when it is an expression\n"
+        "    return (adsk.core.ValueInput.createByString(v if way > 0 else '-(%s)' % v)\n"
+        "            if isinstance(v, str) else _real(v * way / 10.0))\n"
         "def _draw(sk):\n"
         "    def flat(p):\n"
         "        q = sk.modelToSketchSpace(_pt(*[v / 10.0 for v in _mcp_xyz(_f, p)]))\n"
@@ -6046,13 +6301,14 @@ def extrude_profile(outline_json: str, distance: float | str, name: str = "Part"
         "        p.isFixed = True\n"
         "    for c, d in smooth:\n"
         "        sk.geometricConstraints.addTangent(c, d)\n"
-        "    n = len(LOOPS)\n"
-        "    full = [p for p in sk.profiles if p.profileLoops.count == n]\n"
-        "    if sk.profiles.count != n or len(full) != 1:\n"
+        "    n, each = len(LOOPS), len(LOOPS) // COPIES\n"
+        "    full = [p for p in sk.profiles if p.profileLoops.count == each]\n"
+        "    if sk.profiles.count != n or len(full) != COPIES:\n"
         "        raise RuntimeError('the outline encloses %d areas instead of %d - does it cross '\n"
-        "                           'itself%s?' % (sk.profiles.count, n, ', or does a hole reach over '\n"
-        "                           'its edge or another hole' if n > 1 else ''))\n"
-        "    return full[0]\n"
+        "                           'itself%s%s?' % (sk.profiles.count, n, ', or does a hole reach over '\n"
+        "                           'its edge or another hole' if each > 1 else '',\n"
+        "                           ', or do two copies overlap' if COPIES > 1 else ''))\n"
+        "    return full\n"
         "ext = None\n"
         "try:\n"
         "    n0 = host.bRepBodies.count\n"
@@ -6061,21 +6317,25 @@ def extrude_profile(outline_json: str, distance: float | str, name: str = "Part"
         "    sk = host.sketches.add(_mcp_plane(host, _along))\n"
         "    sk.name = 'Outline_' + NAME\n"
         "    prof = _draw(sk)\n"
-        "    area = prof.areaProperties().area\n"
+        "    area = sum(p.areaProperties().area for p in prof)\n"
+        "    if COPIES > 1:\n"
+        "        every = adsk.core.ObjectCollection.create()\n"
+        "        for p in prof:\n"
+        "            every.add(p)\n"
+        "    else:\n"
+        "        every = prof[0]\n"
         "    ops = adsk.fusion.FeatureOperations\n"
-        "    ein = host.features.extrudeFeatures.createInput(prof, {\n"
+        "    ein = host.features.extrudeFeatures.createInput(every, {\n"
         "        'new': ops.NewBodyFeatureOperation, 'join': ops.JoinFeatureOperation,\n"
         "        'cut': ops.CutFeatureOperation, 'intersect': ops.IntersectFeatureOperation}[OP])\n"
         "    if OFFSET:\n"
-        "        ein.startExtent = adsk.fusion.OffsetStartDefinition.create(_real(OFFSET * SIGN / 10.0))\n"
+        "        ein.startExtent = adsk.fusion.OffsetStartDefinition.create(_run(OFFSET, SIGN))\n"
         "    if DIST == 'all':\n"
         "        # setAllExtent(Symmetric) cuts one side of the plane only, and is healthy\n"
-        "        every = adsk.fusion.ThroughAllExtentDefinition.create\n"
-        "        ein.setTwoSidesExtent(every(), every())\n"
+        "        through = adsk.fusion.ThroughAllExtentDefinition.create\n"
+        "        ein.setTwoSidesExtent(through(), through())\n"
         "    else:\n"
-        "        way = 1 if SYMMETRIC else SIGN\n"
-        "        far = (adsk.core.ValueInput.createByString(DIST if way > 0 else '-(%s)' % DIST)\n"
-        "               if isinstance(DIST, str) else _real(DIST * way / 10.0))\n"
+        "        far = _run(DIST, 1 if SYMMETRIC else SIGN)\n"
         "        if SYMMETRIC:\n"
         "            ein.setSymmetricExtent(far, True)\n"
         "        else:\n"
@@ -6086,15 +6346,19 @@ def extrude_profile(outline_json: str, distance: float | str, name: str = "Part"
         "    ext.name = NAME\n"
         "    more = host.bRepBodies.count - n0\n"
         "    if OP == 'new':\n"
-        "        if ext.healthState != 0 or more != 1:\n"
-        "            raise RuntimeError(_why(ext.errorOrWarningMessage) or 'no single body came out')\n"
-        "        body = ext.bodies.item(0)\n"
-        "        body.name = NAME\n"
+        "        if ext.healthState != 0 or more != COPIES:\n"
+        "            raise RuntimeError(_why(ext.errorOrWarningMessage) or (\n"
+        "                'no single body came out' if COPIES == 1 else '%d bodies came out' % more))\n"
+        "        mine = [ext.bodies.item(i) for i in range(COPIES)]\n"
+        "        body = mine[0]\n"
+        "        for i, b in enumerate(mine):\n"
+        "            b.name = NAME if not i else '%s %d' % (NAME, i + 1)\n"
+        "        made = sum(volume_of(b) for b in mine)\n"
         "        tall = (abs(DIST) / 10.0 if not isinstance(DIST, str) else\n"
         "                abs(design.unitsManager.evaluateExpression(DIST, 'mm')))\n"
-        "        if abs(volume_of(body) - area * tall) > 1e-3 * area * tall:\n"
+        "        if abs(made - area * tall) > 1e-3 * area * tall:\n"
         "            raise RuntimeError('the body has %.1f mm^3 where the outline gives %.1f'\n"
-        "                               % (volume_of(body) * 1000, area * tall * 1000))\n"
+        "                               % (made * 1000, area * tall * 1000))\n"
         "    else:\n"
         "        body = _named(TARGET)\n"
         "        # a cut can leave several pieces; what is gone is what none of them has\n"
@@ -6115,10 +6379,13 @@ def extrude_profile(outline_json: str, distance: float | str, name: str = "Part"
         "    sk.isVisible = False\n"
         "    lo, hi = [q.asArray() for q in (body.boundingBox.minPoint, body.boundingBox.maxPoint)]\n"
         "    if OP == 'new':\n"
-        "        print('new body %r: %.1f mm^3' % (body.name, volume_of(body) * 1000))\n"
+        "        print('new body %r: %.1f mm^3' % (body.name, volume_of(body) * 1000) if COPIES == 1 else\n"
+        "              '%d new bodies, %s: %.1f mm^3 each' % (COPIES, ', '.join(\n"
+        "              repr(b.name) for b in mine), made * 1000 / COPIES))\n"
         "    else:\n"
-        "        print('%s %r: %r changed by %+.1f mm^3, now %.1f mm^3'\n"
-        "              % (OP, NAME, body.name, change * 1000, volume_of(body) * 1000))\n"
+        "        print('%s %r%s: %r changed by %+.1f mm^3, now %.1f mm^3' % (\n"
+        "              OP, NAME, ' x %d' % COPIES if COPIES > 1 else '', body.name, change * 1000,\n"
+        "              volume_of(body) * 1000))\n"
         "        if OP == 'join' and abs(change) < 1e-9:\n"
         "            print('*** WARNING: %r lies completely inside %r - joining it changed nothing ***'\n"
         "                  % (NAME, TARGET))\n"
@@ -6256,7 +6523,11 @@ def run_batch(operations_json: str, stop_on_error: bool = True) -> str:
         "else:\n"
         "    print('=== batch complete: all %d op(s) ok ===' % len(_MCP_OPS))\n"
     )
-    return _send(code)
+    out = _send(code)
+    # what went wrong stands above; the traceback is that of the line that stops the batch
+    at = out.rfind("TRACEBACK:\nTraceback")
+    last = out.rfind("\nRuntimeError: batch STOPPED")
+    return out[:at] + out[last + len("\nRuntimeError: "):] if 0 <= at < last else out
 
 
 @mcp.tool()
@@ -6304,15 +6575,20 @@ or sketch_axis_map() - local axes rarely match world.""",
    [a,b,radius], arcs, smooth curves, or one circle / rect / slot. It lies on the
    ground, seen from above, and grows up; plane='xz' takes model [x,z]. Either way
    there is no sketch mapping to get wrong.
-   distance may be an expression ("wall * 2") or "all" for a cut right through.
+   distance may be an expression ("wall * 2") or "all" for a cut right through. Give
+   offset as an expression too ("box_h"), or a lid stays where it was when the box
+   grows. repeat_json copies an outline in the same feature: posts, vents, holes.
+   drill_hole(..., body_name="Lid", head_diameter_mm=6.4) leaves room for a screw head.
 2. fillet_edges_smart(3, body_name="Hook", pick_json='{"corner": "outside",
    "touching": "Board", "expect": 2}'). Always say how many edges you expect: another
    number is an error with a list of the edges, and nothing is filleted.
    select_edges takes the same criteria and only looks.
 3. print_check() before exporting: walls, slots, overhangs, bed size, gaps between
    parts, and which side up prints best. It changes nothing.
-4. export_3mf, or export_stl(tolerance_mm=0.02). The part stands in the file as on
-   screen; up='-z' and so on turns another side up, as print_check advised.""",
+4. export_plate for parts that are printed together, such as a box and its lid: each on
+   its best side, laid out on the bed, several copies if asked. Or export_3mf /
+   export_stl(tolerance_mm=0.02): the part stands in the file as on screen; up='-z' and
+   so on turns another side up, as print_check advised.""",
 "organic": """Organic shapes, from tools that check themselves:
 0. tapered_tube takes model x, y, z and loft_sections [right, back, up]: in a new
    design that is Y-up, call set_up_axis("z") first so that they agree.
@@ -6405,13 +6681,19 @@ Overlapping struts look best evenly tapered; bulges along them read as lumps."""
   isGrounded False and still be fixed.
 - ConstructionPoints from a raw Point3D raise 'Environment is not supported' in
   parametric designs - use a sketch point (or a vertex).
-- A Part design holds ONE component; components and joints need an Assembly.
+- A Part design holds ONE component; components and joints need an Assembly:
+  new_document(assembly=True).
+- An extrude with taper: with setOneSideExtent, '-45 deg' narrows a cut going down.
+- A feature that stops working after a parameter change is only a warning in the
+  timeline (healthState 1): its cut is simply gone. set_parameter reports it.
 - A design's up axis is only in the ViewCube: read viewport.frontUpDirection (and
   frontEyeDirection, which points to the BACK). Neither can be set; aim an
   orthographic camera and call viewport.setCurrentAsFront(). STEP, and Fusion's own
   STL and 3MF, are written in model axes, so a Y-up part lies down in a slicer.""",
 "workflow": """Efficient session shape:
 1. document_report() once - confirm which document you are in and which way is up.
+   Something new: new_document() opens an empty design with Z up; assembly=True if it
+   needs several components. The user's open documents are not touched.
 2. Batch known sequences with run_batch (N round trips -> 1).
 3. view_model at the default 800x600 (~640 tokens); raise only for fine detail.
 4. Verify with cross_section / measure_distance rather than extra screenshots.

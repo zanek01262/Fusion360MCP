@@ -4,6 +4,7 @@ Every number is compared with what a formula gives. The tool itself (what it rea
 from Fusion) is tested with the melting in test_melt_join.py."""
 import json
 import math
+import re
 
 import numpy as np
 import pytest
@@ -233,3 +234,114 @@ def test_solids_use_the_gap_fusion_measured():
     assert text.startswith("1 thing(s) to look at")
     text = report(box((0, 0, 0), (10, 10, 10)), pairs=[dict(pair, gap=0.0, overlap=12.5)])
     assert "overlap by 12.5 mm3" in text
+
+
+# ---------------------------------------------------------------- advice for real parts
+def test_advice_when_no_side_fits():
+    """a shelf too big for the bed was only told that it does not fit"""
+    big = [(x * 7, z * 7) for x, z in TABLE]
+    text = report(prism(big, 300))
+    assert "better with -z up" in text and "no side up fits that bed: split it, or make it smaller" in text
+    text = report(prism(big, 300), up="-z")
+    assert "better with" not in text and "no side up fits that bed" in text
+    assert "no side up" not in report(box((0, 0, 0), (40, 40, 260)))         # lying down it does
+
+
+def gate(wide, high=20.0):
+    """two posts and a beam over them"""
+    return prism([(0, 0), (8, 0), (8, high), (8 + wide, high), (8 + wide, 0), (16 + wide, 0),
+                  (16 + wide, high + 5), (0, high + 5)], 30)
+
+
+@pytest.mark.parametrize("wide, says", [(4, "1 small overhang(s)"), (9, "1 bridge(s) carried on both sides, the widest 9.0 mm"),
+                                        (12, "WARNING: overhang of 360 mm2")])
+def test_short_bridges_print(wide, says):
+    """an 8 mm cable hole counted as an overhang that needs support"""
+    text = report(gate(wide))
+    assert says in text and ("nothing found" in text) == (wide < 10)
+
+
+def test_what_is_carried_on_one_side_is_no_bridge():
+    # 4 mm out from a post, with nothing on the other side
+    text = report(prism([(0, 0), (20, 0), (20, 20), (24, 20), (24, 25), (0, 25)], 30))
+    assert "WARNING: overhang of 120 mm2" in text and "bridge" not in text
+    # a thread can be pulled to the other side only if that is as high
+    p, a, b = np.array([(5.0, 0.0)]), np.array([(0.0, -5), (9, -5)]), np.array([(0.0, 5), (9, 5)])
+    for z, wide in (((10.0, 10.0), 9), ((10.0, 10.9), 9), ((10.0, 13.0), math.inf)):
+        assert fm._across(p, a, b, np.array(z), np.array(z))[0] == pytest.approx(wide)
+    assert fm._across(p, a[:1], b[:1], np.zeros(1), np.zeros(1))[0] == math.inf
+    # askew the way is longer: tried every 15 degrees
+    c, s = math.cos(math.radians(20)), math.sin(math.radians(20))
+    turn = np.array([(c, s), (-s, c)])
+    assert 9 <= fm._across(p @ turn, a @ turn, b @ turn, np.zeros(2), np.zeros(2))[0] < 9.1
+
+
+def test_a_cable_hole_is_a_bridge():
+    """a hole 8 mm wide through a wall: its ceiling leans out over 5.7 mm"""
+    ring = [(4 * math.sin(a), 10 - 4 * math.cos(a)) for a in np.linspace(0.05, 2 * math.pi - 0.05, 90)]
+    wall = [(-15, 0), (-ring[0][0], 0)] + [(-x, z) for x, z in ring] + [(ring[0][0], 0), (15, 0), (15, 25), (-15, 25)]
+    text = report(prism(wall, 3), wall=0, gap=0)
+    found = re.search(r"1 bridge\(s\) carried on both sides, the widest ([0-9.]+) mm", text)
+    assert found and 5.0 < float(found.group(1)) < 5.9 and "WARNING: overhang" not in text
+
+
+def test_a_face_held_off_the_bed():
+    """a stem came 0.29 mm out of the back of a plate: "stands on 3 mm2" was all it said"""
+    bumpy = prism([(0, 0.3), (28, 0.3), (28, 0), (31, 0), (31, 0.3), (60, 0.3), (60, 8), (0, 8)], 5)
+    text = report(bumpy)
+    assert "does not lie flat: a flat face of 285 mm2 is 0.30 mm above the bed, because something sticks " \
+           "out below it at (" in text
+    # any side without the bump is better, and the lowest of them is named
+    assert "better with" in text and "better with z up" not in text and "once what sticks out" not in text
+    text = report(bumpy, up="-z")
+    assert "does not lie flat" not in text and "better" not in text
+    # a face that is small beside what it stands on is not what it should stand on
+    foot = prism([(0, 0.3), (5, 0.3), (5, 0), (8, 0), (8, 0.3), (13, 0.3), (13, 8), (0, 8)], 5)
+    assert "does not lie flat" not in report(foot)
+    # a slant of 0.1 degrees is nothing that sticks out
+    assert "sticks out" not in report(prism([(0, 0), (30, 0.06), (30, 20), (0, 20)], 5))
+    # feet are no bump, and a sphere has no flat face to speak of
+    feet = [box((x, y, 0), (x + 4, y + 4, 2)) for x in (0, 56) for y in (0, 56)]
+    assert "does not lie flat" not in report(together(box((0, 0, 2), (60, 60, 8)), *feet))
+    assert "does not lie flat" not in report(ball((0, 0, 10), 10))
+
+
+# ---------------------------------------------------------------- parts that belong together
+def lid(low=0.0, room=0.2):
+    """a plate 40 x 40 with a block below it that goes into a box 2 mm thick"""
+    return together(box((0, 0, 20 + low), (40, 40, 23 + low)),
+                    box((2 + room, 2 + room, 16 + low), (38 - room, 38 - room, 20 + low)))
+
+
+def cup():
+    return prism_box(40, 40, 20, 2)
+
+
+def prism_box(w, d, h, wall):
+    """an open box, as four walls and a floor in one closed mesh each, overlapping nowhere"""
+    return together(box((0, 0, 0), (w, d, wall)), box((0, 0, wall), (wall, d, h)), box((w - wall, 0, wall), (w, d, h)),
+                    box((wall, 0, wall), (w - wall, wall, h)), box((wall, d - wall, wall), (w - wall, d, h)))
+
+
+PAIR = {"a": "P0", "b": "P1", "gap": 0.0, "at": [20, 1, 20], "overlap": 0.0}
+
+
+@pytest.mark.parametrize("room, warns", [(0.2, False), (0.19, False), (0.1, True)])
+def test_a_lid_that_rests_on_its_box(room, warns):
+    """ "touch: printed apart they do not fit" was said of every lid"""
+    text = report(cup(), lid(room=room), pairs=[PAIR], wall=0)
+    assert "WARNING: 'P1' rests on 'P0' at (" in text and "print them apart or they fuse" in text
+    assert "not at all" not in text
+    line = [s for s in text.splitlines() if "beside that they are %.2f mm apart" % room in s]
+    assert line and line[0].startswith("WARNING") == warns
+    # named the other way round it is still the lid that rests on the box
+    text = report(lid(room=room), cup(), pairs=[PAIR], wall=0)
+    assert "WARNING: 'P0' rests on 'P1' at (" in text
+
+
+def test_a_plug_that_touches_all_around_is_tight():
+    text = report(cup(), box((2, 2, 2), (38, 38, 30)), pairs=[PAIR], wall=0)
+    assert "'P0' and 'P1' touch at" in text and "fit tightly or not at all" in text
+    assert "rests on" in report(box((0, 0, 0), (40, 40, 10)), box((5, 5, 10), (20, 20, 20)), pairs=[PAIR], wall=0)
+    text = report(box((0, 0, 0), (10, 40, 40)), box((10, 5, 0), (20, 20, 20)), pairs=[PAIR], wall=0)
+    assert "'P0' and 'P1' touch at" in text and "fine once assembled" in text and "rests" not in text

@@ -150,3 +150,24 @@ def test_no_tool_overwrites_the_batch_runners_own_variables(srv, fused):
     assert len(done) == len(srv.BATCHABLE)
     for _i, tool, code in done:
         assert _bound(code) & runner == set(), tool
+
+
+def test_a_stopped_batch_says_what_went_wrong_once(srv, monkeypatch):
+    """nine lines of traceback stood under every batch that had stopped"""
+    trace = 'Traceback (most recent call last):\n  File "MCPListener.py", line 761\n  File "<mcp>", line 99\n'
+    stop = "batch STOPPED at op 1 (x): its output reports '***'. Ops after it were NOT run."
+
+    def answer(text):
+        class Failed(FakeResponse):
+            def json(self):
+                return dict(FakeResponse.json(self), status="error", stdout="--- [1] x ---\n*** NO ***\n",
+                            traceback=trace + text)
+        monkeypatch.setattr(srv.requests, "post", lambda *a, **kw: Failed())
+        return srv.run_batch(ops("print(1)", "print(2)"))
+    text = answer("RuntimeError: " + stop + "\n")
+    assert "*** NO ***" in text and text.rstrip().endswith(stop)
+    assert "Traceback" not in text and "TRACEBACK" not in text and "RuntimeError" not in text
+    # an error in the program itself keeps the way to it
+    text = answer("ValueError: boom\n")
+    assert "Traceback" in text and "line 99" in text and "ValueError: boom" in text
+    assert text.count("*** NO ***") == 1

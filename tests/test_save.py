@@ -222,3 +222,18 @@ def test_list_recent_designs_falls_back_too(srv, captured):
     out = run(captured[0], clock, data, None)
     assert "using hub project '_Project'" in out
     assert "French Cleat Organic Hook  ::  urn:French Cleat Organic Hook" in out
+
+
+def test_the_last_changed_design_comes_first(srv, captured):
+    """ "recent" designs came in the order of the alphabet, and cut off after the limit"""
+    import time
+    clock, projs, data = cloud(projects={"P": ["Apple", "Box", "Cup", "Dish"]})
+    day = int(time.mktime((2026, 11, 8, 12, 0, 0, 0, 0, -1)))
+    files = projs[0].rootFolder.dataFiles
+    for i, when in enumerate((day - 5 * 86400, day, day - 86400, day - 9 * 86400)):
+        files.item(i).dateModified = when
+    captured.clear()
+    srv.list_recent_designs(limit=3)
+    lines = run(captured[0], clock, data, None).splitlines()
+    assert lines[-4:] == ["2026-11-08  Box  ::  urn:Box", "2026-11-07  Cup  ::  urn:Cup",
+                          "2026-11-03  Apple  ::  urn:Apple", "(1 more - raise limit to see them)"]

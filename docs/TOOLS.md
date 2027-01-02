@@ -7,6 +7,10 @@ correctly and cannot alter the code that runs inside Fusion.
 **Unit rule:** every argument is in **millimeters**. Internally tools convert
 to Fusion's centimeters. When you (or Claude) write raw code, the API is in cm.
 
+**Which body:** tools that work on one body take `body_name` or `body_index`. Use the
+name: the numbers change as bodies come and go. A name that fits no body, or two, is an
+error that lists them.
+
 **Face selection rule:** `top/bottom` = max/min Z, `front/back` = min/max Y,
 `right/left` = max/min X. Chosen by extreme face-centroid position. Reliable on
 box-like parts; verify with `view_model` on complex geometry.
@@ -121,7 +125,9 @@ Delete all bodies, sketches, and timeline features. Returns design to empty.
 
 ### `set_parameter(name, value_mm)`
 Create or update a user parameter (mm). Build parametric-first for anything
-that might change later.
+that might change later. If a feature stops working with the new value, such as a cut
+that no longer reaches its body, a warning names it: Fusion itself only marks it in the
+timeline.
 
 ### `list_parameters()`
 List user parameters and their expressions.
@@ -145,6 +151,11 @@ rules since 1.13.0:
 [right, back, up] is x, y, z in a Z-up design, so nothing changes there. In a Y-up
 design it is x, −z, y, and the tools say so. `document_report` and `get_model_state`
 show which axis is up.
+
+### `new_document(up="z", assembly=False)`
+Starts a new, empty design with Z up, whatever Fusion's own setting is, and makes it the
+active one. Documents that are open stay open and untouched. `assembly=True` makes one
+that can hold several components. Nothing is saved until `save_document`.
 
 ### `set_up_axis(up="z")`
 Makes z, y or x the up direction of the active design: turns the ViewCube, the named
@@ -170,25 +181,29 @@ origin is its front left corner. Returns the new body's name and where it is.
 ### `create_cylinder(diameter_mm, height_mm, origin_x_mm=0, origin_y_mm=0)`
 A cylinder standing on the ground and growing up; the origin is its centre.
 
-### `drill_hole(diameter_mm, x_mm, y_mm, depth_mm, body_index=0)`
+### `drill_hole(diameter_mm, x_mm, y_mm, depth_mm, body_index=0, body_name="", head_diameter_mm=0, head_depth_mm=0)`
 Cut a hole straight down at (x, y), `depth_mm` deep measured from the **top of
-body `body_index`** (its highest point). Cuts **only** that body; other bodies
-the hole passes through are untouched. The drilling plane is a hidden
-construction plane named `mcp_hole_plane_z<height>mm` (`_y...` in a Y-up design),
-shared by every hole at that height. (Before 1.9.1 these tools sketched at z = 0 and cut toward −Z,
+the body** (its highest point). Cuts **only** that body; other bodies
+the hole passes through are untouched. `head_diameter_mm` makes room for a screw head:
+a 90° countersink, or with `head_depth_mm` a flat counterbore that deep.
+
+The drilling plane is a hidden construction plane named
+`mcp_hole_plane_<body>_z<height>mm` (`_y...` in a Y-up design), shared by every hole in
+that body at that height. It lies on the body's flat top, so the holes go along when a
+parameter makes the body taller. On a rounded top it stays at its height. (Before 1.9.1 these tools sketched at z = 0 and cut toward −Z,
 missing any body built upward from XY — including every `create_box` body.)
 
 ### `fillet_edges(radius_mm, body_index=0, which="all")`
 Round edges. `which`: `all` / `vertical` (vertical-running edges) / `top`
 (edges lying on the top face plane). Warns if nothing matched.
 
-### `shell_body(thickness_mm, body_index=0, open_top=True)`
+### `shell_body(thickness_mm, body_index=0, open_top=True, body_name="")`
 Hollow to a wall thickness. `open_top=True` removes the top face (open box);
 `False` makes a closed hollow body.
 
-### `tapped_hole(thread_size, x_mm, y_mm, depth_mm, body_index=0, tap_drill_only=True, tap_drill_mm=None)`
-Tapped hole at (x, y), cut straight down from the **top of body
-`body_index`**, into that body only — same plane handling as `drill_hole`.
+### `tapped_hole(thread_size, x_mm, y_mm, depth_mm, body_index=0, tap_drill_only=True, tap_drill_mm=None, body_name="")`
+Tapped hole at (x, y), cut straight down from the **top of the
+body**, into that body only — same plane handling as `drill_hole`.
 `thread_size` is case-insensitive: `M3`, `m4`, `M4x0.7`, `M8x1`, `#6-32`,
 `10-32`, `1/4-20`, `1/4-20 UNC`.
 - **Metric:** drill = major − pitch, so any pitch works (`M8x1` → 7.0 mm). The
@@ -208,7 +223,7 @@ Tapped hole at (x, y), cut straight down from the **top of body
 
 ## Outlines
 
-### `extrude_profile(outline_json, distance, name="Part", operation="new", plane="ground", offset=0, holes_json="", target_body="", symmetric=False, units="mm", component_name="")`
+### `extrude_profile(outline_json, distance, name="Part", operation="new", plane="ground", offset=0, holes_json="", target_body="", symmetric=False, units="mm", component_name="", repeat_json="")`
 Draws an outline from lines, arcs and curves and extrudes it. On the `ground` (the
 default) it lies flat and is seen from above: `[right, back]`, growing up. On a model
 plane the numbers are model coordinates (`xy`: `[x,y]`, `xz`: `[x,z]`, `yz`: `[y,z]`).
@@ -223,18 +238,24 @@ There is no sketch mapping to get wrong either way. The outline closes itself.
 
 Or one whole shape: `{"circle": [a,b,r]}`, `{"rect": [a0,b0,a1,b1], "corner": r}`,
 `{"slot": [a0,b0,a1,b1], "width": w}`, `{"smooth": [[a,b], ...]}` (a closed curve).
-`holes_json` is a list of outlines to leave open.
+`holes_json` is a list of outlines to leave open. `repeat_json` makes more copies of all
+that in the same feature, each moved by `[a, b]`: posts, vents, a pattern of holes.
 
 ```
 extrude_profile('[[0,0],[60,0,5],[60,40,5],[0,40]]', 8, name="Plate",
                 holes_json='[{"circle": [30,20,4]}]')
 extrude_profile('{"slot": [10,20,50,20], "width": 6}', "all",
                 operation="cut", target_body="Plate")
+extrude_profile('{"circle": [7,7,4]}', "box_h - 6 mm", offset="wall", operation="join",
+                target_body="Box", holes_json='[{"circle": [7,7,1.25]}]',
+                repeat_json="[[76,0],[0,46],[76,46]]")          # four screw posts
 ```
 
 - `distance` — a number, an expression such as `"wall * 2"` (stays linked to the
   parameter), or `"all"` to cut right through. It runs up (on a model plane: along the
   third axis), + or -, from `offset`; `symmetric=True` puts half on each side.
+- `offset` — where it starts, a number or an expression. A lid at `"box_h"` goes up with
+  its box.
 - `operation` — `new`, or `join` / `cut` / `intersect` with `target_body`, which leaves
   every other body alone.
 - `units` — `mm` or `in`, for all the numbers in the call.
@@ -246,7 +267,7 @@ refused, and nothing is left behind.
 
 ## Face-referenced features
 
-### `sketch_on_face(component_name="", which="top", body_index=0)`
+### `sketch_on_face(component_name="", which="top", body_index=0, body_name="")`
 Select a face by orientation and stash it. Empty `component_name` = root.
 Call `hole_on_face` immediately after (single-slot; don't interleave).
 
@@ -265,11 +286,11 @@ bbox (mm), face/edge counts, and **sliver-face count** (flags a bad boolean).
 Plus body/sketch counts and the **timeline feature names**. Replaces hand-rolled
 introspection; makes crash recovery a one-call operation.
 
-### `measure_distance(which_a, which_b, body_index=0)`
+### `measure_distance(which_a, which_b, body_index=0, body_name="")`
 True centroid-to-centroid distance (mm) between two oriented faces. Use to
 verify wall thickness, overall size, gaps — more trustworthy than the bbox.
 
-### `cross_section(body_index=0, axis="z", at_mm=None, span_axis="x", samples=41, at_a_mm=None, at_b_mm=None)`
+### `cross_section(body_index=0, axis="z", at_mm=None, span_axis="x", samples=41, at_a_mm=None, at_b_mm=None, body_name="")`
 Scan a line of points through a body and report solid/void as an **ASCII row**
 (`#`=solid, `.`=void) plus the **mm coordinates of every solid/void boundary**.
 The best non-visual diagnostic for trapped voids, missed cuts, and wall
@@ -295,12 +316,12 @@ Translates raw ACIS/ASM codes (`ASM_BL_END_TOO_CMPLX`, `ASM_ABL_CAP_COMPLEX`,
 `ASM_ABL_NO_GEOM_EE`, `ASM_BL_UNFIN_SHEET`, `ALL_TOOL_BODY_REFERENCE_LOST`, …)
 into what actually fixes them.
 
-### `list_faces(body_index=0, max_faces=40)`
+### `list_faces(body_index=0, max_faces=40, body_name="")`
 Faces with a stable **tempId**, centroid (mm), area (mm²), surface type, largest
 first. The tempId lets you re-select the same face later via
 `body.findByTempId(tempId)` in raw code — essential for multi-step face work.
 
-### `list_edges(body_index=0, max_edges=40)`
+### `list_edges(body_index=0, max_edges=40, body_name="")`
 Edges with a stable **tempId**, length (mm), midpoint on the curve (mm; the centre
 for a closed edge such as a hole's rim), longest first. Use
 the tempId to target specific edges for fillets/chamfers in raw code.
@@ -342,7 +363,8 @@ Reposition the camera (ViewCube view) without returning an image.
 
 > **Needs an Assembly design.** Fusion refuses a second component in a **Part**
 > design ("Part Design documents can only contain one component"). Every tool in
-> this section and in *Joints* needs an Assembly design open.
+> this section and in *Joints* needs an Assembly design open;
+> `new_document(assembly=True)` starts one.
 
 A **component** is a part definition; an **occurrence** is one placed instance
 of it, named like `Screw:1`, `Screw:2` (shown by `list_components`). Copies
@@ -489,19 +511,33 @@ Will it print? For a filament printer, before anything is exported, and with the
 position of every problem:
 - walls thinner than `min_wall_mm`, and slots that would print shut;
 - overhangs beyond `max_overhang_deg` from upright, with how far they reach out from
-  what carries them, and parts that start in mid-air;
-- too little contact with the bed, or a part that tips over;
+  what carries them, and parts that start in mid-air. Bridges up to 10 mm, such as the
+  ceiling of a cable hole, are counted but are no warning;
+- too little contact with the bed, a flat side that something sticks out of, or a part
+  that tips over;
 - bodies too big for the bed, also when turned on it;
 - loose pieces and open meshes;
-- bodies that overlap, touch, or are closer than `min_gap_mm` to each other.
+- bodies that overlap, touch, or are closer than `min_gap_mm` to each other. A lid that
+  rests on its box is told apart from a part that is stuck, with the clearance beside it.
 
-If another side up prints better, it says which. Empty `body_names` checks every
+If another side up prints better, it says which, also when no side fits the bed. Empty `body_names` checks every
 visible body, solids and meshes alike. Each is judged on its own, set down on the bed as
 it stands in the design, or with `up` upwards; gaps are measured where the bodies are now.
 Changes nothing.
 
 It samples the surface, so it finds problems, but it can't prove there are none. It is
 no replacement for a look at the slicer's preview.
+
+### `export_plate(filepath, body_names="", parts_json="", bed_mm="220x220x250", gap_mm=5, quality="high")`
+A 3MF that is ready to slice: every part on the side it prints best on (by the rule of
+`print_check`), set down on the bed and laid out with `gap_mm` in between, wherever the
+parts are in the design. What doesn't fit on one plate goes into more files: `name_1.3mf`,
+`name_2.3mf`. Nothing in the design moves.
+
+`parts_json` chooses the side or the number for some of them:
+`{"Lid": {"up": "-z"}, "Key": {"copies": 8}}`. Empty `body_names` takes every visible body.
+A part that fits on no side is an error, and no file is written. Parts are laid out by
+the rectangle around them, so a slicer's own arranging can pack odd shapes closer.
 
 ---
 
@@ -561,7 +597,10 @@ Cheap cached state, now including **every open document** and its own
 use `document_report()` before acting.
 
 ### `list_recent_designs(limit=15, project_name="")` / `open_document(design_id)` / `list_versions(design_id="")`
-`list_recent_designs` uses the same project fallback as `save_document`.
+`list_recent_designs` shows the last changed design first, with its date, and uses the
+same project fallback as `save_document`. `open_document` tells when another axis than Z
+is up: parts built before 1.13.0 then lie on their side, and `set_up_axis("z")` stands
+them up.
 `open_document` and `list_versions` need `app.data` file lookups; when those
 are broken, ask the user to open the design in the Fusion UI.
 
@@ -575,10 +614,11 @@ features (`fillet_edges`, `shell_body`, `tapped_hole`, `sketch_on_face` +
 `hole_on_face`) → `view_model` → `get_model_state` / `measure_distance` →
 `export_stl` / `export_dxf`.
 
-**Printed part with an outline:** `extrude_profile` (new, then cuts and joins) →
-`fillet_edges_smart(pick_json=...)` → `print_check` → `export_3mf`.
+**Printed part with an outline:** `new_document` → `extrude_profile` (new, then cuts and
+joins) → `fillet_edges_smart(pick_json=...)` → `print_check` → `export_3mf`, or
+`export_plate` for several parts.
 
-**Assembly:** `create_component` per part → `box_in_component` (or build
+**Assembly:** `new_document(assembly=True)` → `create_component` per part → `box_in_component` (or build
 geometry) → `ground_component` base → `move_component` others →
 `rigid_joint` / `revolute_joint` / `joint_at_point` → `view_model` →
 `save_document`.
@@ -648,7 +688,7 @@ tangent plane** — local axes rarely match world.
 
 ## TemporaryBRepManager — the robust path for many cuts
 
-### `cut_prisms(prisms, body_index=0, component_name="")`
+### `cut_prisms(prisms, body_index=0, component_name="", body_name="")`
 Cut **many rectangular prisms in ONE timeline feature** using
 `TemporaryBRepManager`. This is usually a better investment than `wrap_cut` for
 cell/lattice patterns because it depends on **neither construction planes nor
@@ -818,6 +858,9 @@ What decides whether a fork can be rounded:
   plate;
 - no tube seam runs through the joint.
 
+An end that comes out on the far side of what it joins, such as a stem that pokes through
+the back of its plate, is reported with its place and size.
+
 Each try costs Fusion about half a second, so a dozen forks can take half a minute.
 
 ### `melt_join(target_body, tool_bodies, blend_mm, name="Melted", detail_mm=0, cut_bodies="", hide_originals=True, component_name="")`
@@ -904,8 +947,9 @@ These are now checked rather than assumed:
 | `melt_join` | The mesh is watertight and in one piece. Corners too thin for its cells are reported. |
 | `move_component` | The new position is **read back**, else **NOT APPLIED**. |
 | `join_smooth` | The bodies became **one** (Fusion calls a join healthy when they did not), every fillet is healthy, and no small face was swallowed unnoticed. |
+| `export_plate` | Every part is on the bed with its clearance, and each file is **read back** and holds every triangle → **CONFIRMED**. |
 | `export_step` / `export_dxf` | The export call's return value, **and** the file was written by *this* call (its modification time changed) with non-zero size → **CONFIRMED**. A file left at the path by an earlier export no longer passes. |
-| `set_parameter` | The stored expression is **read back** and compared. Fusion silently rejects or clamps expressions it dislikes. |
+| `set_parameter` | The stored expression is **read back** and compared. Fusion silently rejects or clamps expressions it dislikes. Features that no longer work with the new value are named. |
 | `rigid_joint` / `revolute_joint` / `joint_at_point` | The joint is **healthy** and its two points **coincide** in world space → **CONFIRMED**; otherwise **NOT SOLVED** / **UNCONFIRMED**. |
 | `ground_component` | Both grounding flags read back and match the request → **CONFIRMED**, else **NOT APPLIED**. |
 | `drill_hole` / `hole_on_face` / `tapped_hole` / `shell_body` | Volume delta, with a no-op warning. Holes cut only the target body. `tapped_hole` refuses a size it can't look up rather than guessing a drill. |

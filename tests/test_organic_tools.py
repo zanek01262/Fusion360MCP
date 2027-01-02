@@ -69,8 +69,10 @@ def run(code, design, host, **more):
     fusion = NS(DesignTypes=NS(ParametricDesignType="param"),
                 FeatureOperations=NS(NewBodyFeatureOperation="new", JoinFeatureOperation="join"),
                 SweepOrientationTypes=NS(PerpendicularOrientationType="perp"),
-                PointContainment=NS(PointOnPointContainment="on"),
-                TemporaryBRepManager=NS(get=lambda: NS(copy=lambda b: b.copy())))
+                PointContainment=NS(PointOnPointContainment="on", PointOutsidePointContainment="out"),
+                BooleanTypes=NS(DifferenceBooleanType="minus"),
+                TemporaryBRepManager=NS(get=lambda: NS(
+                    copy=lambda b: b.copy(), booleanOperation=lambda a, b, how: a.minus.append((b.name, how)))))
     adsk = NS(fusion=fusion, core=NS(
         Point3D=NS(create=Pt), ObjectCollection=NS(create=Collection),
         ValueInput=NS(createByReal=lambda v: v),
@@ -528,7 +530,10 @@ class Model:
     """Three solids that become one. Faces know which body they came from only
     through the pre-join copies, as in Fusion."""
 
-    def __init__(self, joints, apart=0, names=("Trunk", "Limb", "Twig")):
+    def __init__(self, joints, apart=0, names=("Trunk", "Limb", "Twig"), outside=(), kept=True):
+        """outside: what is left of Limb outside of the others, [(middle, mm^3), ...];
+        kept: it is still there when the joints are rounded"""
+        self.outside, self.kept = outside, kept
         self.joints, self.tried, self.apart = joints, [], apart
         self.tl, self.small = Timeline(), {"cap%d" % i: NS(isValid=True) for i in range(3)}
         self.tl.put(Named(name="the user's own feature"))
@@ -545,9 +550,17 @@ class Model:
         class Body:
             size, isSolid, isValid = 1.0, True, True
 
+            def pointContainment(self, p):
+                return "on" if model.kept and "Limb" in p.origin else "out"
+
             def copy(self):
-                return NS(pointContainment=lambda p: "on" if name in p.origin else "out",
-                          boundingBox=NS(minPoint=Pt(-99, -99, -99), maxPoint=Pt(99, 99, 99)))
+                c = NS(name=name, size=1.0, minus=[], pointContainment=lambda p: "on" if name in p.origin else "out",
+                       boundingBox=NS(minPoint=Pt(-99, -99, -99), maxPoint=Pt(99, 99, 99)))
+                c.copy = lambda: NS(**dict(c.__dict__, minus=[], lumps=Collection([NS(
+                    size=v / 1000, boundingBox=NS(minPoint=Pt(*[q - 0.05 for q in at]), maxPoint=Pt(*[q + 0.05 for q in at])),
+                    faces=[NS(area=1, pointOnFace=on("Trunk")), NS(area=0.5, pointOnFace=on(name))])
+                    for at, v in (model.outside if name == "Limb" else ())])))
+                return c
 
             edges = property(lambda self: model.cache)
 
@@ -696,6 +709,33 @@ def test_bodies_that_do_not_touch_are_left_alone(srv, captured):
     out = smooth(srv, captured, m, "Trunk", "Limb,Twig", 5)
     assert out.startswith("ERROR: could not join") and "Nothing was kept." in out
     assert sorted(b.name for b in m.bodies) == ["Limb", "Trunk", "Twig"] and len(m.tl) == 1
+
+
+@pytest.mark.parametrize("radius", [4, 0])
+def test_an_end_that_comes_out_on_the_far_side(srv, captured, radius):
+    """a stem started 4 mm deep in a 10 mm plate and came out at the back of it; all
+    that was said was that a joint there could not be rounded"""
+    through = [((0, 0, 9), 900.0), ((0, 0, -1), 0.5)]
+    joints = lambda: [Joint((0, 0, 1), LIMB, up_to(99)), Joint((0, 0, -1), LIMB, up_to(0))]
+    out = smooth(srv, captured, Model(joints(), outside=through), "Trunk", "Limb,Twig", radius, 2)
+    assert "*** 'Limb' comes out on the far side of what it joins, near (0.0, 0.0, -10.0): a lump of 0.5 mm^3, " \
+           "1.0 x 1.0 x 1.0 mm." in out and out.count("comes out") == 1
+    assert "NOT ROUNDED" not in out
+    if radius:
+        # a lump that the rounding took in is none any more
+        assert "***" not in smooth(srv, captured, Model(joints(), outside=through, kept=False),
+                                   "Trunk", "Limb,Twig", radius, 2)
+        # a joint elsewhere that takes nothing is still told
+        far = [Joint((0, 0, 1), LIMB, up_to(0)), Joint((0, 0, -1), LIMB, up_to(0))]
+        out = smooth(srv, captured, Model(far, outside=through), "Trunk", "Limb,Twig", 4, 2)
+        assert out.count("NOT ROUNDED") == 1 and "near (0.0, 0.0, 10.0)" in out
+
+
+@pytest.mark.parametrize("outside", [[((0, 0, 9), 900.0)], [((0, 0, 9), 500.0), ((0, 0, -9), 400.0)],
+                                     [((0, 0, 9), 900.0), ((0, 0, -1), 0.005)]])
+def test_a_rod_that_goes_on_is_no_end_that_sticks_out(srv, captured, outside):
+    out = smooth(srv, captured, Model([Joint((0, 0, 1), LIMB, up_to(99))], outside=outside), "Trunk", "Limb,Twig", 4)
+    assert "comes out" not in out and "***" not in out
 
 
 def test_radius_zero_only_joins(srv, captured):

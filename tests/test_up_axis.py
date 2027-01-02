@@ -86,16 +86,38 @@ FLAT = {"xY": (0, lambda p: (p.x, p.y, p.z), (0, 0, 1)), "xZ": (1, lambda p: (p.
 class World:
     """Records what is drawn and extruded, in model coordinates (cm)."""
 
-    def __init__(self, body=((0, 0, 0), (1, 1, 1)), beside=False):
+    def __init__(self, body=((0, 0, 0), (1, 1, 1)), beside=False, flat=None):
+        """flat=(up, sign): the body has a flat top, whose construction planes look up
+        (sign 1) or down (-1)"""
         self.beside = beside        # Fusion also draws beside the sketch's plane
-        self.drawn, self.planes, self.solids, self.cuts = [], [], [], []
-        self.body = NS(name="Body1", size=1.0, boundingBox=NS(minPoint=P(*body[0]), maxPoint=P(*body[1])))
+        self.flat = dict(FLAT)
+        self.drawn, self.planes, self.solids, self.cuts, self.radii = [], [], [], [], []
+        self.body = NS(name="Body1", size=1.0, boundingBox=NS(minPoint=P(*body[0]), maxPoint=P(*body[1])), faces=[])
+        if flat:
+            u = AXES[flat[0]]
+            n, x = tuple(flat[1] * c for c in u), (0, 1, 0) if u[0] else (1, 0, 0)
+            dot = lambda p, q: sum(a * b for a, b in zip(p.asArray(), q))
+            self.flat["top"] = (9, lambda p: (dot(p, x), dot(p, cross(n, x)), dot(p, n)), n)
+            ends = [[max(a * c, b * c) * c if c else q for a, b, c, q in zip(*body, u, q)] for q in body]
+            lower = [[min(a * c, b * c) * c if c else q for a, b, c, q in zip(*body, u, q)] for q in body]
+            side = 0 if not u[0] else 1
+            wall = [body[0], [a if k == side else b for k, (a, b) in enumerate(zip(*body))]]
+            # a round face as high as the top, a small flat one, the top, the bottom and a side
+            for kind, box, size in (("round", ends, 99.0), (Flat(), ends, 0.1), (Flat(), ends, 5.0),
+                                    (Flat(), lower, 9.0), (Flat(), wall, 50.0)):
+                self.body.faces.append(NS(geometry=kind, area=size, base="top", boundingBox=NS(
+                    minPoint=P(*box[0]), maxPoint=P(*box[1])), top=dot(P(*box[0]), n)))
         self.host = NS(name="Root", bRepBodies=_List([self.body]), sketches=NS(add=self.sketch),
                        features=NS(extrudeFeatures=NS(addSimple=self.grow, createInput=self.input, add=self.cut)),
                        constructionPlanes=NS(itemByName=self.named, createInput=lambda: NS(
-                           setByOffset=lambda base, v: self.planes.append(NS(base=base.base, off=v))),
+                           setByOffset=self.offset),
                            add=lambda _i: self.planes[-1]),
                        **{k + "ConstructionPlane": NS(base=k, off=0) for k in FLAT})
+
+    def offset(self, base, v):
+        n, off = self.flat[base.base][2], v + getattr(base, "top", 0)
+        self.planes.append(NS(base=base.base, off=off, on=getattr(base, "area", None), geometry=NS(
+            normal=P(*n), origin=P(*[c * off for c in n]))))
 
     def named(self, name):
         return next((p for p in self.planes if getattr(p, "name", "") == name), None)
@@ -104,7 +126,7 @@ class World:
         self.plane = plane
 
         def to_sketch(p):
-            q = P(*FLAT[plane.base][1](p))
+            q = P(*self.flat[plane.base][1](p))
             assert self.beside or abs(q.z - plane.off) < 1e-9, "drawn beside its plane"
             q.model = p.asArray()
             return q
@@ -116,7 +138,7 @@ class World:
         a, b = self.drawn[-1]
         if not isinstance(b, tuple):
             a, b = a, a
-        b = tuple(c + dist * n for c, n in zip(b, FLAT[self.plane.base][2]))
+        b = tuple(c + dist * n for c, n in zip(b, self.flat[self.plane.base][2]))
         return tuple(map(min, a, b)), tuple(map(max, a, b))
 
     def grow(self, prof, dist, op):
@@ -128,12 +150,19 @@ class World:
     def input(self, prof, op):
         i = NS()
         i.setDistanceExtent = lambda sym, v: setattr(i, "dist", v)
+        i.setOneSideExtent = lambda dist, way, lean: i.__dict__.update(dist=dist * way, lean=lean)
         return i
 
     def cut(self, i):
         assert i.participantBodies == [self.body]
         self.cuts.append(self.span(i.dist))
+        self.radii.append((self.drawn[-1][1], getattr(i, "lean", None)))
         self.body.size -= 0.1
+        return NS()
+
+
+class Flat:
+    pass
 
 
 class _List(list):
@@ -143,8 +172,12 @@ class _List(list):
 
 def go(code, host, vp, **more):
     out = io.StringIO()
-    fusion = NS(FeatureOperations=NS(NewBodyFeatureOperation="new", CutFeatureOperation="cut"))
-    adsk = NS(fusion=fusion, core=NS(Point3D=NS(create=P), ValueInput=NS(createByReal=lambda v: v)))
+    fusion = NS(FeatureOperations=NS(NewBodyFeatureOperation="new", CutFeatureOperation="cut"),
+                DistanceExtentDefinition=NS(create=lambda v: v),
+                ExtentDirections=NS(PositiveExtentDirection=1, NegativeExtentDirection=-1))
+    adsk = NS(fusion=fusion, core=NS(
+        Point3D=NS(create=P), ValueInput=NS(createByReal=lambda v: v, createByString=lambda s: s),
+        Plane=NS(cast=lambda g: g if isinstance(g, Flat) else None)))
     with contextlib.redirect_stdout(out):
         exec(compile(code, "<gen>", "exec"), dict({
             "adsk": adsk, "app": NS(activeViewport=vp), "_require_design": lambda: NS(rootComponent=host),
@@ -191,9 +224,80 @@ def test_holes_go_down_from_the_top_of_the_body(srv, captured, up, tool, args):
     assert seen(srv, up, w.cuts[0]) == ((20, 10, top - 5), (20, 10, top))
     sign = -1 if up[0] == "-" else 1
     assert "(%s=%.2f mm)" % (up[-1], sign * top) in out
-    assert w.planes[0].name == "mcp_hole_plane_%s%dmm" % (up[-1], sign * top)
+    assert w.planes[0].name == "mcp_hole_plane_Body1_%s%dmm" % (up[-1], sign * top)
     go(captured[0], w.host, viewport(up))
     assert len(w.planes) == 1, "the second hole at that height takes the same plane"
+
+
+@pytest.mark.parametrize("looks", [1, -1])
+@pytest.mark.parametrize("up", UPS)
+def test_a_hole_goes_along_with_a_flat_top(srv, captured, up, looks):
+    """a taller body left its holes behind, at the height where the top had been"""
+    srv.drill_hole(3, 20, 10, 5)
+    w = World(((-1, -2, -3), (4, 5, 6)), flat=(up, looks))
+    top = dict(x=40, y=50, z=60)[up] if len(up) == 1 else dict(x=10, y=20, z=30)[up[1]]
+    go(captured[0], w.host, viewport(up))
+    assert w.planes[0].on == 5.0, "the largest flat face at the very top"
+    assert seen(srv, up, w.cuts[0]) == ((20, 10, top - 5), (20, 10, top))
+    go(captured[0], w.host, viewport(up))
+    assert len(w.planes) == 1
+    w.planes[0].geometry.origin = P(*[c * 1.5 for c in w.planes[0].geometry.origin.asArray()])
+    go(captured[0], w.host, viewport(up))
+    assert len(w.planes) == 2, "a plane that has moved since is not at this height"
+
+
+@pytest.mark.parametrize("up", UPS)
+def test_room_for_a_screw_head(srv, captured, up):
+    srv.drill_hole(3.4, 20, 10, 9, head_diameter_mm=6.4)
+    srv.drill_hole(3.4, 20, 10, 9, head_diameter_mm=6.4, head_depth_mm=2)
+    top = dict(x=40, y=50, z=60)[up] if len(up) == 1 else dict(x=10, y=20, z=30)[up[1]]
+    for code, deep, lean, word in zip(captured, (1.5, 2), ("-45 deg", "0 deg"), ("countersink", "counterbore")):
+        for flat in (None, (up, 1), (up, -1)):
+            w = World(((-1, -2, -3), (4, 5, 6)), flat=flat)
+            out = go(code, w.host, viewport(up))
+            hole, head = [seen(srv, up, c) for c in w.cuts]
+            assert hole == ((20, 10, top - 9), (20, 10, top)) and head == ((20, 10, top - deep), (20, 10, top))
+            # as wide as the head at the top, and as the hole where it ends: 90 degrees
+            assert w.radii == [(pytest.approx(0.17), None), (pytest.approx(0.32), lean)]
+            assert "%s for the head: 6.4 mm wide, %g mm deep" % (word, deep) in out
+
+
+@pytest.mark.parametrize("kw", [dict(head_diameter_mm=3), dict(head_diameter_mm=2), dict(head_depth_mm=2),
+                                dict(head_diameter_mm=6, head_depth_mm=-1)])
+def test_an_impossible_screw_head_never_reaches_fusion(srv, captured, kw):
+    assert srv.drill_hole(3, 0, 0, 5, **kw).startswith("ERROR") and not captured
+
+
+# ---------------------------------------------------------------- bodies by name
+BY_NAME = {"drill_hole": (3, 0, 0, 5), "tapped_hole": ("M3", 0, 0, 5), "shell_body": (2,), "sketch_on_face": (),
+           "measure_distance": ("top", "bottom"), "cross_section": (), "list_faces": (), "list_edges": (),
+           "cut_prisms": ('[{"x":0,"y":0,"z":5,"w":4,"d":4,"h":20}]',)}
+
+
+@pytest.mark.parametrize("tool", sorted(BY_NAME))
+def test_a_body_is_found_by_name_or_number(srv, captured, tool):
+    """the tools said body 3 without a word when a new body had moved the numbers"""
+    names = ["Box", "Lid {1}", "Lid {1}", "it's"]
+    host = NS(name="Root", bRepBodies=[NS(name=n, no=i) for i, n in enumerate(names)])
+    def pick(**kw):
+        captured.clear()
+        getattr(srv, tool)(*BY_NAME[tool], **kw)
+        at = [i for i, line in enumerate(captured[0].split("\n")) if line.startswith("_hit = ")]
+        assert at
+        found = []
+        for i in at:
+            ns = dict(root=host, host=host)
+            exec("\n".join(captured[0].split("\n")[i:i + 6]), ns)
+            found.append(ns.get("body", ns.get("_body2")).no)
+        assert len(set(found)) == 1
+        return found[0]
+    assert (pick(), pick(body_index=3), pick(body_name="it's"), pick(body_name=" Box ", body_index=2)) == (0, 3, 3, 0)
+    with pytest.raises(RuntimeError, match=r"more than one solid body 'Lid \{1\}' in Root. Bodies: 0 'Box', 1 'Lid"):
+        pick(body_name="Lid {1}")
+    with pytest.raises(RuntimeError, match="no solid body 'Nope' in Root"):
+        pick(body_name="Nope")
+    with pytest.raises(RuntimeError, match="no solid body number 4 in Root"):
+        pick(body_index=4)
 
 
 CENTRES = [P(*c) for c in ((.5, .5, 0), (.5, .5, 1), (0, .5, .5), (1, .5, .5), (.5, 0, .5), (.5, 1, .5))]
@@ -389,3 +493,81 @@ def test_set_up_axis_turns_the_cube_and_nothing_else(srv, captured):
             assert cube.home == ("iso", "persp")
     assert "NOT APPLIED" in turn(srv, captured, Cube("y", stuck=True), "z")
     assert srv.set_up_axis("up").startswith("ERROR") and "set_up_axis" in srv.BATCHABLE
+
+
+# ---------------------------------------------------------------- new and older designs
+TURNING = NS(Point3D=NS(create=P), Vector3D=NS(create=P), CameraTypes=NS(OrthographicCameraType="ortho"),
+             ViewOrientations=NS(IsoTopRightViewOrientation="iso"), DocumentTypes=NS(FusionDesignDocumentType=0))
+
+
+def fresh(srv, captured, intent="ok", opens=True, bodies=0, **kw):
+    """new_document in a Fusion whose new designs are Y-up -> (what it said, design, cube)"""
+    docs, cube = [NS(name="Mine")], Cube("y")
+
+    class Design:
+        rootComponent = NS(bRepBodies=NS(count=bodies))
+
+        def __setattr__(self, k, v):
+            if intent != "ok":
+                raise intent
+            self.__dict__[k] = v
+    design = Design()
+
+    class Docs:
+        count = property(lambda s: len(docs))
+
+        def add(self, kind):
+            doc = NS(name="Untitled", activate=lambda: None)
+            if opens:
+                docs.append(doc)
+            return doc
+    captured.clear()
+    srv.new_document(**kw)
+    out = go(captured[0], None, None, app=NS(documents=Docs(), activeViewport=cube), _require_design=lambda: design,
+             adsk=NS(doEvents=lambda: None, core=TURNING,
+                     fusion=NS(DesignIntentTypes=NS(AssemblyDesignIntentType="assembly"))))
+    return out, design, cube
+
+
+def test_a_new_design_has_z_up(srv, captured):
+    out, design, cube = fresh(srv, captured)
+    assert "'Untitled' is active now; 2 document(s) are open" in out and "Z is up now (it was Y)" in out
+    assert frame(srv, cube)["_mcp_sides"]() == ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    assert not hasattr(design, "designIntent") and "***" not in out
+    assert "Y was up already" in fresh(srv, captured, up="y")[0]
+    for odd in (dict(opens=False), dict(bodies=3)):     # building would go on in the user's design
+        with pytest.raises(RuntimeError, match="did not open a new design"):
+            fresh(srv, captured, **odd)
+    captured.clear()
+    assert srv.new_document(up="up").startswith("ERROR") and not captured
+    assert "new_document" not in srv.BATCHABLE, "what runs after it in a batch would hold the old design"
+
+
+def test_a_new_design_for_several_components(srv, captured):
+    out, design, _cube = fresh(srv, captured, assembly=True)
+    assert design.designIntent == "assembly" and "can hold several components" in out
+    out = fresh(srv, captured, assembly=True, intent=AttributeError("designIntent"))[0]
+    assert "***" not in out and "Z is up now" in out          # an older Fusion: every design can
+    out = fresh(srv, captured, assembly=True, intent=RuntimeError("no licence"))[0]
+    assert "*** WARNING: it could not be made an assembly: no licence ***" in out and "Z is up now" in out
+
+
+@pytest.mark.parametrize("up", ["y", "z"])
+def test_an_older_design_that_lies_on_its_side(srv, captured, up):
+    """the shelf of November came up lying down, and nothing said why"""
+    doc = NS(name="Shelf", isSaved=True, isModified=False, activate=lambda: None,
+             dataFile=NS(name="Shelf", id="urn:1", versionNumber=3, latestVersionNumber=3))
+    design = NS(rootComponent=NS(bRepBodies=_List([NS(name="Shelf")]), name="Shelf"))
+
+    class Docs(list):
+        count = property(len)
+        item = list.__getitem__
+        open = lambda self, df: doc
+    app = NS(data=NS(findFileById=lambda i: doc.dataFile), documents=Docs([doc]), activeDocument=doc,
+             activeProduct=design, activeViewport=viewport(up))
+    adsk = NS(doEvents=lambda: None, fusion=NS(Design=NS(cast=lambda p: p)), core=NS())
+    for call in (lambda: srv.open_document("urn:1"), srv.document_report):
+        captured.clear()
+        call()
+        out = go(captured[0], design.rootComponent, None, app=app, adsk=adsk)
+        assert ('set_up_axis("z") stands them up' in out) == (up == "y"), out

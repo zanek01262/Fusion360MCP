@@ -1,4 +1,4 @@
-"""Mesh arithmetic for print_check and melt_join in fusion_mcp_server.py.
+"""Mesh arithmetic for print_check, export_plate and melt_join in fusion_mcp_server.py.
 
 Plain numpy; it knows nothing about Fusion. Everything is in mm, and every mesh is
 a set of triangles whose corners run counter-clockwise seen from outside. Keep this
@@ -8,7 +8,9 @@ import json
 import math
 import os
 import struct
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from xml.sax.saxutils import quoteattr
 
 import numpy as np
 import numpy.random            # else loaded on first use, which must not be in a tool call
@@ -418,6 +420,9 @@ WAYS_UP = {"z": (0, 0, 1), "-z": (0, 0, -1), "x": (1, 0, 0), "-x": (-1, 0, 0),
            "y": (0, 1, 0), "-y": (0, -1, 0)}
 NEAR_BED = 0.5              # mm: lower than this the bed carries it, or as good as
 LAYER = 0.2                 # mm: a dip shallower than one layer is printed along with the rest
+REACH = 2.5                 # mm: a printer carries on this far over nothing
+BRIDGE = 10.0               # mm: and this far from one side to the other
+STANDS = 20.0               # mm2 on the bed that hold a part
 
 
 def _frame(up):
@@ -483,6 +488,31 @@ def _segments(p, a, b):
     return out
 
 
+def _across(p, a, b, za, zb):
+    """The shortest way across p from carrier to carrier, for 2-D points between the
+    segments a-b at heights za-zb: what a printer has to bridge there. inf: no two
+    carriers of the same height lie on opposite sides."""
+    out = np.full(len(p), np.inf)
+    ab = b - a
+    for deg in np.arange(0.0, 180.0, 15.0):
+        d = np.array((math.cos(math.radians(deg)), math.sin(math.radians(deg))))
+        det = d[0] * ab[:, 1] - d[1] * ab[:, 0]
+        ok = np.flatnonzero(np.abs(det) > 1e-9)
+        if not len(ok):
+            continue
+        g = a[ok][None] - p[:, None]
+        with np.errstate(over="ignore"):
+            t = (g[..., 0] * ab[ok, 1] - g[..., 1] * ab[ok, 0]) / det[ok]       # along d
+            s = (g[..., 0] * d[1] - g[..., 1] * d[0]) / det[ok]                 # along a-b
+        on = (s >= -1e-6) & (s <= 1 + 1e-6)
+        z = za[ok] + np.clip(s, 0, 1) * (zb - za)[ok]
+        ahead, behind = np.where(on & (t >= 0), t, np.inf), np.where(on & (t < 0), -t, np.inf)
+        i, j, every = ahead.argmin(1), behind.argmin(1), np.arange(len(p))
+        level = np.abs(z[every, i] - z[every, j]) < 1.0
+        out = np.minimum(out, np.where(level, ahead[every, i] + behind[every, j], np.inf))
+    return out
+
+
 def lying(mesh, up, steep):
     """How the body prints this way up. steep: how far a surface may lean out from
     upright, in degrees."""
@@ -497,9 +527,29 @@ def lying(mesh, up, steep):
                 contact=float(mesh.area[bed].sum()), hanging=float(mesh.area[over].sum()))
 
 
+def raised(mesh, lay):
+    """(area, height, place) of a flat underside that hangs just above the bed because
+    something sticks out below it, or None when the body stands, or has no such face."""
+    if lay["contact"] >= STANDS:
+        return None
+    f = np.flatnonzero(lay["down"] > 0.999)
+    high = lay["z"][mesh.t[f]].mean(1)
+    near_bed = (high >= 0.05) & (high <= 2.0)       # closer than that it prints as if it lay there
+    f, high = f[near_bed], high[near_bed]
+    if not len(f):
+        return None
+    level, which = np.unique(np.round(high, 1), return_inverse=True)
+    area = np.bincount(which.reshape(-1), mesh.area[f])
+    k = int(area.argmax())
+    if area[k] < max(STANDS, 5 * lay["contact"]):
+        return None
+    return float(area[k]), float(high[which.reshape(-1) == k].mean()), mesh.p[int(lay["z"].argmin())]
+
+
 def overhangs(mesh, lay):
-    """The patches that lean out too far: area, middle, lean in degrees, and how far
-    their furthest point is, sideways, from anything that carries it."""
+    """The patches that lean out too far: area, middle, lean in degrees, how far their
+    furthest point is, sideways, from anything that carries it, and the widest gap to be
+    bridged if all of the patch is carried on two sides (else inf)."""
     f = np.flatnonzero(lay["over"])
     if not len(f):
         return []
@@ -526,11 +576,16 @@ def overhangs(mesh, lay):
         low = low[lay["z"][low] <= NEAR_BED]            # lies on the bed there
         pa, pb = np.concatenate([pa, q[low]]), np.concatenate([pb, q[low]])
         pts, k, _each = samples(mesh, mine, int(min(1500, max(60, area * 4))))
-        reach = (float(_segments(pts @ lay["frame"][:2].T, pa, pb).max()) if len(pa) else math.inf)
+        pts = pts @ lay["frame"][:2].T
+        reach = float(_segments(pts, pa, pb).max()) if len(pa) else math.inf
+        span = math.inf
+        if REACH < reach <= BRIDGE / 2:
+            span = float(_across(pts[::max(1, len(pts) // 300)], q[a[s]], q[b[s]],
+                                 lay["z"][a[s]], lay["z"][b[s]]).max())
         mid = (mesh.a[mine] + (mesh.ab[mine] + mesh.ac[mine]) / 3 * 1.0)
         mid = (mid * mesh.area[mine][:, None]).sum(0) / area
         near_mid = mine[np.argmin(((mesh.a[mine] + (mesh.ab[mine] + mesh.ac[mine]) / 3 - mid) ** 2).sum(1))]
-        out.append(dict(area=area, reach=reach, at=mesh.a[near_mid] + (mesh.ab[near_mid] + mesh.ac[near_mid]) / 3,
+        out.append(dict(area=area, reach=reach, span=span, at=mesh.a[near_mid] + (mesh.ab[near_mid] + mesh.ac[near_mid]) / 3,
                         lean=math.degrees(math.asin(min(1.0, float(lay["down"][mine].max()))))))
     return sorted(out, key=lambda o: -min(o["reach"], 1e6) * 1e6 - o["area"])
 
@@ -632,6 +687,60 @@ def gap(a, b):
     return best
 
 
+def meeting(a, b, limit=1.0):
+    """How two bodies that touch meet, from rays between their surfaces: (whether one can
+    simply be lifted off the other, place of the contact, direction from a to b there) and
+    (smallest clearance beside that, place) or None. Either is None if there is nothing."""
+    gaps, places, ways = [], [], []
+    for m, o, s in ((a, b, 1.0), (b, a, -1.0)):
+        lo, hi = m.p[m.t].min(1), m.p[m.t].max(1)
+        f = np.flatnonzero(((lo <= o.hi + limit) & (hi >= o.lo - limit)).all(1))
+        if not len(f):
+            continue
+        p, k, _each = samples(m, f, int(min(30000, max(3000, m.area[f].sum() * 4))))
+        n = m.fn[k]
+        start = p - 0.05 * n            # from just inside, or contact would not be met
+        far, hit = first_hit(o, start, n, limit + 0.05, near(o, start, limit + 0.05))
+        ok = np.flatnonzero(np.isfinite(far))
+        ok = ok[_dot(n[ok], o.fn[hit[ok]]) < -0.94]
+        gaps.append(far[ok] - 0.05)
+        places.append(p[ok])
+        ways.append(s * n[ok])
+    if not gaps or not sum(len(g) for g in gaps):
+        return None, None
+    g, p, w = np.concatenate(gaps), np.concatenate(places), np.concatenate(ways)
+    on, beside = g < 0.03, g >= 0.03
+    touch = clear = None
+    if on.any():
+        # is there a direction that leads away from every face in contact?
+        tries = np.array([(x, y, z) for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1)
+                          if x or y or z] + [w[on].mean(0)], float)
+        free = np.sort(_unit(tries) @ w[on].T, axis=1)[:, int(0.01 * on.sum())]
+        mean = w[on].mean(0)
+        touch = (bool(free.max() > 0.05), p[on][np.argmin(((p[on] - p[on].mean(0)) ** 2).sum(1))], mean)
+    if beside.sum() >= 5:
+        order = np.flatnonzero(beside)[np.argsort(g[beside])]
+        k = order[int(0.02 * len(order))]       # facets of round faces stand out a little
+        clear = (float(g[k]), p[k])
+    return touch, clear
+
+
+def best_side(mesh, lay, bed, steep):
+    """(how the body prints on its best side if that is clearly better than `lay`, else
+    None; whether any side fits the bed)"""
+    def rank(q):
+        q["fits"] = q["height"] <= bed[2] + 1e-6 and fit(q["q"][:, :2], bed) is not None
+        q["stuck"] = raised(mesh, q) is not None
+        return not q["fits"], q["contact"] < STANDS and not q["stuck"]
+    ways = sorted((lying(mesh, w, steep) for w in WAYS_UP),
+                  key=lambda q: rank(q) + (round(q["hanging"]), q["stuck"], q["height"]))
+    best, now = ways[0], rank(lay)
+    better = rank(best) < now or (rank(best) == now and (
+        best["hanging"] < 0.7 * lay["hanging"] - 1
+        or (lay["stuck"] and not best["stuck"] and best["hanging"] <= lay["hanging"] + 1)))
+    return best if better else None, any(q["fits"] for q in ways)
+
+
 def _place(p):
     return "(%.1f, %.1f, %.1f)" % tuple(np.asarray(p) + 0.0)
 
@@ -669,7 +778,11 @@ def check_body(name, kind, mesh, bed, up, steep, wall, slot):
         say.append("  fits the " + bed_txt)
     # standing on it
     foot = hull(lay["q"][np.unique(mesh.t[lay["bed"]]), :2]) if lay["bed"].any() else np.zeros((0, 2))
-    if lay["contact"] < 1.0:
+    low = raised(mesh, lay)
+    if low:
+        warn.append("does not lie flat: a flat face of %.0f mm2 is %.2f mm above the bed, because "
+                    "something sticks out below it at %s" % (low[0], low[1], _place(low[2])))
+    elif lay["contact"] < 1.0:
         warn.append("touches the bed only in a point or along a line")
     else:
         say.append("  stands on %.0f mm2" % lay["contact"])
@@ -682,7 +795,8 @@ def check_body(name, kind, mesh, bed, up, steep, wall, slot):
                 warn.append("tips over: its weight is not above what stands on the bed")
     # overhangs
     patches = [o for o in overhangs(mesh, lay) if o["area"] >= 0.5]
-    big = [o for o in patches if o["reach"] > 2.5]
+    bridges = [o for o in patches if o["reach"] > REACH and o["span"] <= BRIDGE]
+    big = [o for o in patches if o["reach"] > REACH and o["span"] > BRIDGE]
     for o in big[:4]:
         warn.append("overhang of %.0f mm2 at %s, leaning up to %.0f degrees from upright, %s" % (
             o["area"], _place(o["at"]), o["lean"],
@@ -691,11 +805,14 @@ def check_body(name, kind, mesh, bed, up, steep, wall, slot):
     if len(big) > 4:
         warn.append("%d more overhangs, %.0f mm2 together" % (
             len(big) - 4, sum(o["area"] for o in big[4:])))
-    small = len(patches) - len(big)
+    small = len(patches) - len(big) - len(bridges)
     if small:
-        say.append("  %d small overhang(s) beyond %g degrees, none more than 2.5 mm from what "
-                   "carries it" % (small, steep))
-    elif not big:
+        say.append("  %d small overhang(s) beyond %g degrees, none more than %g mm from what "
+                   "carries it" % (small, steep, REACH))
+    if bridges:
+        say.append("  %d bridge(s) carried on both sides, the widest %.1f mm: most printers manage "
+                   "that" % (len(bridges), max(o["span"] for o in bridges)))
+    if not patches:
         say.append("  no overhangs beyond %g degrees" % steep)
     air = mid_air(mesh, lay)
     if air:
@@ -713,16 +830,17 @@ def check_body(name, kind, mesh, bed, up, steep, wall, slot):
         if not spots and limit > 0 and not outside:
             say.append("  no walls thinner than %g mm" % wall)
     # another way up?
-    if big or air or lay["contact"] < 1.0 or size[2] > bed[2]:
-        def cost(q):
-            return q["hanging"] + (1e6 if q["contact"] < 20 or q["height"] > bed[2] or fit(
-                q["q"][:, :2], bed) is None else 0)
-        ways = sorted((lying(mesh, w, steep) for w in WAYS_UP), key=lambda q: (cost(q), q["height"]))
-        if cost(ways[0]) < 0.7 * cost(lay) - 1:
-            q = ways[0]
+    if big or air or low or lay["contact"] < 1.0 or turn is None or size[2] > bed[2] + 1e-6:
+        q, fits = best_side(mesh, lay, bed, steep)
+        if q:
+            stuck = raised(mesh, q)
             say.append("  better with %s up: %.0f mm2 of overhang instead of %.0f, standing on "
-                       "%.0f mm2, %.1f mm tall" % (q["up"], q["hanging"], lay["hanging"],
-                                                   q["contact"], q["height"]))
+                       "%.0f mm2, %.1f mm tall%s" % (
+                           q["up"], q["hanging"], lay["hanging"], stuck[0] if stuck else q["contact"],
+                           q["height"], " - once what sticks out below that face, at %s, is gone"
+                           % _place(stuck[2]) if stuck else ""))
+        if not fits:
+            say.append("  no side up fits that bed: split it, or make it smaller")
     return say, warn
 
 
@@ -733,7 +851,7 @@ def print_check(head, bed, up, steep, wall, clearance):
         say, warn = check_body(b["name"], b["kind"], b["mesh"], bed, up, steep, wall,
                                min(clearance, 0.2))
         # a sound body in one line, so that the others stand out
-        lines += ([say[0] + " - nothing found"] + [s for s in say[1:] if "hollow" in s or "small" in s]
+        lines += ([say[0] + " - nothing found"] + [s for s in say[1:] if "hollow" in s or "small" in s or "bridge" in s]
                   if not warn else say) + ["  WARNING: it " + w if w.split()[0] in ("is", "does", "only", "touches", "tips")
                         else "  WARNING: " + w for w in warn]
         count += len(warn)
@@ -750,24 +868,178 @@ def print_check(head, bed, up, steep, wall, clearance):
                 g, at = gap(m, o)
                 pairs.append((a, c, max(g, 0.0), at, None if g > -0.01 else -1.0))
     tight = 0
+    fuse = "WARNING: %r and %r %s at %s: printed together they fuse, and printed apart they %s"
     for a, c, g, at, over in pairs:
+        touch = clear = None
         if over:
-            what = "overlap" + (" by %.1f mm3" % over if over > 0 else "")
+            lines.append(fuse % (a, c, "overlap" + (" by %.1f mm3" % over if over > 0 else ""),
+                                 _place(at), "do not fit"))
         elif g < 0.005:
-            what = "touch"
+            touch, clear = meeting(by[a], by[c])
+            if touch and touch[0]:
+                above = float(_unit(touch[2][None])[0] @ WAYS_UP[head.get("up") or up])
+                lines.append("WARNING: %s at %s: fine once assembled, but print them apart or they "
+                             "fuse (export_plate lays them out)" % (
+                                 "%r rests on %r" % ((c, a) if above > 0 else (a, c)) if abs(above) > 0.5
+                                 else "%r and %r touch" % (a, c), _place(touch[1])))
+            else:
+                lines.append(fuse % (a, c, "touch", _place(at), "fit tightly or not at all"))
         elif g < clearance - 1e-6:
-            what = "are only %.2f mm apart" % g
+            lines.append(fuse % (a, c, "are only %.2f mm apart" % g, _place(at),
+                                 "fit tightly or not at all"))
         else:
             continue
         tight += 1
-        lines.append("WARNING: %r and %r %s at %s: printed together they fuse, and printed "
-                     "apart they %s" % (a, c, what, _place(at), "do not fit" if over else
-                                        "fit tightly or not at all"))
+        if clear:
+            short = clear[0] < clearance - 0.02         # as exact as the facets are
+            tight += short
+            lines.append("%sbeside that they are %.2f mm apart at the closest, at %s%s" % (
+                "WARNING: " if short else "  ", clear[0], _place(clear[1]),
+                ": less than %g mm, a tight fit" % clearance if short else ""))
     if len(names) > 1 and not tight:
         lines.append("gaps between the bodies: none smaller than %g mm" % clearance)
     count += tight
     lines.insert(0, "%d thing(s) to look at" % count if count else
                  "nothing found that would stop %s printing" % ("it" if len(names) == 1 else "these"))
+    return "\n".join(lines)
+
+
+# ==========================================================================
+# Laying parts out for printing
+# ==========================================================================
+def pack(sizes, bed, gap):
+    """Place rectangles on as few plates as a simple rule manages: the big ones first,
+    each as far to the front, then to the left, as it goes. sizes: for each one the ways
+    it may lie, [(width, depth), ...]. -> for each one (plate, which way, x, y)."""
+    out, plates = [None] * len(sizes), []
+    for i in sorted(range(len(sizes)), key=lambda i: (-max(sizes[i][0]), -min(sizes[i][0]))):
+        for n in range(len(plates) + 1):
+            if n == len(plates):
+                plates.append(np.zeros((0, 4)))
+            r, best = plates[n], None               # x, y and the far corner, with the gap
+            xs, ys = np.unique(np.append(r[:, 2], 0.0)), np.unique(np.append(r[:, 3], 0.0))
+            x, y = (v.reshape(-1) for v in np.meshgrid(xs, ys))
+            for k, (w, d) in enumerate(sizes[i]):
+                ok = (x + w <= bed[0] + 1e-6) & (y + d <= bed[1] + 1e-6)
+                a, b = x[ok], y[ok]
+                free = ~((a[:, None] < r[:, 2] - 1e-9) & (a[:, None] + w + gap > r[:, 0] + 1e-9) & (
+                    b[:, None] < r[:, 3] - 1e-9) & (b[:, None] + d + gap > r[:, 1] + 1e-9)).any(1)
+                for q in zip((b + d)[free].tolist(), a[free].tolist(), b[free].tolist()):
+                    if best is None or q < best[0]:
+                        best = q, k, w, d
+            if best:
+                (_far, a, b), k, w, d = best
+                plates[n] = np.vstack([r, (a, b, a + w + gap, b + d + gap)])
+                out[i] = n, k, a, b
+                break
+    # the middle of the bed is where it is warmest, and where nobody has to look for them
+    for n, r in enumerate(plates):
+        dx, dy = ((bed[c] - (r[:, 2 + c].max() - gap)) / 2 for c in (0, 1))
+        out = [(m, k, a + dx, b + dy) if m == n else (m, k, a, b) for m, k, a, b in out]
+    return out
+
+
+def _turned(q, deg):
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    if deg % 90 == 0:
+        c, s = float(round(c)), float(round(s))
+    return q @ np.array([[c, s, 0], [-s, c, 0], [0, 0, 1.0]])
+
+
+def save_3mf(path, objects, items):
+    """objects: [(name, points, triangles)], items: [(number of the object, x, y)]."""
+    xml, ms = '<?xml version="1.0" encoding="UTF-8"?>\n', "http://schemas.microsoft.com/3dmanufacturing/"
+    ox = "http://schemas.openxmlformats.org/package/2006/"
+    part = [xml, '<model unit="millimeter" xml:lang="en-US" xmlns="%score/2015/02"><resources>\n' % ms]
+    for i, (name, p, t) in enumerate(objects, 1):
+        part += ['<object id="%d" type="model" name=%s><mesh><vertices>\n' % (i, quoteattr(name)),
+                 "".join('<vertex x="%.5f" y="%.5f" z="%.5f"/>\n' % q for q in map(tuple, (p + 0.0).tolist())),
+                 "</vertices><triangles>\n",
+                 "".join('<triangle v1="%d" v2="%d" v3="%d"/>\n' % q for q in map(tuple, t.tolist())),
+                 "</triangles></mesh></object>\n"]
+    part += ["</resources><build>\n"] + [
+        '<item objectid="%d" transform="1 0 0 0 1 0 0 0 1 %.4f %.4f 0"/>\n' % (i + 1, x, y)
+        for i, x, y in items] + ["</build></model>"]
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", xml + (
+            '<Types xmlns="%scontent-types"><Default Extension="rels" ContentType="application/vnd.'
+            'openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType='
+            '"application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>' % ox))
+        z.writestr("_rels/.rels", xml + (
+            '<Relationships xmlns="%srelationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" '
+            'Type="%s2013/01/3dmodel"/></Relationships>' % (ox, ms)))
+        z.writestr("3D/3dmodel.model", "".join(part).encode("utf-8"))
+
+
+def export_plates(head, path, bed, steep, gap, parts):
+    """Turn every body onto the side it prints best on, lay them out and write one 3MF
+    for each plate. parts: {name: {"up": side, "copies": n}}. -> the report."""
+    lines, lays, unknown = [], [], dict(parts)
+    bed_txt = "%g x %g x %g mm bed" % tuple(bed)
+    for b in head["bodies"]:
+        own = parts.get(b["name"], parts.get(b.get("body"), {}))
+        unknown.pop(b["name"], None)
+        unknown.pop(b.get("body"), None)
+        lay = lying(b["mesh"], own.get("up") or head["up"], steep)
+        if not own.get("up"):
+            lay = best_side(b["mesh"], lay, bed, steep)[0] or lay
+        flat = lay["q"][:, :2]
+        ways = []
+        if lay["height"] <= bed[2] + 1e-6:
+            w, d = np.ptp(flat, axis=0)
+            ways = [t for t, x, y in ((0.0, w, d), (90.0, d, w)) if x <= bed[0] + 1e-6 and y <= bed[1] + 1e-6]
+            turn = None if ways else fit(flat, bed)
+            ways = ways or ([turn] if turn is not None else [])
+        if not ways:
+            raise ValueError("%r does not fit the %s%s: %.1f x %.1f mm and %.1f mm tall with %s up. Nothing "
+                             "was written" % (b["name"], bed_txt, "" if own.get("up") else " on any side",
+                                              *np.ptp(lay["q"], axis=0), lay["up"]))
+        lays.append((b, lay, ways, int(own.get("copies", 1))))
+    if unknown:
+        raise ValueError("parts_json names %s, which is not among the bodies: %s" % (
+            ", ".join(map(repr, unknown)), ", ".join(b["name"] for b in head["bodies"])))
+    each = [i for i, q in enumerate(lays) for _ in range(q[3])]
+    if len(each) > 150:
+        raise ValueError("%d parts are too many to lay out (150 at most)" % len(each))
+    sizes = [[tuple(np.ptp(_turned(lays[i][1]["q"], t), axis=0)[:2]) for t in lays[i][2]] for i in each]
+    spots = pack(sizes, bed, gap)
+    count = max(s[0] for s in spots) + 1
+    for (b, lay, ways, copies) in lays:
+        stuck = raised(b["mesh"], lay)
+        lines.append("%s%r: %s, %.1f x %.1f mm, %.1f mm tall, standing on %.0f mm2" % (
+            "%d x " % copies if copies > 1 else "", b["name"],
+            "as it stands in the design" if lay["up"] == head["up"] else "turned, %s up" % lay["up"],
+            *np.ptp(lay["q"], axis=0), lay["contact"]))
+        if stuck:
+            lines.append("*** WARNING: %r does not lie flat: something sticks out below its flat face at %s ***"
+                         % (b["name"], _place(stuck[2])))
+        elif lay["contact"] < STANDS:
+            lines.append("*** WARNING: %r has hardly anything to stand on ***" % b["name"])
+        if b["mesh"].open_edges:
+            lines.append("*** WARNING: %r is not watertight - %d open edge(s). A slicer may repair or "
+                         "misread it. ***" % (b["name"], b["mesh"].open_edges))
+    stem, ext = os.path.splitext(path)
+    for n in range(count):
+        objects, number, items, names = [], {}, [], []
+        for i, (m, k, x, y) in zip(each, spots):
+            if m != n:
+                continue
+            b, lay, ways, _copies = lays[i]
+            if (i, k) not in number:
+                q = _turned(lay["q"], ways[k])
+                number[i, k] = len(objects), q.min(0)
+                objects.append((b["name"], q - q.min(0), b["mesh"].t))
+            items.append((number[i, k][0], x, y))
+            names.append(b["name"])
+        out = path if count == 1 else "%s_%d%s" % (stem, n + 1, ext)
+        save_3mf(out, objects, items)
+        with zipfile.ZipFile(out) as z:
+            found = z.read("3D/3dmodel.model").count(b"<triangle ")
+        if found != sum(len(t) for _n, _p, t in objects):
+            raise RuntimeError("%s came out incomplete" % out)
+        lines.append("CONFIRMED: %s%s (%d bytes): %s" % (
+            "plate %d of %d: " % (n + 1, count) if count > 1 else "", out, os.path.getsize(out), ", ".join(
+                "%d x %s" % (names.count(q), q) if names.count(q) > 1 else q for q in dict.fromkeys(names))))
     return "\n".join(lines)
 
 
